@@ -6,14 +6,16 @@ namespace TerraVista;
 
 public sealed record TerraVistaConfig
 {
-    public int HorizonDistanceBlocks { get; set; } = 3072;
+    // Covers the diagonal of a 25,000 x 25,000 world from an edge spawn.
+    internal const int MaxRadius=36864;
+    public int HorizonDistanceBlocks { get; set; } = MaxRadius;
     public bool UseServerAssistance { get; set; } = true;
     public int PreloadDistanceBlocks { get; set; } = 512;
     public TextureOptimizationSettings TextureOptimization { get; set; } = new();
 
     internal TerraVistaConfig Normalized() => this with
     {
-        HorizonDistanceBlocks = Math.Clamp(HorizonDistanceBlocks, 256, 32768),
+        HorizonDistanceBlocks = Math.Clamp(HorizonDistanceBlocks, 256, MaxRadius),
         PreloadDistanceBlocks = Math.Clamp(PreloadDistanceBlocks, 0, 4096),
         TextureOptimization = (TextureOptimization ?? new()).Normalized()
     };
@@ -21,20 +23,21 @@ public sealed record TerraVistaConfig
 
 public sealed record TextureOptimizationSettings
 {
-    public bool Enabled { get; set; }
-    public int MaxTextureResolution { get; set; } = 32;
-    public int MinTextureResolution { get; set; } = 4;
+    public bool Enabled { get; set; } = true;
+    // Zero allows native detail when the projected texels are readable.
+    public int MaxTextureResolution { get; set; }
+    public int MinTextureResolution { get; set; } = 1;
     public bool DistanceBasedScaling { get; set; } = true;
     public bool GenerateMipmaps { get; set; } = true;
     public bool CacheProcessedTextures { get; set; } = true;
 
     internal TextureOptimizationSettings Normalized()
     {
-        int max = 1 << BitOperations.Log2((uint)Math.Clamp(MaxTextureResolution, 4, 64));
+        int max = MaxTextureResolution==0 ? 0 : 1 << BitOperations.Log2((uint)Math.Clamp(MaxTextureResolution, 1, 256));
         return this with
         {
             MaxTextureResolution = max,
-            MinTextureResolution = 1 << BitOperations.Log2((uint)Math.Clamp(MinTextureResolution, 1, max))
+            MinTextureResolution = 1 << BitOperations.Log2((uint)Math.Clamp(MinTextureResolution, 1, max==0 ? 256 : max))
         };
     }
 }

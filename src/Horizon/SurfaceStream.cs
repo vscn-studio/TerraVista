@@ -5,7 +5,7 @@ using Vintagestory.API.Common;
 namespace TerraVista;
 
 internal readonly record struct ViewRequest(int X, int Z, int Radius, int Native, int Heading, bool Assist, int ServerLimit,
-    float FineModelDistance,int Altitude,bool Overview,int Pitch,int HeightAboveGround,int Preload,float FarModelDistance,int ProjectionScale);
+    float FineModelDistance,int Altitude,bool Overview,int Pitch,int HeightAboveGround,int Preload,float FarModelDistance,int ProjectionScale,bool SurveyAssistance,int CameraHeight);
 
 internal sealed class SurfaceStream : IDisposable
 {
@@ -13,7 +13,11 @@ internal sealed class SurfaceStream : IDisposable
     private readonly int mapX, mapZ;
     private readonly string path;
     private readonly VoxelModels models;
+    private readonly bool[] surveyMaterials;
     public volatile bool PackGpuMeshes;
+    private long pressureUntil;
+    public void SlowFrame()=>Interlocked.Exchange(ref pressureUntil,Environment.TickCount64+250);
+    public bool UnderFramePressure=>Environment.TickCount64<Interlocked.Read(ref pressureUntil);
     private int modelsChanged;
     public void ModelsChanged() { Interlocked.Exchange(ref modelsChanged,1); wake.Set(); }
     private readonly Thread thread;
@@ -32,6 +36,9 @@ internal sealed class SurfaceStream : IDisposable
     private readonly ConcurrentQueue<ColumnPos> patchRequests=new();
     private readonly ConcurrentQueue<SurfacePatchReply> archives=new();
     private readonly ConcurrentQueue<SurfaceReply> replies=new();
+    private readonly ConcurrentQueue<SurveyReply> surveys=new();
+    public bool CanSurvey=>surveys.Count<8;
+    public void Receive(SurveyReply reply) { surveys.Enqueue(reply); wake.Set(); }
     private readonly ConcurrentQueue<(ColumnPos Pos,byte[] Data)> localClimate=new(), climateUpdates=new();
     public void OfferClimate(ColumnPos p,byte[] data) { localClimate.Enqueue((p,data)); wake.Set(); }
     public bool TryClimate(out (ColumnPos Pos,byte[] Data) update)=>climateUpdates.TryDequeue(out update);
@@ -80,9 +87,10 @@ internal sealed class SurfaceStream : IDisposable
         pos=default; return false;
     }
 
-    public SurfaceStream(string path, int mapX, int mapZ, ILogger log, VoxelModels models)
+    public SurfaceStream(string path, int mapX, int mapZ, ILogger log, VoxelModels models,bool[] surveyMaterials)
     {
         this.path = path; this.mapX = mapX/32*32; this.mapZ = mapZ/32*32; this.log = log; this.models=models;
+        this.surveyMaterials=surveyMaterials;
         Map=new(this.mapX,this.mapZ);
         thread = new Thread(Work) { Name = "TerraVista terrain cache and mesher", IsBackground = true };
         thread.Start();
@@ -121,11 +129,11 @@ internal sealed class SurfaceStream : IDisposable
         try
         {
             SurfaceStore store;
-            try { store = new(path); }
+            try { store = new(path,surveyMaterials:surveyMaterials,voxelPriorities:models.VoxelPriorities); }
             catch (Exception e)
             {
                 log.Warning("TerraVista could not open its persistent cache ({0}). Using a session cache.", e.Message);
-                store = new(null);
+                store = new(null,surveyMaterials:surveyMaterials,voxelPriorities:models.VoxelPriorities);
             }
             using (store) Pump(store);
         }
@@ -136,6 +144,18 @@ internal sealed class SurfaceStream : IDisposable
     {
         MeshData? buildBuffer=null;
         var dirty = new HashSet<HorizonTile>();
+        var surveyDirty=new HashSet<HorizonTile>();
+        var surveyQueue=new PriorityQueue<HorizonTile,double>();
+        var surveyUpdates=new PriorityQueue<HorizonTile,double>();
+        var surveyDrawn=new HashSet<HorizonTile>();
+        var changedColumns=new HashSet<ColumnPos>();
+        bool surveyUpdateTurn=false;
+        var surveyQuality=new Dictionary<HorizonTile,(double Scale,int MinY,int MaxY)>();
+        void QueueSurvey(HorizonTile t)
+        {
+            if (view is {Overview:false} && view.Resident.Contains(t) && surveyDirty.Add(t))
+                (surveyDrawn.Contains(t) ? surveyUpdates : surveyQueue).Enqueue(t,t.DistanceSquared(view.CenterX,view.CenterZ));
+        }
         var built = new HashSet<HorizonTile>();
         var reduced=new HashSet<HorizonTile>();
         var updates = new Queue<HorizonTile>();
@@ -174,6 +194,11 @@ internal sealed class SurfaceStream : IDisposable
                 int x=cx*32,z=cz*32,size=view.StepAt(x,z,0)*32;
                 if (size==0) return;
                 var t=new HorizonTile(x & -size,z & -size,size);
+                if (!view.Overview)
+                {
+                    QueueSurvey(view.SurveyTile(new(cx,cz)));
+                    if (size==WorldSurvey.Size || !view.Refines(t)) return;
+                }
                 dirty.Add(t);
                 if (queued.Add(t)) updates.Enqueue(t);
             }
@@ -217,6 +242,7 @@ internal sealed class SurfaceStream : IDisposable
             var origin=new ColumnPos(p.X & -8,p.Z & -8);
             if (scheduled.ContainsKey(p) || !view!.CanRequest(p) ||
                 !patchRead.Contains(origin) || (unavailable.GetValueOrDefault(origin)&(1UL<<((p.Z&7)*8+(p.X&7))))!=0) return false;
+            if (view.SurveyAssistance && !view.Refines(new(p.X*32,p.Z*32,32))) return false;
             if (view.IsAhead(p) && aheadRequests.Count>=2 || !gap && store.HasVerifiedWater(p)) return false;
             if (detailed ? store.Get(p)?.Volume!=null : store.HasSurface(p)) return false;
             // An upgrade to an already drawn surface can wait behind an empty
@@ -226,7 +252,7 @@ internal sealed class SurfaceStream : IDisposable
             (view.IsAhead(p)?aheadRequests:gap?gapRequests:detailed?requests:groundRequests).Enqueue(new(p,priority));
             return true;
         }
-        long nextPass = 0, lastExpiry = 0;
+        long nextPass=0,lastExpiry=0,nextRefinement=0;
         while (true)
         {
             ViewRequest? next;
@@ -236,10 +262,13 @@ internal sealed class SurfaceStream : IDisposable
                 double angle = v.Heading * Math.PI / 16;
                 var plan = new HorizonView(v.X, v.Z, v.Radius, v.Native, Math.Sin(angle), Math.Cos(angle),
                     mapX, mapZ, v.Assist, v.ServerLimit,v.FineModelDistance,v.Altitude,v.Overview,
-                    v.Pitch*Math.PI/32,v.HeightAboveGround,v.Preload,view,v.FarModelDistance,v.ProjectionScale);
-                built.IntersectWith(plan.Selected); dirty.IntersectWith(plan.Selected);
+                    v.Pitch*Math.PI/32,v.HeightAboveGround,v.Preload,view,v.FarModelDistance,v.ProjectionScale,v.SurveyAssistance,v.CameraHeight);
+                var previous=view;
+                bool sameLayout=previous?.Selected==plan.Selected;
+                built.RemoveWhere(t=>!plan.Selected.Contains(t) || !plan.Refines(t));
+                dirty.RemoveWhere(t=>!plan.Selected.Contains(t) || !plan.Refines(t));
                 reduced.IntersectWith(plan.Selected);
-                updates.Clear(); queued.Clear();
+                if (!sameLayout) { updates.Clear(); queued.Clear(); }
                 foreach (var tile in plan.BuildOrder)
                 {
                     if (!built.Contains(tile)) { dirty.Add(tile); continue; }
@@ -256,6 +285,28 @@ internal sealed class SurfaceStream : IDisposable
                 foreach (var queue in new[]{requests,groundRequests,gapRequests,aheadRequests})
                     while (queue.TryDequeue(out var obsolete)) { scheduled.Remove(obsolete.Pos); gaps.Retry(obsolete.Pos); }
                 Volatile.Write(ref view, plan);
+                if (!sameLayout || previous!.ProjectionScale!=plan.ProjectionScale || previous.CameraHeight!=plan.CameraHeight ||
+                    previous.CenterX!=plan.CenterX || previous.CenterZ!=plan.CenterZ)
+                {
+                    surveyDrawn.IntersectWith(plan.Resident);
+                    foreach (var page in surveyQuality.Keys)
+                        if (!plan.Resident.Contains(page)) surveyQuality.Remove(page);
+                    foreach (var page in plan.SurveyTiles)
+                    {
+                        bool qualityChanged=false;
+                        if (surveyQuality.TryGetValue(page,out var quality))
+                        {
+                            double scale=plan.ProjectedPixels(1,plan.SurfaceDistance(page.X,page.Z,page.Size,quality.MinY,quality.MaxY));
+                            // Compare against the built mesh so small movements
+                            // accumulate. A wider coarsening band avoids oscillation.
+                            qualityChanged=scale>quality.Scale*1.25 || scale<quality.Scale/1.5;
+                        }
+                        if (previous==null || previous.Overview || !previous.Resident.Contains(page) || qualityChanged ||
+                            surveyDrawn.Contains(page) && (previous.SurveyStride(page)!=plan.SurveyStride(page) ||
+                                previous.SurveyResolution(page)!=plan.SurveyResolution(page) ||
+                                previous.CameraHeight!=plan.CameraHeight && page.DistanceSquared(plan.CenterX,plan.CenterZ)<2048d*2048)) QueueSurvey(page);
+                    }
+                }
                 gaps.SetView(plan);
                 while (patchRequests.TryDequeue(out var obsoletePatch)) patchSent.Remove(obsoletePatch);
                 refresh.Clear();
@@ -263,12 +314,31 @@ internal sealed class SurfaceStream : IDisposable
                 refreshTurn=false;
                 foreach (var p in patchSent.Keys.ToArray())
                     if (!plan.Patches.Contains(p)) patchSent.Remove(p);
-                cursor=meshCursor=patchCursor=aheadCursor=surveyCount=groundPatch=groundColumn=0; nextPass=nextGroundPass=0;
+                if (!sameLayout) meshCursor=0;
+                cursor=patchCursor=aheadCursor=surveyCount=groundPatch=groundColumn=0; nextPass=nextGroundPass=0;
             }
 
             bool worked = false;
             while (localClimate.TryDequeue(out var item)) Climate(item.Pos,item.Data);
-            for (int i = 0; i < 16; i++)
+            for (int i=0;i<8 && surveys.TryDequeue(out var page);i++)
+            {
+                changedColumns.Clear();
+                if (store.Survey.Merge(page,changedColumns) && view!=null)
+                {
+                    foreach (var p in changedColumns)
+                    {
+                        var t=view.SurveyTile(p);
+                        QueueSurvey(t);
+                        foreach (var (dx,dz) in SurveyNeighbours)
+                        {
+                            var other=view.SurveyTile(new(p.X+dx,p.Z+dz));
+                            if (other!=t && surveyDrawn.Contains(other)) QueueSurvey(other);
+                        }
+                    }
+                }
+                worked=true;
+            }
+            for (int i = 0; i < 2; i++)
             {
                 ColumnPos p; SurfaceColumn column;
                 lock (gate)
@@ -324,29 +394,36 @@ internal sealed class SurfaceStream : IDisposable
             }
             if (closing)
             {
-                lock (gate) { if (order.Count==0 && archives.IsEmpty && replies.IsEmpty) return; }
+                lock (gate) { if (order.Count==0 && archives.IsEmpty && replies.IsEmpty && surveys.IsEmpty) return; }
                 continue;
             }
 
             long now = Environment.TickCount64;
-            while (retry.TryDequeue(out var again)) if (view?.Selected.Contains(again)==true) dirty.Add(again);
+            while (retry.TryDequeue(out var again))
+                if (view is {Overview:false} && again==view.SurveyTile(ColumnPos.At(again.X,again.Z))) QueueSurvey(again);
+                else if (view?.Selected.Contains(again)==true && view.Refines(again)) dirty.Add(again);
             while (reduce.TryDequeue(out var smaller))
-                if (view?.Selected.Contains(smaller)==true && reduced.Add(smaller))
+                if (view?.Selected.Contains(smaller)==true && smaller!=view.SurveyTile(ColumnPos.At(smaller.X,smaller.Z)) && view.Refines(smaller) && reduced.Add(smaller))
                 {
                     dirty.Add(smaller); if (queued.Add(smaller)) updates.Enqueue(smaller);
                 }
             if (view!=null && Interlocked.Exchange(ref modelsChanged,0)!=0)
-                while (models.TryChanged(out var t)) { if (view.Selected.Contains(t)) dirty.Add(t); }
+                while (models.TryChanged(out var t))
+                {
+                    if (t==view.SurveyTile(ColumnPos.At(t.X,t.Z))) QueueSurvey(t);
+                    if (view.Selected.Contains(t) && view.Refines(t)) dirty.Add(t);
+                }
             if (now - lastExpiry >= 1000)
             {
                 foreach (var item in scheduled.ToArray())
                     if (now - item.Value > HorizonView.ColumnTimeout+500) { scheduled.Remove(item.Key); gaps.Retry(item.Key); }
                 foreach (var pair in patchSent.ToArray()) if (now-pair.Value>HorizonView.PatchTimeout+500) { patchSent.Remove(pair.Key); patchCursor=0; }
+                store.Survey.Flush(4);
                 lastExpiry = now;
             }
             if (view is {Patches.Length:>0})
             {
-                int patchSlots=view.RequestRadius>=8192 ? 4 : 2;
+                int patchSlots=view.PatchSlots;
                 // Interleave new coverage with re-reading old surfaces. Older
                 // snapshots lack cliff sides and off-grid cave occupancy.
                 for (int scan=0;scan<128 && patchSent.Count<patchSlots;scan++)
@@ -417,7 +494,30 @@ internal sealed class SurfaceStream : IDisposable
                         { groundPatch=0; nextGroundPass=now+30000; break; }
                     }
             }
-            if (dirty.Count > 0 && view != null && meshes.Count < 2)
+            for (int scan=0;scan<24 && meshes.Count<2;scan++)
+            {
+                var nextQueue=(surveyUpdateTurn && surveyUpdates.Count>0 || surveyQueue.Count==0) ? surveyUpdates : surveyQueue;
+                if (!nextQueue.TryDequeue(out var pageTile,out _)) break;
+                surveyUpdateTurn=nextQueue==surveyQueue;
+                surveyDirty.Remove(pageTile);
+                if (view==null || view.Overview || !view.Resident.Contains(pageTile) || view.SurveyTile(ColumnPos.At(pageTile.X,pageTile.Z))!=pageTile) continue;
+                if (!store.Survey.HasPage(WorldSurvey.Tile(ColumnPos.At(pageTile.X,pageTile.Z))) && !surveyDrawn.Contains(pageTile)) continue;
+                var mesh=SurveyMesher.Build(store.Survey,pageTile,mapX,mapZ,models,PackGpuMeshes,view.SurveyStride(pageTile),view.SurveyResolution(pageTile),view);
+                if (mesh.SurfaceTriangles>0)
+                {
+                    surveyDrawn.Add(pageTile);
+                    surveyQuality[pageTile]=(view.ProjectedPixels(1,view.SurfaceDistance(pageTile.X,pageTile.Z,pageTile.Size,mesh.MinY,mesh.MaxY)),mesh.MinY,mesh.MaxY);
+                    if (!PackGpuMeshes) mesh=mesh with {DrawData=TileDrawData.Prepare(mesh.Mesh,models)};
+                }
+                else
+                {
+                    surveyQuality.Remove(pageTile);
+                    if (!surveyDrawn.Remove(pageTile)) continue;
+                }
+                meshes.Enqueue(mesh with {Revisions=store.SnapshotRevisions(pageTile)}); worked=true;
+                break;
+            }
+            if (dirty.Count > 0 && view is {BuildOrder.Length:>0} && meshes.Count < 2 && (!UnderFramePressure || now>=nextRefinement))
             {
                 HorizonTile? nextTile=null;
                 if (updateTurn)
@@ -440,6 +540,7 @@ internal sealed class SurfaceStream : IDisposable
                     // The first arriving column will invalidate this tile. Regions
                     // with withdrawn observations also remain in the source index.
                     if (!store.MayHaveRegion(selected)) continue;
+                    nextRefinement=now+250;
                     // Only the packed path publishes a detached copy. Tile draws keep their
                     // source arrays until the render thread has uploaded them.
                     bool pack=PackGpuMeshes;
@@ -460,10 +561,12 @@ internal sealed class SurfaceStream : IDisposable
             }
             if (Map.ProcessNext(store)) worked = true;
             Volatile.Write(ref restored, store.Restored); Volatile.Write(ref writes, store.Writes);
-            Interlocked.Exchange(ref cacheBytes,store.CachedBytes);
+            Interlocked.Exchange(ref cacheBytes,store.CachedBytes+store.Survey.ResidentBytes);
             if (!worked) wake.WaitOne(12);
         }
     }
+
+    private static readonly (int X,int Z)[] SurveyNeighbours=[(0,-1),(-1,0),(1,0),(0,1)];
 
     public void Dispose()
     {

@@ -301,18 +301,9 @@ internal static class FarMesher
             int index=(z/lightCell)*lightWidth+x/lightCell;
             if (relief![index]!=0) return relief[index]-1;
             int cx=(x & -lightCell)+lightCell/2,cz=(z & -lightCell)+lightCell/2;
-            int ground=Height(cx,cz);
-            int packed=ground==0 ? 0 : Rise(-1,0) | Rise(1,0)<<3 | Rise(0,-1)<<6 | Rise(0,1)<<9;
+            int packed=PackRelief(cx,cz,lightCell,Height);
             relief[index]=(ushort)(packed+1);
             return packed;
-
-            int Rise(int dx,int dz)
-            {
-                int near=Height(cx+dx*lightCell,cz+dz*lightCell);
-                int far=Height(cx+dx*2*lightCell,cz+dz*2*lightCell);
-                float slope=Math.Max(0,Math.Max((near-ground)/(float)lightCell,(far-ground)/(2f*lightCell)));
-                return (int)MathF.Round(7*MathF.Sqrt(Math.Min(1,slope)));
-            }
             int Height(int px,int pz)
             {
                 if ((uint)px<width && (uint)pz<depth)
@@ -375,6 +366,18 @@ internal static class FarMesher
                 if (info.Cutout) modelVertices+=mesh.VerticesCount-before;
                 Bounds(y-1,y+2);
             }
+        }
+    }
+    internal static int PackRelief(int x,int z,int spacing,System.Func<int,int,int> height)
+    {
+        int ground=height(x,z);
+        return ground==0 ? 0 : Rise(-1,0) | Rise(1,0)<<3 | Rise(0,-1)<<6 | Rise(0,1)<<9;
+
+        int Rise(int dx,int dz)
+        {
+            int near=height(x+dx*spacing,z+dz*spacing), far=height(x+2*dx*spacing,z+2*dz*spacing);
+            float slope=Math.Max(0,Math.Max((near-ground)/(float)spacing,(far-ground)/(2f*spacing)));
+            return (int)MathF.Round(7*MathF.Sqrt(Math.Min(1,slope)));
         }
     }
 }

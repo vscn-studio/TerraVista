@@ -4,11 +4,13 @@
 
 TerraVista draws hills, shorelines and vegetation beyond Vintage Story’s native view distance using chunk data from the world. The horizon radius is adjustable. Cached terrain is also visible on the **Terrain** layer of the **M** world map.
 
-**Game** Vintage Story 1.22.7 · **Version** 1.3.0 · **Author** HansJack
+**Game** Vintage Story 1.22.7 · **Version** 1.4.0 · **Author** HansJack
 
 ## Installation
 
-Place `terravista_1.3.0.zip` in `Mods/` under your game data directory, replacing any older version. Keep the file zipped. Singleplayer uses the integrated server. In multiplayer, a client-only installation draws terrain the client has received and cached. Install TerraVista and enable terrain assistance on both sides to request areas you have yet to visit.
+Place `terravista_1.4.0.zip` in `Mods/` under your game data directory, replacing any older version. Keep the file zipped. Singleplayer uses the integrated server. In multiplayer, a client-only installation draws terrain the client has received and cached. Install TerraVista and enable terrain assistance on both sides to request areas you have yet to visit.
+
+The default 36,864-block radius reaches across the diagonal of a 25,000 × 25,000 world. On entry, TerraVista streams generated terrain and refines ridges, canopies and overhangs according to their projected size. Servers with missing-column generation enabled can extend the map one column at a time while idle.
 
 ## V key settings
 
@@ -16,11 +18,11 @@ Press **V** in a world. You can switch tabs while editing. Select **Apply** to s
 
 | Tab | Settings | Takes effect |
 | --- | --- | --- |
-| Terrain | Render radius (256–32,768 blocks), preload distance (0–4,096 blocks), requests to the server | In the current world |
-| Textures | Distant texture optimization, caching, maximum and minimum resolution, distance scaling, mipmap filtering | In the current world |
+| Terrain | Render radius (256–36,864 blocks), preload distance (0–4,096 blocks), requests to the server | In the current world |
+| Textures | Distant texture optimization, caching, maximum and minimum resolution, screen-space scaling, mipmap filtering | In the current world |
 | Server | Terrain assistance, missing column generation, maximum request distance, concurrent column requests | After restarting the server or reopening a singleplayer world |
 
-To **enable the distant texture cache**, open **V → Textures**, turn on both **Optimize distant textures** and **Cache processed textures**, then select **Apply**. The default resolution range is 4×4 to 32×32 and applies only to distant terrain.
+Under **V → Textures**, enable distant texture optimization, caching and screen-space scaling. Set the minimum to **1×1**, the maximum to **Native**, then select **Apply**. These are the defaults. Readable opaque faces use native textures and distant faces progressively use their material's average color. A fixed **1×1** maximum uses material colors without allocating a private texture atlas. Water, transparent models and grass overlays retain native sampling.
 
 Client settings are saved in `ModConfig/terravista.json`. The Server tab reads `ModConfig/terravista-server.json` from the connected server. Players with the `controlserver` privilege can edit it. Older servers and servers without TerraVista show an availability notice.
 

@@ -10,6 +10,9 @@ internal sealed class SurfaceStore : IDisposable
 {
     private readonly SqliteConnection db;
     private readonly SqliteCommand read,write;
+    internal readonly SurveyCache Survey;
+    internal SqliteTransaction? Transaction=>write.Transaction;
+    internal bool IsLive(ColumnPos p)=>liveColumns.Contains(p);
     // At 32768 blocks the footprint contains millions of columns. Store one
     // source byte per cell and share verified water by level and material.
     private sealed class ColumnSources
@@ -85,7 +88,7 @@ internal sealed class SurfaceStore : IDisposable
     public static string DatabasePath(string root, string world) =>
         Path.Combine(root, Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(world))), "surface-v1.sqlite");
 
-    public SurfaceStore(string? path, int columnLimit = 1024, long byteLimit=96L<<20)
+    public SurfaceStore(string? path, int columnLimit = 1024, long byteLimit=96L<<20,bool[]? surveyMaterials=null,byte[]? voxelPriorities=null)
     {
         this.columnLimit = columnLimit;
         this.byteLimit=byteLimit;
@@ -104,6 +107,14 @@ internal sealed class SurfaceStore : IDisposable
                     block INTEGER NOT NULL, PRIMARY KEY(x,z)) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS climate(x INTEGER, z INTEGER, samples BLOB NOT NULL,
                     PRIMARY KEY(x,z)) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS worldsurvey(x INTEGER, z INTEGER, samples BLOB NOT NULL,
+                    PRIMARY KEY(x,z)) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS surveydetail(x INTEGER, z INTEGER, step INTEGER, samples BLOB NOT NULL,
+                    PRIMARY KEY(x,z,step)) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS surveyvolume(x INTEGER, z INTEGER, step INTEGER, samples BLOB NOT NULL,
+                    PRIMARY KEY(x,z,step)) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS surveycolumn(x INTEGER, z INTEGER, step INTEGER, c INTEGER, samples BLOB NOT NULL,
+                    PRIMARY KEY(x,z,step,c)) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS farregion(rx INTEGER, rz INTEGER, x INTEGER, z INTEGER, samples BLOB NOT NULL,
                     PRIMARY KEY(rx,rz,x,z)) WITHOUT ROWID;
                 CREATE TRIGGER IF NOT EXISTS far_surface_changed AFTER INSERT ON surface BEGIN
@@ -142,6 +153,7 @@ internal sealed class SurfaceStore : IDisposable
                 foreach (string key in new[]{"$rx","$rz","$x","$z"}) cmd.Parameters.Add(key,SqliteType.Integer);
             write.Parameters.Add("$src",SqliteType.Integer); write.Parameters.Add("$data",SqliteType.Blob);
             read.Prepare(); write.Prepare();
+            Survey=new(db,this,surveyMaterials,voxelPriorities);
         }
         catch { db.Dispose(); throw; }
     }
@@ -316,6 +328,7 @@ internal sealed class SurfaceStore : IDisposable
         cmd.Parameters.AddWithValue("$top",top); cmd.Parameters.AddWithValue("$block",block);
         cmd.ExecuteNonQuery();
         oceans[pos]=water;
+        Survey.Observe(pos,water);
         revisions[pos]=++Writes;
         return true;
     }
@@ -329,6 +342,7 @@ internal sealed class SurfaceStore : IDisposable
         cmd.Parameters.AddWithValue("$x",pos.X); cmd.Parameters.AddWithValue("$z",pos.Z);
         cmd.ExecuteNonQuery();
         oceans.Remove(pos);
+        Survey.Observe(pos,Get(pos,true));
         revisions[pos]=++Writes;
         return true;
     }
@@ -343,8 +357,11 @@ internal sealed class SurfaceStore : IDisposable
         cmd.Parameters.AddWithValue("$x",pos.X); cmd.Parameters.AddWithValue("$z",pos.Z);
         cmd.ExecuteNonQuery();
         keys.Remove(pos);
+        int slot=MapSlot(pos);
+        if (mapColumns[slot].Pos==pos) mapColumns[slot]=default;
         Drop(pos);
         UpdateFar(pos,null);
+        Survey.Observe(pos,oceans.GetValueOrDefault(pos));
         revisions[pos]=++Writes;
         return true;
     }
@@ -435,6 +452,7 @@ internal sealed class SurfaceStore : IDisposable
         keys[pos]=value.Source; Keep(pos,value); Writes++;
         if (regions.ContainsKey(FarPage(pos))) UpdateFar(pos,FarSurface.From(value));
         ForgetOcean(pos);
+        Survey.Observe(pos,value);
         if (old!=null || revisions.ContainsKey(pos)) revisions[pos]=Writes;
         return true;
     }
@@ -447,5 +465,5 @@ internal sealed class SurfaceStore : IDisposable
         region[i]=value;
     }
 
-    public void Dispose() { read.Dispose(); write.Dispose(); db.Dispose(); }
+    public void Dispose() { try { Survey.Flush(); } finally { read.Dispose(); write.Dispose(); db.Dispose(); } }
 }

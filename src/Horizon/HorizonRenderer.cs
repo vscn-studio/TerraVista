@@ -122,6 +122,7 @@ internal sealed class HorizonRenderer : IRenderer
         {
             // The scene projection includes zoom, aspect ratio and supersampling.
             ProjectionScale=Math.Max(1,(int)MathF.Round(api.Render.FrameHeight*Math.Abs(api.Render.CurrentProjectionMatrix[5])/128))*64;
+            if (dt>1f/60) stream.SlowFrame();
             PrepareTiles(view,Math.Clamp((1000.0/60-dt*1000)*0.35,0.25,1.5));
         }
         if (drawList.Count==0) return;
@@ -153,7 +154,8 @@ internal sealed class HorizonRenderer : IRenderer
                 continue;
             }
             uploaded.TryGetValue(t, out var old);
-            if (transfer==null && old!=null && !HorizonOwnership.CanReplace(ready[t],versions.GetValueOrDefault(t),
+            if (g.Survey && transfer==null && old!=null && view.Refines(t) && ready[t]?.Contains((byte)2)==true) continue;
+            if (!g.Survey && transfer==null && old!=null && !HorizonOwnership.CanReplace(ready[t],versions.GetValueOrDefault(t),
                 g.ColumnCoverage,g.Revisions,g.SurfaceTriangles>0)) continue;
             if (g.SurfaceTriangles > 0)
             {
@@ -235,7 +237,7 @@ internal sealed class HorizonRenderer : IRenderer
         previousView = view;
         if (spaceFreed && waitingForSpace.Count>0)
         {
-            foreach (var t in waitingForSpace) if (view.Selected.Contains(t)) stream.Retry(t);
+            foreach (var t in waitingForSpace) if (view.Resident.Contains(t)) stream.Retry(t);
             waitingForSpace.Clear();
         }
         spaceFreed=false;
@@ -388,6 +390,19 @@ internal sealed class HorizonRenderer : IRenderer
 
     private void RebuildSelection(HorizonView view)
     {
+        if (!view.Overview)
+        {
+            drop.Clear();
+            foreach (var (t,mask) in ready)
+            {
+                var parent=view.SurveyTile(ColumnPos.At(t.X,t.Z));
+                if (t.Size>=parent.Size || view.Refines(t) ||
+                    previousView?.Selected==view.Selected && !changedRegions.Contains(HorizonOwnership.Region(t))) continue;
+                if (ready.TryGetValue(parent,out var broad) && broad!=null &&
+                    HorizonOwnership.CanHandOff(t,mask,versions.GetValueOrDefault(t),broad,versions.GetValueOrDefault(parent))) drop.Add(t);
+            }
+            foreach (var t in drop) { changedRegions.Add(HorizonOwnership.Region(t)); Release(t); }
+        }
         var changed=ownership.Select(view,ready,versions,changedRegions);
         drawList.Clear();
         foreach (var tile in ownership.Owners)
@@ -396,12 +411,14 @@ internal sealed class HorizonRenderer : IRenderer
         drop.Clear();
         foreach (var t in ready.Keys)
             if (!ownership.Owners.Contains(t) && (!view.Resident.Contains(t) ||
-                waitingForSpace.Count>0 && !view.Selected.Contains(t))) drop.Add(t);
-        foreach (var t in drop)
+                waitingForSpace.Count>0 && !view.Selected.Contains(t) &&
+                t!=view.SurveyTile(ColumnPos.At(t.X,t.Z)))) drop.Add(t);
+        foreach (var t in drop) Release(t);
+        void Release(HorizonTile t)
         {
             ready.Remove(t);
             versions.Remove(t);
-            if (!uploaded.Remove(t,out var g)) continue;
+            if (!uploaded.Remove(t,out var g)) return;
             spaceFreed=true;
             tileBytes-=g.Bytes;
             g.Ref?.Dispose();

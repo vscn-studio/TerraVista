@@ -15,6 +15,22 @@ internal sealed class HorizonClient : IDisposable
     private readonly ClientMain game;
     private readonly ServerPacketHandler<Packet_Server> originalChannels;
     private IClientNetworkChannel? channel;
+    private IClientNetworkChannel? surveyChannel;
+    private readonly Dictionary<(HorizonTile Tile,int Step),(long Ticket,long Sent,byte[]? Columns)> surveyPending=[];
+    private readonly HashSet<(HorizonTile Tile,int Step)> surveyed=[],surveyPartial=[];
+    private readonly Dictionary<(HorizonTile Tile,int Step),byte[]> surveyAttempted=[];
+    private readonly HashSet<(HorizonTile Tile,int Step)> surveyDetailDone=[];
+    private readonly Dictionary<HorizonTile,byte[]> missingPages=[];
+    private HorizonTile[]? surveyPlan;
+    private HorizonTile[] surveyDetails=[];
+    private int detailSurveyCursor;
+    private int surveyCursor,surveyRadius,surveyX,surveyZ;
+    private long nextSurveyRefresh;
+    private long detailAfter;
+    private long nextBackground;
+    private bool generatesMissing;
+    private ColumnPos? background;
+    private int extended;
     private IClientNetworkChannel? settingsChannel;
     public event Action<ServerSettingsReply>? ServerSettingsReceived;
     private readonly long tick,captureTick;
@@ -30,7 +46,7 @@ internal sealed class HorizonClient : IDisposable
     private readonly Dictionary<ColumnPos,(long Sent,long Ticket)> awaitingPatches=[];
     private long patchTicket;
     private ViewRequest? previous;
-    private int observed, saved, serverLimit = 32768;
+    private int observed, saved, serverLimit = TerraVistaConfig.MaxRadius;
     private bool overview;
     private bool disposed;
 
@@ -79,6 +95,9 @@ internal sealed class HorizonClient : IDisposable
                 settingsChannel = api.Network.RegisterChannel(HorizonServer.SettingsChannelName)
                     .RegisterMessageType<ServerSettingsRequest>().RegisterMessageType<ServerSettingsReply>()
                     .SetMessageHandler<ServerSettingsReply>(ReceiveSettings);
+            if (surveyChannel==null && Advertised(HorizonServer.SurveyChannelName))
+                surveyChannel=api.Network.RegisterChannel(HorizonServer.SurveyChannelName)
+                    .RegisterMessageType<SurveyRequest>().RegisterMessageType<SurveyReply>().SetMessageHandler<SurveyReply>(ReceiveSurvey);
         }
         finally { originalChannels(packet); }
     }
@@ -89,7 +108,7 @@ internal sealed class HorizonClient : IDisposable
         var b = api.World.BlockAccessor;
         string path = SurfaceStore.DatabasePath(Path.Combine(GamePaths.Cache, "TerraVista"), api.World.SavegameIdentifier);
         var models=new VoxelModels(api);
-        stream = new(path, b.MapSizeX, b.MapSizeZ, api.Logger,models);
+        stream = new(path, b.MapSizeX, b.MapSizeZ, api.Logger,models,WorldSurvey.VisibleBlocks(api.World.Blocks));
         renderer = new(api, stream, config.HorizonDistanceBlocks,models,config.TextureOptimization);
         api.Logger.Notification("TerraVista horizon ready (radius {0} blocks).", config.HorizonDistanceBlocks);
     }
@@ -116,7 +135,18 @@ internal sealed class HorizonClient : IDisposable
     {
         var key = new ColumnPos(reply.X, reply.Z);
         if (disposed || stream == null || !awaiting.Remove(key)) return;
-        serverLimit = Math.Clamp(reply.Limit, 256, 32768);
+        serverLimit = Math.Clamp(reply.Limit, 256, TerraVistaConfig.MaxRadius);
+        if (background==key)
+        {
+            background=null;
+            if (reply.Coarse is {Length:WorldSurvey.ColumnBytes} cell && ValidSamples(cell))
+            {
+                var t=WorldSurvey.Tile(key); int i=WorldSurvey.Index(key);
+                var page=new SurveyReply {X=t.X,Z=t.Z,Checked=new byte[WorldSurvey.Count/8],Samples=new byte[WorldSurvey.Bytes]};
+                WorldSurvey.Mark(page.Checked,i); cell.CopyTo(page.Samples,i*WorldSurvey.ColumnBytes);
+                stream.Receive(page); extended++; return;
+            }
+        }
         stream.Receive(reply);
         if (reply.Samples!=null && reply.Source==(int)SurfaceSource.Saved) saved++;
     }
@@ -126,7 +156,7 @@ internal sealed class HorizonClient : IDisposable
         var origin=new ColumnPos(reply.X,reply.Z);
         if (disposed || stream==null || !awaitingPatches.TryGetValue(origin,out var request) ||
             reply.Ticket!=0 && reply.Ticket!=request.Ticket) return;
-        serverLimit=Math.Clamp(reply.Limit,256,32768);
+        serverLimit=Math.Clamp(reply.Limit,256,TerraVistaConfig.MaxRadius);
         int width=HorizonView.PatchWidth;
         if (reply.Columns.Count>width*width || reply.Columns.Any(c=>c.Source is not ((int)SurfaceSource.Saved or (int)SurfaceSource.TerrainSnapshot) ||
             (uint)(c.X-reply.X)>=width || (uint)(c.Z-reply.Z)>=width || c.Samples is not {Length:>0 and <=SurfaceColumn.MaxArchiveBytes})) return;
@@ -139,6 +169,153 @@ internal sealed class HorizonClient : IDisposable
         saved+=reply.Columns.Count(c=>c.Source==(int)SurfaceSource.Saved);
     }
 
+    private void ReceiveSurvey(SurveyReply reply)
+    {
+        var tile=new HorizonTile(reply.X,reply.Z,WorldSurvey.Size);
+        var key=(tile,reply.Step);
+        if (disposed || stream==null || reply.Step is not (1 or 2 or 4 or 8 or 16) ||
+            !surveyPending.TryGetValue(key,out var pending) || pending.Ticket!=reply.Ticket) return;
+        surveyPending.Remove(key);
+        serverLimit=Math.Clamp(reply.Limit,256,TerraVistaConfig.MaxRadius);
+        if (!config.UseServerAssistance) return;
+        if (reply.Checked is not {Length:WorldSurvey.Count/8} mask ||
+            reply.Voxels is {Length:>SurveyVoxels.MaxPayload} ||
+            reply.Samples is {} values && values.Length!=WorldSurvey.PageSize(reply.Step))
+        { surveyPartial.Add(key); return; }
+        generatesMissing=reply.GeneratesMissing;
+        var b=api.World.BlockAccessor;
+        if (reply.Samples is {} samples && !ValidSamples(samples)) return;
+        if (pending.Columns is {} requested)
+        {
+            if (!surveyAttempted.TryGetValue(key,out var attempted)) surveyAttempted[key]=attempted=new byte[WorldSurvey.Count/8];
+            for (int i=0;i<requested.Length;i++) attempted[i]|=requested[i];
+        }
+        bool complete=true;
+        for (int z=0;z<WorldSurvey.Columns && tile.Z/32+z<b.MapSizeZ/32 && complete;z++)
+        for (int x=0;x<WorldSurvey.Columns && tile.X/32+x<b.MapSizeX/32;x++)
+            if (!WorldSurvey.Has(mask,z*WorldSurvey.Columns+x)) { complete=false; break; }
+        if (complete) surveyed.Add(key); else surveyPartial.Add(key);
+        missingPages.TryGetValue(tile,out var missing);
+        for (int i=0;i<mask.Length;i++)
+        {
+            byte absent=reply.Missing is {Length:WorldSurvey.Count/8} missingBits ? missingBits[i] : (byte)0;
+            if (absent!=0 && missing==null) missingPages[tile]=missing=new byte[mask.Length];
+            if (missing!=null) missing[i]=(byte)((missing[i]&~mask[i])|absent);
+        }
+        if (missing!=null && !missing.AsSpan().ContainsAnyExcept((byte)0)) missingPages.Remove(tile);
+        stream.Receive(reply);
+    }
+
+    private bool ValidSamples(byte[] samples)
+    {
+        int height=api.World.BlockAccessor.MapSizeY,blocks=api.World.Blocks.Count;
+        for (int i=0;i<samples.Length/6;i++)
+        {
+            var s=WorldSurvey.Read(samples,i);
+            if (s.Height>height || (uint)s.Block>=blocks || (s.Height==0)!=(s.Block==0)) return false;
+        }
+        return true;
+    }
+
+    private void ExtendSavedArea(HorizonView plan,long now,int radius)
+    {
+        if (!generatesMissing || now<nextBackground || stream!.UnderFramePressure || awaiting.Count!=0 || surveyPending.Count!=0 ||
+            surveyCursor<plan.SurveyPages.Length || missingPages.Count==0) return;
+        nextBackground=now+10000;
+        // Grow from the nearest missing column outside the handoff band. No
+        // generation request is sent for intentional air or unreadable data.
+        double best=(double)radius*radius;
+        HorizonTile? nearest=null;
+        foreach (var t in plan.SurveyPages)
+        {
+            double near=t.DistanceSquared(plan.CenterX,plan.CenterZ);
+            if (near<best && missingPages.ContainsKey(t)) { best=near; nearest=t; }
+        }
+        if (nearest is not {} tile) return;
+        var bits=missingPages[tile];
+        ColumnPos? first=null;
+        best=(double)radius*radius;
+        for (int group=0;group<bits.Length;group++)
+        {
+            uint available=bits[group];
+            while (available!=0)
+            {
+                int i=8*group+System.Numerics.BitOperations.TrailingZeroCount(available);
+                available&=available-1;
+                var p=new ColumnPos(tile.X/32+i%WorldSurvey.Columns,tile.Z/32+i/WorldSurvey.Columns);
+                double dx=p.X*32+16-plan.CenterX,dz=p.Z*32+16-plan.CenterZ,d=dx*dx+dz*dz;
+                if (d>=best || d<=(double)(plan.Native+128)*(plan.Native+128)) continue;
+                first=p; best=d;
+            }
+        }
+        if (first is not {} key) { missingPages.Remove(tile); nextBackground=now+250; return; }
+        int index=WorldSurvey.Index(key);
+        missingPages[WorldSurvey.Tile(key)][index>>3]&=(byte)~(1<<(index&7));
+        awaiting[key]=now;
+        background=key;
+        channel!.SendPacket(new SurfaceRequest {X=key.X,Z=key.Z,Background=true,RayVersion=FarSurface.Version});
+    }
+
+    private void Survey(HorizonView plan,long now,int radius)
+    {
+        if (surveyChannel==null || stream==null || !stream.CanSurvey) return;
+        // Revisit changes saved outside the player's native view, including
+        // previously empty regions populated by another player or a pregenerator.
+        if (nextSurveyRefresh==0) nextSurveyRefresh=now+120000;
+        if (now>=nextSurveyRefresh && surveyPending.Count==0 && surveyCursor>=plan.SurveyPages.Length)
+        {
+            surveyed.Clear(); surveyPartial.Clear(); surveyAttempted.Clear(); surveyDetailDone.Clear();
+            surveyCursor=detailSurveyCursor=0; nextSurveyRefresh=now+120000;
+        }
+        if (surveyPlan!=plan.SurveyPages || surveyRadius!=radius)
+        {
+            if (surveyRadius!=radius || surveyX!=plan.CenterX || surveyZ!=plan.CenterZ) surveyPartial.Clear();
+            surveyPlan=plan.SurveyPages; surveyCursor=0; surveyRadius=radius; surveyX=plan.CenterX; surveyZ=plan.CenterZ;
+            surveyDetails=surveyPlan.Where(t=>plan.SurveyResolution(t)<16).OrderBy(t=>t.DistanceSquared(plan.CenterX,plan.CenterZ)).ToArray();
+            detailSurveyCursor=0; surveyDetailDone.Clear();
+        }
+        foreach (var (t,job) in surveyPending)
+            if (now-job.Sent>30000) { surveyPending.Remove(t); surveyCursor=0; }
+        // Broad coverage and fine column batches share four bounded server slots.
+        // Finish nearby pages before spending fine reads on smaller projections.
+        int slots=2;
+        for (int scan=0;scan<48 && surveyPending.Count(j=>j.Key.Step==16)<slots && surveyCursor<surveyPlan.Length;scan++)
+        {
+            var t=surveyPlan[surveyCursor++];
+            var key=(t,16);
+            if (surveyed.Contains(key) || surveyPartial.Contains(key) || surveyPending.ContainsKey(key) ||
+                t.DistanceSquared(plan.CenterX,plan.CenterZ,16)>(double)radius*radius) continue;
+            long ticket=++patchTicket;
+            surveyPending[key]=(ticket,now,null);
+            surveyChannel.SendPacket(new SurveyRequest {X=t.X,Z=t.Z,Ticket=ticket,Radius=radius,IncludeVoxels=true});
+        }
+        int fineSlots=stream.UnderFramePressure ? 1 : 2;
+        int cursor=detailSurveyCursor;
+        for (int scan=0;scan<Math.Min(8,surveyDetails.Length) && surveyPending.Count<4 && surveyPending.Count(j=>j.Key.Step<16)<fineSlots;scan++)
+        {
+            int index=cursor;
+            var t=surveyDetails[cursor++];
+            if (cursor==surveyDetails.Length) cursor=0;
+            if (!surveyed.Contains((t,16)) && !surveyPartial.Contains((t,16))) continue;
+            bool unfinished=false;
+            for (int step=WorldSurvey.MinStep;step<16;step*=2)
+            {
+                var key=(t,step);
+                if (surveyDetailDone.Contains(key)) continue;
+                unfinished=true;
+                if (surveyPending.ContainsKey(key)) break;
+                surveyAttempted.TryGetValue(key,out var attempted);
+                var columns=plan.SurveyColumns(t,step,attempted,unavailable:missingPages.GetValueOrDefault(t));
+                if (columns==null) { surveyDetailDone.Add(key); unfinished=false; continue; }
+                long ticket=++patchTicket;
+                surveyPending[key]=(ticket,now,columns);
+                surveyChannel.SendPacket(new SurveyRequest {X=t.X,Z=t.Z,Ticket=ticket,Radius=radius,Step=step,IncludeVoxels=true,Columns=columns});
+                break;
+            }
+            if (!unfinished && index==detailSurveyCursor) detailSurveyCursor=cursor;
+        }
+    }
+
     private void Tick(float dt)
     {
         if (disposed || api.World.Player?.Entity is not {} player || player.Pos.Dimension != 0) return;
@@ -147,6 +324,7 @@ internal sealed class HorizonClient : IDisposable
         int native = Math.Max(32, w.LastApprovedViewDistance > 0 ? Math.Min(w.DesiredViewDistance, w.LastApprovedViewDistance) : w.DesiredViewDistance);
         renderer.Native = native; renderer.Distance = config.HorizonDistanceBlocks;
         bool assist = config.UseServerAssistance && channel?.Connected == true;
+        bool surveyAssist=assist && surveyChannel?.Connected==true && !overview;
         var cam = player.CameraPos;
         var b = api.World.BlockAccessor;
         var cameraColumn=b.GetMapChunk((int)cam.X>>5,(int)cam.Z>>5);
@@ -158,12 +336,21 @@ internal sealed class HorizonClient : IDisposable
         int heading=forwardX*forwardX+forwardZ*forwardZ < 0.001 ? previous?.Heading ?? 0 :
             ((int)Math.Round(Math.Atan2(forwardX,forwardZ)*16/Math.PI)+32)%32;
         int pitch=(int)Math.Round(Math.Asin(Math.Clamp(-cameraMatrix[6],-1,1))*32/Math.PI);
-        var view = new ViewRequest(((int)cam.X & -32) + 16, ((int)cam.Z & -32) + 16,
+        // The entire local refinement band already runs in every direction.
+        // Retain its initial gaze until movement or a range change requires a new plan.
+        int cx=((int)cam.X & -32)+16,cz=((int)cam.Z & -32)+16;
+        if (surveyAssist && config.HorizonDistanceBlocks>=HorizonView.RefinementRange(native) &&
+            previous is {SurveyAssistance:true} old && old.X==cx && old.Z==cz && old.Radius==config.HorizonDistanceBlocks)
+        { heading=old.Heading; pitch=old.Pitch; }
+        var view = new ViewRequest(cx,cz,
             config.HorizonDistanceBlocks, native, heading, assist, serverLimit,MathF.Sqrt(game.frustumCuller.lod0BiasSq),
             Math.Max(0,((int)cam.Y-b.MapSizeY)&-128),overview,pitch,Math.Max(0,((int)cam.Y-ground)&-32),
-            config.PreloadDistanceBlocks,(float)Math.Sqrt(game.frustumCuller.lod2BiasSq),renderer.ProjectionScale);
+            config.PreloadDistanceBlocks,(float)Math.Sqrt(game.frustumCuller.lod2BiasSq),renderer.ProjectionScale,
+            surveyAssist,((int)cam.Y & -32)+16);
         if (view != previous)
         {
+            if (surveyAssist && (previous is not {} oldView || Math.Abs((long)oldView.X-cx)>native+128 ||
+                Math.Abs((long)oldView.Z-cz)>native+128)) detailAfter=Environment.TickCount64+1000;
             previous = view;
             stream.SetView(view);
         }
@@ -181,17 +368,28 @@ internal sealed class HorizonClient : IDisposable
                 .Distance(cam.X,cam.Z)>radius+32) awaitingPatches.Remove(pair.Key);
         if (stream.View is not {} plan || plan.CenterX!=view.X || plan.CenterZ!=view.Z ||
             plan.RequestRadius!=requestRadius || plan.Overview!=overview) return;
-        int patchSlots=requestRadius>=8192 ? 4 : 2;
-        while (awaitingPatches.Count<patchSlots && stream.TryRequestPatch(out var origin))
+        if (plan.SurveyAssistance)
+        {
+            Survey(plan,now,Math.Min(view.Radius,serverLimit));
+            if (now<detailAfter) return;
+            ExtendSavedArea(plan,now,Math.Min(view.Radius,serverLimit));
+            if (stream.UnderFramePressure) detailAfter=now+300;
+        }
+        while (awaitingPatches.Count<plan.PatchSlots && stream.TryRequestPatch(out var origin))
         {
             long ticket=++patchTicket;
             if (!awaitingPatches.TryAdd(origin,(now,ticket))) continue;
-            ulong detail=0;
+            ulong detail=0,skip=0;
             for (int i=0;i<64;i++)
-                if (plan.NeedsVolume(new(origin.X+i%8,origin.Z+i/8))) detail|=1UL<<i;
-            channel.SendPacket(new SurfacePatchRequest {X=origin.X,Z=origin.Z,DetailMask=detail,Ticket=ticket,RayVersion=FarSurface.Version});
+            {
+                var p=new ColumnPos(origin.X+i%8,origin.Z+i/8);
+                if (plan.SurveyAssistance && !plan.Refines(new(p.X*32,p.Z*32,32))) skip|=1UL<<i;
+                else if (plan.NeedsVolume(p)) detail|=1UL<<i;
+            }
+            channel.SendPacket(new SurfacePatchRequest {X=origin.X,Z=origin.Z,DetailMask=detail,SkipMask=skip,Ticket=ticket,RayVersion=FarSurface.Version});
         }
-        for (int i = 0; i < 6 && awaiting.Count < 12 && stream.TryRequest(out var p); i++)
+        int slots=plan.SurveyAssistance ? 3 : 12;
+        for (int i=0;i<6 && awaiting.Count<slots && stream.TryRequest(out var p);i++)
         {
             double dx = cam.X - (p.X*32+16), dz = cam.Z - (p.Z*32+16);
             if (dx*dx + dz*dz > radius*radius || !awaiting.TryAdd(p, now)) continue;
@@ -292,7 +490,8 @@ internal sealed class HorizonClient : IDisposable
 
     public string Statistics() => $"TerraVista | {renderer?.Statistics() ?? "waiting for world"} | " +
         $"captured={observed}, server columns={saved}, cache reads={stream?.Restored ?? 0}, " +
-        $"writes={stream?.Writes ?? 0}, assistance={(config.UseServerAssistance && channel?.Connected == true ? "on" : "off")}, preload={config.PreloadDistanceBlocks} blocks";
+        $"writes={stream?.Writes ?? 0}, assistance={(config.UseServerAssistance && channel?.Connected == true ? "on" : "off")}, preload={config.PreloadDistanceBlocks} blocks"+
+        (stream?.View is {SurveyAssistance:true} ? $", saved-world survey={surveyed.Count+surveyPartial.Count} pages visited, background columns={extended}" : "");
 
     private void Close()
     {
@@ -302,7 +501,11 @@ internal sealed class HorizonClient : IDisposable
         lock (captures) { captures.Clear(); captureKeys.Clear(); }
         awaiting.Clear(); awaitingPatches.Clear(); previous = null;
         observedClimate.Clear();
-        observed = saved = 0; serverLimit = 32768; overview=false;
+        surveyPending.Clear(); surveyed.Clear(); surveyPartial.Clear(); surveyAttempted.Clear(); surveyDetailDone.Clear();
+        missingPages.Clear(); surveyPlan=null; nextSurveyRefresh=nextBackground=0;
+        surveyDetails=[]; surveyCursor=detailSurveyCursor=surveyRadius=0;
+        observed = saved = 0; serverLimit = TerraVistaConfig.MaxRadius; overview=false;
+        background=null; extended=0; generatesMissing=false;
     }
     public void Dispose()
     {

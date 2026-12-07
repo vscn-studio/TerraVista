@@ -18,7 +18,9 @@ uniform sampler2D atlas4;
 uniform sampler2D atlas5;
 uniform sampler2D atlas6;
 uniform sampler2D atlas7;
-uniform vec4 cacheSettings; // published slots, maximum distance level, mip filtering, final level
+uniform vec4 cacheSettings; // published slots, maximum reduction level, mip filtering, final level
+uniform float textureNativeDetail;
+uniform float textureAverageAllowed;
 flat in int modelFlags;
 flat in vec2 modelOwner;
 flat in float modelOwnerY;
@@ -92,6 +94,7 @@ uniform vec3 murkColor;
 uniform float sunSpecular;
 uniform float windSpeed;
 uniform vec2 terrainLight;
+uniform vec3 sun;
 uniform float radius;
 uniform float nativeRadius;
 uniform int overview;
@@ -153,11 +156,12 @@ vec4 sampleGrass(int page,vec2 origin,vec2 extent,vec2 uv,vec2 gx,vec2 gy,vec2 a
 vec4 cachedFace(int flags,vec2 uv,float footprint,vec2 axis) {
     const int grid=16;
     float cell=float(textureSize(atlas7,0).x/grid);
-    float dist=length(relativePos.xz);
-    float level=dist>=8192.0 ? cacheSettings.y : min(cacheSettings.y,step(512.0,dist)+step(2048.0,dist));
-    level=max(level,float((flags>>6)&7));
+    // Derivatives account for distance, FOV, zoom and the face's screen area.
+    float level=cacheSettings.y>0.0 ? clamp(log2(max(1.0,cell*footprint)),0.0,cacheSettings.y) : 0.0;
+    level=max(level,float((flags>>6)&15));
     if (cacheSettings.z>0.0)
         level=clamp(max(level,log2(max(1.0,cell*footprint))),0.0,cacheSettings.w);
+    else level=floor(level+0.5);
     // At fractional LOD both bilinear footprints must stay inside this cell.
     float inset=0.5*exp2(ceil(level))/cell;
     int slot=(flags>>15)-1;
@@ -270,7 +274,20 @@ vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shad
         axis*=min(1.0,1.0/max(length(axis),0.0001));
     }
     bool cached=(flags>>15)>0 && cacheSettings.x>0.0;
-    vec4 tex=cached ? cachedFace(flags,worldUV,footprint,axis) : sampleFace(page,rect.xy,size,worldUV,gx,gy,axis);
+    float nativeWeight=0.0;
+    if (cached && textureNativeDetail>0.0) {
+        float cell=float(textureSize(atlas7,0).x/16);
+        nativeWeight=1.0-smoothstep(0.5,1.0,cell*footprint);
+    }
+    vec4 tex;
+    // The per-face material table also covers opaque sprites outside the cache.
+    // A fixed 1x1 selection needs no private atlas or source texture fetch.
+    if ((flags&1024)!=0 && (textureAverageAllowed>1.5 || textureAverageAllowed>0.0 && footprint>=1.8)) tex=vec4(info.rgb,1.0);
+    else if (!cached || nativeWeight>=1.0) tex=sampleFace(page,rect.xy,size,worldUV,gx,gy,axis);
+    else {
+        tex=cachedFace(flags,worldUV,footprint,axis);
+        if (nativeWeight>0.0) tex=mix(tex,sampleFace(page,rect.xy,size,worldUV,gx,gy,axis),nativeWeight);
+    }
     opacity=tex.a;
     if ((flags&16)!=0 && tex.a<0.25) discard;
     vec3 filtered=mix(tex.rgb,info.rgb,smoothstep(0.85,1.8,minor));

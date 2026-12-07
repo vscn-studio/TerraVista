@@ -51,6 +51,18 @@ internal sealed class HorizonOwnership
         return true;
     }
 
+    internal static bool CanHandOff(HorizonTile child,byte[]? childMask,int[]? childVersions,byte[] parentMask,int[]? parentVersions)
+    {
+        int parentSpan=(int)Math.Sqrt(parentMask.Length);
+        int span=child.Size/32,x0=child.X/32&(parentSpan-1),z0=child.Z/32&(parentSpan-1);
+        for (int z=0;z<span;z++) for (int x=0;x<span;x++)
+        {
+            int i=z*span+x,p=(z0+z)*parentSpan+x0+x;
+            if ((childMask?[i]??2)>0 && parentMask[p]==0 || (childVersions?[i]??0)>(parentVersions?[p]??0)) return false;
+        }
+        return true;
+    }
+
     public HashSet<ColumnPos>? Select(HorizonView view, Dictionary<HorizonTile, byte[]?> ready, Dictionary<HorizonTile,int[]> versions,
         HashSet<ColumnPos>? changed=null)
     {
@@ -99,7 +111,7 @@ internal sealed class HorizonOwnership
                     Array.Clear(Steps,i,end-start); Array.Clear(revisions,i,end-start); Array.Clear(quality,i,end-start);
                 }
             }
-            foreach (var t in ready.Keys)
+            foreach (var t in counts.Keys)
                 if (changed.Contains(Region(t))) { counts.Remove(t); Owners.Remove(t); }
         }
         fallback.Clear();

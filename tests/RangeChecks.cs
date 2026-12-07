@@ -32,17 +32,21 @@ internal static class RangeChecks
             var watch=Stopwatch.StartNew();
             using var store=new SurfaceStore(path);
             var view=new HorizonView(radius,radius,radius,128,0,-1,dimension,dimension,false,altitude:30000);
+            var models=new VoxelModels([new(true,false,false,false,false,0),default,
+                new(false,false,false,false,false,0x416e88,LiquidInset:0.125f,Water:true)],[]);
             var ready=new Dictionary<HorizonTile,byte[]?>();
             long area=0,quads=0;
-            foreach (var t in view.BuildOrder)
+            foreach (var t in view.Tiles)
             {
-                var geometry=SurfaceMesher.Build(store,t,dimension,dimension,view);
+                var geometry=t.Size==WorldSurvey.Size ? SurveyMesher.Build(store.Survey,t,dimension,dimension,models,false) :
+                    SurfaceMesher.Build(store,t,dimension,dimension,view);
                 var mesh=geometry.Mesh;
                 ready[t]=geometry.ColumnCoverage;
                 quads+=mesh.VerticesCount/4;
                 for (int i=0;i<mesh.VerticesCount;i+=4)
                 {
-                    if (mesh.Uv[2*i]!=2 || mesh.Uv[2*i+1]!=0) throw new Exception("Unexpected surface in water disk.");
+                    if (Math.Abs(mesh.Uv[2*i])!=2) throw new Exception("Unexpected material in water disk.");
+                    if (mesh.Uv[2*i+1]!=0) continue;
                     area+=(long)(mesh.xyz[(i+2)*3]-mesh.xyz[i*3])*(long)(mesh.xyz[(i+2)*3+2]-mesh.xyz[i*3+2]);
                 }
             }
@@ -52,6 +56,7 @@ internal static class RangeChecks
                 !owners.Covers(new(0,1024)) || !owners.Covers(new(2047,1024)) ||
                 !owners.Covers(new(1024,0)) || !owners.Covers(new(1024,2047)) || owners.Covers(new(0,0)))
                 throw new Exception("Incorrect ownership or surface area at a 32768-block radius.");
+            if (quads>view.Tiles.Length*12L) throw new Exception("Uniform ocean geometry grew with column count.");
             Console.WriteLine($"32768-block CPU water disk: {columns:N0} columns, {view.Tiles.Length} tiles, {quads:N0} quads, " +
                 $"{area:N0} covered block tops, {watch.Elapsed.TotalSeconds:F2}s index/mesh/ownership, " +
                 $"{Process.GetCurrentProcess().PeakWorkingSet64>>20} MiB process peak working set.");

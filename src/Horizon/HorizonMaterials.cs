@@ -120,7 +120,7 @@ internal sealed class HorizonMaterials : IDisposable
             int texel=id*Entries+face*2;
             int flags=(leaves?16:0) | (water?32:0);
             if (overlay>=0 && face!=5) flags |= OverlayFlag;
-            Define(texel*4,sub,flags, !leaves && !water && b.RenderPass==EnumChunkRenderPass.Opaque && SurfaceCapture.UsesCubeFaces(b));
+            Define(texel*4,sub,flags, !leaves && !water && b.RenderPass is (EnumChunkRenderPass.Opaque or EnumChunkRenderPass.TopSoil) && SurfaceCapture.UsesCubeFaces(b));
         }
         if (overlay>=0) Define((id*Entries+12)*4,overlay,0);
         if (water && b is IBlockFlowing liquid && liquid.FlowNormali is {} flow)
@@ -147,7 +147,7 @@ internal sealed class HorizonMaterials : IDisposable
         table[k]=p.x1; table[k+1]=p.y1; table[k+2]=p.x2; table[k+3]=p.y2;
         int avg=atlas.GetAverageColor(sub);
         table[k+4]=(avg&255)/255f; table[k+5]=((avg>>8)&255)/255f; table[k+6]=((avg>>16)&255)/255f;
-        int atlasFlags = (p.atlasNumber+1) | flags;
+        int atlasFlags = (p.atlasNumber+1) | flags | (cache ? 1<<10 : 0);
         if (cache) cacheableFaces.Add((sub, k+7, atlasFlags));
         table[k+7] = atlasFlags | (cache ? Cache.Register(sub,p,k+7) : 0);
     }

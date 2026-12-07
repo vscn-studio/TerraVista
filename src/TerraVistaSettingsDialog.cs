@@ -9,7 +9,7 @@ internal sealed class TerraVistaSettingsDialog(ICoreClientAPI api, HorizonClient
     public override string ToggleKeyCombinationCode => Hotkey;
     private enum Page { Terrain, Textures, Server }
     private const int Width = 420;
-    private static readonly int[] Resolutions = [1, 2, 4, 8, 16, 32, 64];
+    private static readonly int[] Resolutions = [1, 2, 4, 8, 16, 32, 64, 128, 256];
     private Page page;
     private TerraVistaConfig client = null!;
     private ServerSettingsReply? server;
@@ -90,7 +90,7 @@ internal sealed class TerraVistaSettingsDialog(ICoreClientAPI api, HorizonClient
         switch (page)
         {
             case Page.Terrain:
-                AddSlider(composer, "distance", "radius", 74, client.HorizonDistanceBlocks, 256, 32768,
+                AddSlider(composer, "distance", "radius", 74, client.HorizonDistanceBlocks, 256, TerraVistaConfig.MaxRadius,
                     v => client.HorizonDistanceBlocks = v);
                 AddSlider(composer, "preload", "preload", 137, client.PreloadDistanceBlocks, 0, 4096,
                     v => client.PreloadDistanceBlocks = v);
@@ -133,24 +133,26 @@ internal sealed class TerraVistaSettingsDialog(ICoreClientAPI api, HorizonClient
     {
         AddSwitch(composer, "texture-enabled", 70, textures.Enabled, v => textures.Enabled = v);
         AddSwitch(composer, "texture-cache", 105, textures.CacheProcessedTextures, v => textures.CacheProcessedTextures = v);
-        AddResolution(composer, "texture-max", 141, Resolutions[2..], textures.MaxTextureResolution, max =>
+        AddResolution(composer, "texture-max", 141, [0,..Resolutions], textures.MaxTextureResolution, max =>
         {
             textures.MaxTextureResolution = max;
-            textures.MinTextureResolution = Math.Min(textures.MinTextureResolution, max);
-            int[] sizes = Resolutions.Where(v => v <= max).ToArray();
+            int limit=max==0 ? Resolutions[^1] : max;
+            int chosenMinimum=Math.Min(textures.MinTextureResolution,limit);
+            int[] sizes = Resolutions.Where(v => v <= limit).ToArray();
             var minimum = composer.GetDropDown("texture-min");
             minimum.SetSelectedIndex(0);
             minimum.SetList(sizes.Select(v => v.ToString()).ToArray(), sizes.Select(SizeLabel).ToArray());
-            minimum.SetSelectedIndex(Array.IndexOf(sizes, textures.MinTextureResolution));
+            minimum.SetSelectedIndex(Array.IndexOf(sizes, chosenMinimum));
+            textures.MinTextureResolution=chosenMinimum;
         });
-        AddResolution(composer, "texture-min", 176, Resolutions.Where(v => v <= textures.MaxTextureResolution).ToArray(),
+        AddResolution(composer, "texture-min", 176, Resolutions.Where(v => textures.MaxTextureResolution==0 || v <= textures.MaxTextureResolution).ToArray(),
             textures.MinTextureResolution, min => textures.MinTextureResolution = min);
         AddSwitch(composer, "texture-distance", 212, textures.DistanceBasedScaling, v => textures.DistanceBasedScaling = v);
         AddSwitch(composer, "texture-mipmaps", 247, textures.GenerateMipmaps, v => textures.GenerateMipmaps = v);
         AddNote(composer, T("texture-hint"), 287);
     }
 
-    private static string SizeLabel(int size) => $"{size} × {size}";
+    private static string SizeLabel(int size) => size==0 ? T("texture-native") : $"{size} × {size}";
 
     private static void AddResolution(GuiComposer composer, string key, int y, int[] sizes, int value, Action<int> change)
     {
@@ -171,7 +173,7 @@ internal sealed class TerraVistaSettingsDialog(ICoreClientAPI api, HorizonClient
         {
             AddSwitch(composer, "server-assist", 72, config.EnableWorldgenAssistance, v => config.EnableWorldgenAssistance = v);
             AddSwitch(composer, "server-generate", 109, config.GenerateMissingColumns, v => config.GenerateMissingColumns = v);
-            AddSlider(composer, "server-radius", "server-radius", 154, config.MaxDistanceBlocks, 256, 32768, v => config.MaxDistanceBlocks = v);
+            AddSlider(composer, "server-radius", "server-radius", 154, config.MaxDistanceBlocks, 256, TerraVistaConfig.MaxRadius, v => config.MaxDistanceBlocks = v);
             AddSlider(composer, "server-columns", "server-columns", 217, config.ConcurrentColumns, 1, 6, v => config.ConcurrentColumns = v, false);
         }
         else

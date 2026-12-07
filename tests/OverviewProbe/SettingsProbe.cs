@@ -111,16 +111,19 @@ public sealed class SettingsProbe : ModSystem
         Check(Window.GetSlider("distance").GetValue() == 511 && Window.GetSlider("preload").GetValue() == 127, "Legacy distances");
         Press("distance", GlKeys.Right);
         Tab(1);
-        Check(!Window.GetSwitch("texture-enabled").On && Window.GetSwitch("texture-cache").On &&
-            Window.GetDropDown("texture-max").SelectedValue == "32", "Legacy texture defaults");
+        Check(Window.GetSwitch("texture-enabled").On && Window.GetSwitch("texture-cache").On &&
+            Window.GetDropDown("texture-max").SelectedValue == "0" && Window.GetDropDown("texture-min").SelectedValue=="1",
+            "Missing settings did not select 1x1 through native");
+        screenshot="settings-native";
+        while (screenshot!=null) yield return 0;
         Press("texture-enabled"); Press("texture-cache"); Press("texture-distance"); Press("texture-mipmaps");
-        Press("texture-min", GlKeys.End); Press("texture-max", GlKeys.Home);
-        Check(Window.GetDropDown("texture-min").SelectedValue == "4", "Minimum follows maximum");
+        Press("texture-min", GlKeys.End); Press("texture-max", GlKeys.Down);
+        Check(Window.GetDropDown("texture-min").SelectedValue == "1", "Minimum follows maximum");
         Tab(2); Tab(0);
         Check(Window.GetSlider("distance").GetValue() == 512, "Terrain draft");
         Tab(1);
-        Check(Window.GetSwitch("texture-enabled").On && !Window.GetSwitch("texture-cache").On &&
-            Window.GetDropDown("texture-max").SelectedValue == "4", "Texture draft");
+        Check(!Window.GetSwitch("texture-enabled").On && !Window.GetSwitch("texture-cache").On &&
+            Window.GetDropDown("texture-max").SelectedValue == "1", "Texture draft");
         Tab(2);
         while (Window.GetElement("server-radius") == null) yield return 0;
         Check(!Window.GetSwitch("server-assist").On && !Window.GetSwitch("server-generate").On &&
@@ -130,7 +133,8 @@ public sealed class SettingsProbe : ModSystem
         Log("Cross-tab drafts, legacy values, disabled assistance and Cancel passed.");
 
         V(); Press("distance", GlKeys.Right); Press("preload", GlKeys.Right); Tab(1);
-        Press("texture-enabled"); Press("texture-max", GlKeys.Up); Press("texture-min", GlKeys.Up);
+        for (int i=0;i<5;i++) Press("texture-max", GlKeys.Down);
+        Press("texture-min", GlKeys.Down);
         Press("texture-distance"); Press("texture-mipmaps");
         screenshot = "settings-textures";
         while (screenshot != null) yield return 0;
@@ -168,5 +172,11 @@ public sealed class SettingsProbe : ModSystem
         while (!Regex.IsMatch(Stats(), @"texture cache=[1-9][0-9]*/256 sprites")) yield return 0;
         Check(ReferenceEquals(stream, Field(horizon, "stream")) && ReferenceEquals(renderer, Field(horizon, "renderer")), "Replaced terrain worker or renderer");
         Log("Cache released and repopulated with the same terrain worker and renderer.");
+        V(); Tab(1); Press("texture-max",GlKeys.Home); Press("texture-max",GlKeys.Down); Press("apply");
+        Check(Stats().Contains("material colours, 0 KiB allocated"),"Fixed 1x1 allocated a private atlas");
+        V(); Tab(1); Press("texture-max",GlKeys.Home); Press("texture-distance"); Press("texture-mipmaps"); Press("apply");
+        var adaptive=Json("terravista")["TextureOptimization"]!;
+        Check((int)adaptive["MaxTextureResolution"]! == 0 && (int)adaptive["MinTextureResolution"]! == 1,
+            "Restoring the native ceiling did not persist");
     }
 }

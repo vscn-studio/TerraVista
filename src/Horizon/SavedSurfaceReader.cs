@@ -32,15 +32,16 @@ internal sealed class SavedSurfaceReader : IDisposable
         [ProtoMember(3)] public IntDataMap2D? Climate { get; set; }
     }
 
-    private sealed class SurfaceChunk : WorldChunk
+    private sealed class SurfaceChunk : WorldChunk,IDisposable
     {
-        public override IMapChunk MapChunk { get; }
+        private readonly IMapChunk? mapChunk;
+        public override IMapChunk MapChunk => mapChunk??throw new NotSupportedException();
         public override HashSet<int> LightPositions { get; set; } = [];
         public override Dictionary<string, byte[]> ModData { get; set; } = [];
 
-        public SurfaceChunk(ChunkDataPool pool, PackedVoxels data, IMapChunk map,bool includeLight)
+        public SurfaceChunk(ChunkDataPool pool, PackedVoxels data, IMapChunk? map,bool includeLight)
         {
-            MapChunk = map;
+            mapChunk = map;
             datapool = pool;
             chunkdataVersion = data.Version;
             Empty = data.EmptyBeforeSave;
@@ -54,11 +55,93 @@ internal sealed class SavedSurfaceReader : IDisposable
         }
     }
 
+    [ProtoContract]
+    private sealed class PackedSurveySection
+    {
+        [ProtoMember(1)] public byte[]? Blocks { get; set; }
+        [ProtoMember(15)] public int Version { get; set; }
+        [ProtoMember(16)] public byte[]? Fluids { get; set; }
+    }
+
+    internal static bool SampleSection(ChunkDataPool pool,byte[] bytes,int cy,int height,bool[] visible,ref ulong rays,Span<byte> result,int step=16,
+        SurveyVoxels.Builder? voxels=null,byte[]? priorities=null)
+    {
+        using var input=new MemoryStream(bytes,false);
+        var data=Serializer.Deserialize<PackedSurveySection>(input);
+        if (data.Version!=2) return false;
+        static bool Air(byte[]? b)=>b==null || b is [0,0,0,0];
+        if (Air(data.Blocks) && Air(data.Fluids)) { voxels?.Air(cy); return true; }
+        using var chunk=new SurfaceChunk(pool,new(){Version=2,Blocks=data.Blocks,Fluids=data.Fluids},null,false);
+        chunk.Unpack();
+        if (voxels==null) SampleRays((ChunkData)chunk.Data,cy,height,visible,ref rays,result,step);
+        if (voxels!=null && priorities!=null)
+        {
+            var blocks=(ChunkData)chunk.Data;
+            var cells=System.Buffers.ArrayPool<int>.Shared.Rent(32768);
+            try
+            {
+                int n=32/step;
+                var values=cells.AsSpan(0,n*n*n);
+                if ((blocks.blocksLayer?.paletteCount??0)<=1 && (blocks.fluidsLayer?.paletteCount??0)<=1)
+                {
+                    int id=blocks.GetBlockIdUnsafe(0,BlockLayersAccess.Default);
+                    values.Fill((uint)id<priorities.Length && priorities[id]>0 ? id : 0);
+                }
+                else if (step==1)
+                {
+                    for (int i=0;i<values.Length;i++)
+                    {
+                        int id=cy*32+(i>>10)>=height ? 0 : blocks.GetBlockIdUnsafe(i,BlockLayersAccess.Default);
+                        values[i]=(uint)id<priorities.Length && priorities[id]>0 ? id : 0;
+                    }
+                }
+                else
+                {
+                    int Read(int x,int y,int z)=>cy*32+y>=height ? 0 : blocks.GetBlockIdUnsafe((y*32+z)*32+x,BlockLayersAccess.Default);
+                    System.Func<int,int,int,int> read=Read;
+                    for (int y=0;y<n;y++)
+                    for (int z=0;z<n;z++)
+                    for (int x=0;x<n;x++)
+                        values[(y*n+z)*n+x]=SurveyVoxels.SampleCube(read,x*step,y*step,z*step,step,priorities);
+                }
+                voxels.Add(cy,values);
+            }
+            finally { System.Buffers.ArrayPool<int>.Shared.Return(cells); }
+        }
+        return true;
+    }
+
+    internal static void SampleRays(ChunkData blocks,int cy,int height,bool[] visible,ref byte rays,Span<byte> result)
+    {
+        ulong remaining=rays;
+        SampleRays(blocks,cy,height,visible,ref remaining,result);
+        rays=(byte)remaining;
+    }
+
+    internal static void SampleRays(ChunkData blocks,int cy,int height,bool[] visible,ref ulong rays,Span<byte> result,int step=16)
+    {
+        int width=32/step;
+        for (int i=0;i<width*width;i++)
+        {
+            ulong bit=1UL<<i;
+            if ((rays&bit)==0) continue;
+            int xz=(step/2+(i/width)*step)*32+step/2+(i%width)*step;
+            for (int y=Math.Min(31,height-1-cy*32);y>=0;y--)
+            {
+                int id=blocks.GetBlockIdUnsafe((y<<10)+xz,BlockLayersAccess.Default);
+                if ((uint)id>=visible.Length || !visible[id]) continue;
+                WorldSurvey.Write(result,i,cy*32+y+1,id);
+                rays&=~bit; break;
+            }
+        }
+    }
+
     private readonly ICoreServerAPI api;
     private readonly ServerMain world;
     private readonly string path;
     private readonly Action<ColumnPos, SurfaceColumn?, bool?> onRead;
-    private readonly record struct Job(ColumnPos Pos,bool Detailed,ulong DetailMask,Action<SurfacePatchReply>? OnPatch,int RayVersion=FarSurface.Version);
+    private readonly record struct Job(ColumnPos Pos,bool Detailed,ulong DetailMask,Action<SurfacePatchReply>? OnPatch,
+        int RayVersion=FarSurface.Version,ulong SkipMask=0);
     private readonly object gate=new();
     private readonly Queue<Job> columns=[], patches=[];
     private bool closing;
@@ -98,12 +181,12 @@ internal sealed class SavedSurfaceReader : IDisposable
     {
         lock (gate) { columns.Enqueue(new(p,detailed,0,null)); Monitor.Pulse(gate); }
     }
-    public bool TryReadPatch(ColumnPos p,ulong detail,int rayVersion,Action<SurfacePatchReply> done)
+    public bool TryReadPatch(ColumnPos p,ulong detail,int rayVersion,ulong skipMask,Action<SurfacePatchReply> done)
     {
         lock (gate)
         {
             if (closing || patches.Count>=4) return false;
-            patches.Enqueue(new(p,false,detail,done,rayVersion)); Monitor.Pulse(gate); return true;
+            patches.Enqueue(new(p,false,detail,done,rayVersion,skipMask)); Monitor.Pulse(gate); return true;
         }
     }
 
@@ -148,7 +231,7 @@ internal sealed class SavedSurfaceReader : IDisposable
                     {
                         var key=new ColumnPos(p.X+x,p.Z+z);
                         int bit=z*HorizonView.PatchWidth+x;
-                        if (!key.InWorld(world.WorldMap.MapSizeX,world.WorldMap.MapSizeZ))
+                        if ((job.SkipMask&(1UL<<bit))!=0 || !key.InWorld(world.WorldMap.MapSizeX,world.WorldMap.MapSizeZ))
                         {
                             unread |= 1UL << bit;
                             continue;

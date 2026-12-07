@@ -46,9 +46,9 @@ public sealed class TerraVistaSystem : ModSystem
             .HandleWith(_ => TextCommandResult.Success(horizon.Statistics()));
         command.BeginSubCommand("distance").WithDescription("Set the horizon distance in blocks.")
             .WithArgs(api.ChatCommands.Parsers.Int("blocks"))
-            .HandleWith(args => (int)args[0] is >= 256 and <= 32768
+            .HandleWith(args => (int)args[0] is >= 256 and <= TerraVistaConfig.MaxRadius
                 ? horizon.SetDistance((int)args[0])
-                : TextCommandResult.Error("Horizon distance must be between 256 and 32768 blocks.")).EndSubCommand();
+                : TextCommandResult.Error($"Horizon distance must be between 256 and {TerraVistaConfig.MaxRadius} blocks.")).EndSubCommand();
         command.BeginSubCommand("overview").WithDescription("Show the cached square around the camera without terrain fog.")
             .WithArgs(api.ChatCommands.Parsers.WordRange("mode","on","off"))
             .HandleWith(args=>TextCommandResult.Success(horizon.SetOverview((string)args[0]=="on"))).EndSubCommand();

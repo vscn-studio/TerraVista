@@ -27,25 +27,28 @@ internal sealed class HorizonTextureCache : IDisposable
     public int Count { get; private set; }
     public long Bytes { get; private set; }
     public int Texture=>enabled ? texture : 0;
-    public string Statistics=>enabled ? $"{Count}/{Grid*Grid} sprites, {Bytes/1024} KiB allocated" : "off";
+    public string Statistics=>settings.Enabled && settings.CacheProcessedTextures && size==1 ? "material colours, 0 KiB allocated" :
+        enabled ? $"{Count}/{Grid*Grid} sprites, {Bytes/1024} KiB allocated" : "off";
 
     public HorizonTextureCache(ICoreClientAPI api,TextureOptimizationSettings settings,Action<int,int> publish)
     {
         this.api=api; this.settings=settings; this.publish=publish;
-        size=settings.MaxTextureResolution;
+        // Native detail uses the game's resident atlas immediately. A compact
+        // cache supplies the levels whose texels are smaller than screen pixels.
+        size=settings.MaxTextureResolution==0 ? Math.Max(32,settings.MinTextureResolution) : settings.MaxTextureResolution;
         distanceLevels=settings.DistanceBasedScaling ? BitOperations.Log2((uint)(size/settings.MinTextureResolution)) : 0;
-        lastLevel=settings.GenerateMipmaps ? BitOperations.Log2((uint)size) : distanceLevels;
+        lastLevel=settings.GenerateMipmaps ? BitOperations.Log2((uint)(size/settings.MinTextureResolution)) : distanceLevels;
         // Atlas page seven remains available to native model UVs on large modpacks.
         enabled=settings.Enabled && settings.CacheProcessedTextures && api.BlockTextureAtlas.AtlasTextures.Count is >0 and <8;
     }
 
-    // Bits 6..8 select the finest populated level, bits 15..23 the published
+    // Bits 6..9 select the finest populated level, bits 15..23 the published
     // atlas slot. The material table stores these integers exactly in a float.
     private static int Flags(Sprite sprite) => ((sprite.Slot+1)<<15)|(sprite.FirstLevel<<6);
 
     public int Register(int sub,TextureAtlasPosition pos,int flagIndex)
     {
-        if (!enabled) return 0;
+        if (!enabled || size==1) return 0;
         if (!sprites.TryGetValue(sub,out var sprite))
         {
             if (pending.Count+Count>=Grid*Grid) return 0;
@@ -146,6 +149,10 @@ internal sealed class HorizonTextureCache : IDisposable
     public void Bind(IShaderProgram shader)
     {
         shader.Uniform("cacheSettings", enabled ? (float)Count : 0f,(float)distanceLevels,settings.GenerateMipmaps?1f:0f,(float)lastLevel);
+        shader.Uniform("textureNativeDetail",enabled && settings.MaxTextureResolution==0 ? 1f : 0f);
+        float average=settings.Enabled && settings.CacheProcessedTextures && settings.MinTextureResolution==1 ?
+            size==1 ? 2f : settings.DistanceBasedScaling ? 1f : 0f : 0f;
+        shader.Uniform("textureAverageAllowed",average);
     }
 
     public void Dispose()

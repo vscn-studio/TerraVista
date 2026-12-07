@@ -1,3 +1,4 @@
+using System.Numerics;
 using TerraVista;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
@@ -28,6 +29,9 @@ internal static class HorizonChecks
         CheckGrassFaces();
         CheckGroundUnderSnowCover();
         CheckDistantSurfaces();
+        CheckWorldSurvey();
+        CheckSurveySurface();
+        CheckProjectedTerrain();
         CheckProjectedProfiles();
         CheckDistantBlockFaces();
         CheckOffGridDetail();
@@ -437,6 +441,423 @@ internal static class HorizonChecks
             }
             Require(grassArea==32 && bareArea==11*32,"stacked topsoil courses at LOD "+span);
         }
+    }
+
+    private static void CheckWorldSurvey()
+    {
+        var view=new HorizonView(16,16,36864,128,0,1,25000,25000,true,36864,surveyAssistance:true);
+        var turn=new HorizonView(16,16,36864,128,1,0,25000,25000,true,36864,previous:view,surveyAssistance:true);
+        Require(view.SurveyPages==turn.SurveyPages && view.BuildOrder==turn.BuildOrder && view.SurveyPages.Length==625 &&
+            view.SurveyPages.Contains(WorldSurvey.Tile(new(780,780))) && view.BuildOrder.All(view.Refines),
+            "rotation dropped an edge page or restarted whole-world refinement");
+        Require(new HorizonView(16,16,256,128,0,1,25000,25000,true,256,surveyAssistance:true).SurveyPages.Length==1 &&
+            !WorldSurvey.InRange(20,0,16,16,256),"explicit range did not bound the survey");
+        var models=new VoxelModels([new(true,false,false,false,false,0),new(false,false,true,false,false,0x775533),
+            new(false,false,false,false,false,0x416e88,LiquidInset:0.125f,Water:true)],[]);
+        using var store=new SurfaceStore(null);
+        var t=new HorizonTile(0,0,WorldSurvey.Size);
+        var bytes=new byte[WorldSurvey.Bytes]; var mask=new byte[WorldSurvey.Count/8];
+        for (int i=0;i<4;i++) WorldSurvey.Write(bytes,i,80,2);
+        for (int i=4;i<8;i++) WorldSurvey.Write(bytes,i,95,1);
+        WorldSurvey.Mark(mask,0); WorldSurvey.Mark(mask,1);
+        var reply=new SurveyReply{Samples=bytes,Checked=mask};
+        Require(store.Survey.Merge(reply) && !store.Survey.Merge(reply),"unchanged survey rebuilt a page");
+        var g=SurveyMesher.Build(store.Survey,t,64,32,models,false);
+        Require(g.Survey && g.ColumnCoverage!.Count(v=>v==1)==2 && g.SurfaceTriangles>=4 &&
+            Enumerable.Range(0,g.Mesh.VerticesCount).Any(i=>g.Mesh.Uv[i*2]==2 && g.Mesh.xyz[i*3+1]==79.875f),
+            "sparse terrain, bank, or water level lost");
+        var packed=SurveyMesher.Build(store.Survey,t,64,32,models,true);
+        Require(packed.SurfaceTriangles==g.SurfaceTriangles && packed.Packed!.Water,"packed survey lost liquid geometry");
+        Array.Clear(mask); WorldSurvey.Mark(mask,0); reply.Samples=null;
+        store.Survey.Merge(reply);
+        g=SurveyMesher.Build(store.Survey,t,64,32,models,false);
+        Require(g.ColumnCoverage![0]==0 && g.ColumnCoverage[1]==1 && g.SurfaceTriangles>=2,
+            "absent survey did not retract the column or removed an unchecked neighbour");
+        store.Put(new(0,0),Flat(SurfaceSource.Observed,68,1));
+        Require(!store.Survey.Merge(reply) && WorldSurvey.Read(store.Survey.Read(t)!,0).Height==68,
+            "remote page erased a newer live edit");
+        var crown=Flat(SurfaceSource.Observed,68,1);
+        crown.SetCover(8*32+8,69,68,0x557733,3);
+        var observed=new byte[WorldSurvey.ColumnBytes];
+        WorldSurvey.SampleColumn(crown,observed,[false,true,true,false]);
+        Require(WorldSurvey.Read(observed,0)==new WorldSurvey.Sample(68,1),"a crossed grass sprite replaced the terrain surface");
+        var child=new HorizonTile(32,32,32); var parentMask=new byte[WorldSurvey.Count];
+        Require(!HorizonOwnership.CanHandOff(child,null,null,parentMask,null),"missing coarse column evicted detail");
+        parentMask[WorldSurvey.Columns+1]=1;
+        Require(HorizonOwnership.CanHandOff(child,null,null,parentMask,null) &&
+            !HorizonOwnership.CanHandOff(child,null,[5],parentMask,null),"hand-off discarded a newer edit");
+        Require(view.SurveyStride(new(0,0,1024))==8 && view.SurveyStride(new(24576,24576,1024))==128 &&
+            view.SurveyResolution(new(0,0,1024))==1 && view.SurveyResolution(new(2048,0,1024))==2 &&
+            view.SurveyResolution(new(4096,0,1024))==4 && view.SurveyResolution(new(8192,0,1024))==8 &&
+            view.SurveyResolution(new(16384,0,1024))==16,
+            "ultra-distant terrain did not use a coarser screen-space footprint");
+        var attempted=new byte[WorldSurvey.Count/8];
+        int requested=0;
+        while (view.SurveyColumns(t,1,attempted) is {} batch)
+        {
+            int count=0;
+            for (int i=0;i<WorldSurvey.Count;i++)
+            {
+                if (!WorldSurvey.Has(batch,i)) continue;
+                Require(!WorldSurvey.Has(attempted,i) && view.SurveyResolution(new(i%32*32,i/32*32,32))==1,
+                    "fine survey repeated a column or requested the wrong projected resolution");
+                WorldSurvey.Mark(attempted,i); count++;
+            }
+            Require(count is >0 and <=16,"fine survey exceeded its bounded batch");
+            requested+=count;
+        }
+        Require(requested>64 && requested<WorldSurvey.Count && view.SurveyColumns(t,2,attempted)!=null,
+            "fine survey missed nearby columns or prevented a different LOD band");
+        var absent=new byte[WorldSurvey.Count/8];
+        Array.Fill(absent,(byte)255);
+        Require(view.SurveyColumns(t,1,null,unavailable:absent)==null,
+            "fine survey resubmitted columns absent from the saved world");
+    }
+
+    private static void CheckSurveySurface()
+    {
+        var models=new VoxelModels([new(true,false,false,false,false,0),new(false,false,true,false,false,0x775533),
+            new(false,false,false,false,false,0x416e88,LiquidInset:0.125f,Water:true),
+            new(false,false,false,true,false,0x557733,Leaves:true),new(false,false,false,false,false,0xaaccdd,Ice:true),
+            new(false,false,true,false,true,0x667744,Maps:7)],[]);
+        var priority=models.VoxelPriorities;
+        int[] candidates=[2,3,0,0,0,0,0,1];
+        SurveyVoxels.Reduce(candidates,2,priority);
+        Require(candidates[0]==1,"voxel reduction lost opacity priority");
+        candidates=[0,0,1,0,0,0,0,5];
+        SurveyVoxels.Reduce(candidates,2,priority);
+        Require(candidates[0]==5,"voxel reduction lost its stable upper-child tie-break");
+        candidates=new int[8];
+        SurveyVoxels.Reduce(candidates,2,priority);
+        Require(candidates[0]==0,"empty voxel children acquired solid geometry");
+        var random=new Random(8128);
+        foreach (int size in new[]{2,4,8,16,32})
+        for (int pass=0;pass<8;pass++)
+        {
+            var cells=new int[size*size*size];
+            for (int i=0;i<cells.Length;i++) cells[i]=pass%2==0 ? random.Next(priority.Length) : random.Next(5)==0 ? random.Next(priority.Length) : 0;
+            int direct=SurveyVoxels.SampleCube((x,y,z)=>cells[(y*size+z)*size+x],0,0,0,size,priority);
+            for (int width=size;width>1;width/=2) SurveyVoxels.Reduce(cells,width,priority);
+            Require(direct==cells[0],"early-exit sampling changed recursive voxel material selection");
+        }
+
+        SurveyVoxels Column(int step,System.Func<int,int,int,int> sample)
+        {
+            var builder=new SurveyVoxels.Builder(step);
+            var cells=new int[32768];
+            for (int cy=4;cy>=0;cy--)
+            {
+                for (int y=0;y<32;y++) for (int z=0;z<32;z++) for (int x=0;x<32;x++)
+                    cells[(y*32+z)*32+x]=sample(x,cy*32+y,z);
+                for (int size=1;size<step;size*=2) SurveyVoxels.Reduce(cells,32/size,priority);
+                builder.Add(cy,cells);
+            }
+            return builder.Finish();
+        }
+        var bridge=Column(4,(x,y,z)=>y<32?1:y>=64 && y<68 && z>=8 && z<24?1:0);
+        Require(bridge.Rays[3*8+3].Length==2 && bridge.Rays[3*8+3][0].Top==32 &&
+            bridge.Rays[3*8+3][1].Bottom==64,"bridge opening was filled by a height column");
+        var coarseBridge=bridge.Coarsen(8,priority);
+        Require(coarseBridge.Rays[1*4+1].Length==2 && coarseBridge.Rays[1*4+1][1].Bottom==64,
+            "voxel pyramid filled a visible air interval");
+        var branch=Column(2,(x,y,z)=>y<32?1:y>=64 && y<66 && x>=8 && x<10 && z>=8 && z<24?3:0);
+        Require(branch.Rays[4*16+4].Length==2 && branch.Rays[4*16+4][^1] is {Bottom:64,Top:66} &&
+            branch.Rays[4*16+5].Length==1,"two-block foliage expanded over its adjacent air gap");
+        var fineColumns=new SurveyVoxels?[WorldSurvey.Count]; fineColumns[0]=branch;
+        Require(branch.SameAs(SurveyVoxels.Decode(SurveyVoxels.Encode(fineColumns,2),2)[0]),
+            "two-block voxel detail was lost in transit");
+        Require(branch.SameAs(SurveyVoxels.DecodeColumn(SurveyVoxels.EncodeColumn(branch),2)),
+            "column cache changed voxel detail");
+        var plane=Column(1,(x,y,z)=>y<64 ? 1 : 0);
+        Require(SurveyVoxels.EncodeColumn(plane).Length<512,
+            "repeated flat profiles were written as separate Brotli blocks");
+        var clippedBuilder=new SurveyVoxels.Builder(16);
+        clippedBuilder.Add(1,Enumerable.Repeat(1,8).ToArray());
+        Require(clippedBuilder.Finish(33,47).Rays.All(r=>r is [{Bottom:33,Top:47}]),
+            "partial-height voxel capture exceeded the world or captured floor");
+        Require(clippedBuilder.Finish(33,47).Coarsen(32,priority).Rays.All(r=>r.Length>0),
+            "coarsening discarded a partially occupied top voxel");
+        var columns=new SurveyVoxels?[WorldSurvey.Count]; columns[0]=bridge;
+        var tile=new HorizonTile(0,0,1024);
+        SurveyReply Reply(SurveyVoxels?[] value,int step=4)
+        {
+            var top=new byte[WorldSurvey.PageSize(step)];
+            var mask=new byte[128];
+            for (int i=0;i<value.Length;i++)
+            {
+                if (value[i] is not {} column) continue;
+                WorldSurvey.Mark(mask,i);
+                for (int r=0;r<column.Rays.Length;r++)
+                    if (column.Rays[r].Length>0) WorldSurvey.Write(top,i*column.Rays.Length+r,
+                        column.Rays[r][^1].Top,column.Rays[r][^1].Material);
+            }
+            return new(){Samples=top,Checked=mask,Step=step,Voxels=SurveyVoxels.Encode(value,step)};
+        }
+        using (var exactStore=new SurfaceStore(null,voxelPriorities:priority))
+        {
+            var exact=new SurveyVoxels?[WorldSurvey.Count];
+            exact[7]=Column(1,(x,y,z)=>y<32?1:y==65 && x==8 && z>=8 && z<24?3:0);
+            exact[8]=Column(1,(x,y,z)=>y<32?1:0);
+            Require(exact[7]!.SameAs(SurveyVoxels.Decode(SurveyVoxels.Encode(exact,1),1)[7]),
+                "single-block foliage changed during transport");
+            exactStore.Survey.Merge(Reply(exact,1));
+            var patch=SurveyMesher.Build(exactStore.Survey,new(0,0,256),2048,2048,models,false,1,1);
+            var detail=patch.Mesh;
+            Require(patch.ColumnCoverage!.Length==64 && patch.ColumnCoverage[7]==1,
+                "render patch used the network page footprint");
+            Require(Enumerable.Range(0,detail.VerticesCount/4).Any(q=>detail.Uv[q*8]==3 && detail.Uv[q*8+1]==0 &&
+                detail.xyz[q*12+1]==66 && detail.xyz[(q*4+2)*3]-detail.xyz[q*12]==1),
+                "single-block foliage expanded into a large cube");
+            Require(Enumerable.Range(0,detail.VerticesCount/4).Any(q=>detail.Uv[q*8]==-3 && detail.Uv[q*8+1]==5 &&
+                detail.xyz[q*12+1]==65),"single-block foliage lost its air gap or underside");
+            Require(!Enumerable.Range(0,detail.VerticesCount/4).Any(q=>detail.Uv[q*8+1]==2 &&
+                detail.xyz[q*12]==256 && detail.xyz[q*12+1]<32),"adjacent render patches retained internal faces");
+            CheckPacking(patch,SurveyMesher.Build(exactStore.Survey,new(0,0,256),2048,2048,models,true,1,1).Packed!);
+            var patchMask=new byte[64]; patchMask[63]=1;
+            Require(HorizonOwnership.CanHandOff(new(224,224,32),null,null,patchMask,null) &&
+                !HorizonOwnership.CanHandOff(new(192,224,32),null,null,patchMask,null),
+                "render patch handoff indexed the network page mask");
+        }
+        var encoded=SurveyVoxels.Encode(columns,4);
+        Require(bridge.SameAs(SurveyVoxels.Decode(encoded,4)[0]),"voxel cache round-trip changed occupancy");
+        bool malformed=false;
+        try { SurveyVoxels.Decode(encoded,8); } catch (InvalidDataException) { malformed=true; }
+        Require(malformed,"mismatched voxel resolution was accepted");
+        using var store=new SurfaceStore(null,voxelPriorities:priority);
+        store.Survey.Merge(Reply(fineColumns,2));
+        var nearby=new HorizonView(16,16,32768,128,0,1,2048,2048,true,projectionScale:1536,
+            surveyAssistance:true,cameraHeight:64);
+        Require(!nearby.BuildOrder.Intersect(nearby.SurveyTiles).Any(),
+            "a partial native mesh can overwrite the survey covering its missing columns");
+        var onlyBroad=new SurveyVoxels?[WorldSurvey.Count];
+        onlyBroad[1]=bridge.Coarsen(16,priority);
+        using (var cold=new SurfaceStore(null,voxelPriorities:priority))
+        {
+            cold.Survey.Merge(Reply(onlyBroad,16));
+            var provisional=SurveyMesher.Build(cold.Survey,new(0,0,64),2048,2048,models,false,1,1,nearby);
+            Require(provisional.ColumnCoverage![1]==0,
+                "the first survey magnified a coarse voxel into a visible terrain slab");
+        }
+        var fineGeometry=SurveyMesher.Build(store.Survey,tile,2048,2048,models,false,4,2);
+        Require(Enumerable.Range(0,fineGeometry.Mesh.VerticesCount/4).Any(q=>
+            fineGeometry.Mesh.Uv[q*8]==3 && fineGeometry.Mesh.Uv[q*8+1]==0 &&
+            fineGeometry.Mesh.xyz[q*12+1]==66 && fineGeometry.Mesh.xyz[(q*4+2)*3]-fineGeometry.Mesh.xyz[q*12]==2),
+            "fine survey branch was widened or raised to a coarse cube");
+        var emptyFine=Reply(fineColumns,2); emptyFine.Voxels=SurveyVoxels.Encode(new SurveyVoxels?[WorldSurvey.Count],2);
+        emptyFine.Samples=null; store.Survey.Merge(emptyFine);
+        var reply=Reply(columns);
+        Require(store.Survey.Merge(reply) && !store.Survey.Merge(reply),"identical voxel pages rebuilt terrain");
+        TileGeometry Build(bool pack=false,HorizonView? view=null)=>
+            SurveyMesher.Build(store.Survey,tile,2048,2048,models,pack,8,4,view);
+        var geometry=Build();
+        var mesh=geometry.Mesh;
+        var axes=Enumerable.Range(0,mesh.VerticesCount/4).Select(q=>(int)mesh.Uv[q*8+1]%6).ToHashSet();
+        Require(axes.SetEquals(new[]{0,1,2,3,4,5}),"voxel mesher omitted a side or bridge underside");
+        Require(Enumerable.Range(0,mesh.VerticesCount/4).Any(q=>mesh.Uv[q*8+1]==5 && mesh.xyz[q*12+1]==64),
+            "bridge opening lost its measured underside");
+        for (int q=0;q<mesh.VerticesCount;q+=4)
+        {
+            var first=new Vector3(mesh.xyz[q*3],mesh.xyz[q*3+1],mesh.xyz[q*3+2]);
+            var second=new Vector3(mesh.xyz[(q+1)*3],mesh.xyz[(q+1)*3+1],mesh.xyz[(q+1)*3+2]);
+            var third=new Vector3(mesh.xyz[(q+2)*3],mesh.xyz[(q+2)*3+1],mesh.xyz[(q+2)*3+2]);
+            var normal=Vector3.Normalize(Vector3.Cross(second-first,third-first));
+            int axis=(int)mesh.Uv[q*2+1]%6;
+            Vector3 expected=axis switch {0=>Vector3.UnitY,1=>-Vector3.UnitX,2=>Vector3.UnitX,
+                3=>-Vector3.UnitZ,4=>Vector3.UnitZ,_=>-Vector3.UnitY};
+            Require(Vector3.Dot(normal,expected)>0.99f,"voxel face winding hid an exposed side");
+            Require(axis is not (0 or 5) || Enumerable.Range(q,4).All(v=>mesh.xyz[v*3+1]==first.Y),
+                "voxel terrain acquired an averaged sloping surface");
+        }
+        CheckPacking(geometry,Build(true).Packed!);
+        columns[1]=Column(4,(x,y,z)=>y<32?1:0);
+        store.Survey.Merge(Reply(columns));
+        var joined=Build().Mesh;
+        Require(!Enumerable.Range(0,joined.VerticesCount/4).Any(q=>joined.Uv[q*8+1]%6 is 1 or 2 &&
+            joined.xyz[q*12]==32 && joined.xyz[q*12+1]<=32),"adjacent occupied columns kept internal faces");
+
+        // Water, ice and foliage retain distinct measured material categories.
+        columns[0]=Column(4,(x,y,z)=>y<32?1:y>=64 && y<68?x<8?2:x<16?4:3:0);
+        store.Survey.Merge(Reply(columns));
+        var special=Build();
+        foreach (int id in new[]{2,3,4})
+            Require(special.Mesh.Uv.Take(special.Mesh.VerticesCount*2).Where((_,i)=>(i&1)==0).Any(v=>Math.Abs(v)==id),
+                "a translucent or foliage material disappeared");
+        Require(Enumerable.Range(0,special.Mesh.VerticesCount).Any(v=>special.Mesh.Uv[v*2]==2 &&
+            special.Mesh.Uv[v*2+1]==0 && special.Mesh.xyz[v*3+1]==67.875f),"water lost its native liquid inset");
+        CheckPacking(special,Build(true).Packed!);
+
+        // A real four-block ridge and canopy have fewer projected voxels at
+        // distance. Zoom and vertical proximity refine the same saved data.
+        for (int c=0;c<columns.Length;c++)
+        {
+            int cx=c%32*32,cz=c/32*32;
+            var rays=new FarSurface.Run[64][];
+            for (int r=0;r<64;r++)
+            {
+                int x=cx+r%8*4,z=cz+r/8*4;
+                int height=64+((x/4+z/4)%5)*4;
+                rays[r]=[new(0,height,1)];
+            }
+            columns[c]=new(4,0,rays);
+        }
+        store.Survey.Merge(Reply(columns));
+        HorizonView Camera(int x,int z,int projection,int height=160)=>
+            new(x,z,32768,128,0,1,25000,25000,false,projectionScale:projection,cameraHeight:height);
+        var near=Build(view:Camera(512,512,1536));
+        var distant=Build(view:Camera(14000,14000,1536));
+        var zoomed=Build(view:Camera(14000,14000,6144));
+        Require(near.SurfaceTriangles>distant.SurfaceTriangles && zoomed.SurfaceTriangles>distant.SurfaceTriangles,
+            "voxel LOD ignored distance or projected screen size");
+        Require(Build(view:Camera(512,512,1536,20000)).SurfaceTriangles<near.SurfaceTriangles,
+            "voxel LOD ignored vertical distance");
+        CheckPacking(distant,Build(true,Camera(14000,14000,1536)).Packed!);
+
+        string path=Path.Combine(Path.GetTempPath(),"terravista-voxels-"+Guid.NewGuid()+".sqlite");
+        try
+        {
+            using (var saved=new SurfaceStore(path,voxelPriorities:priority))
+            {
+                var volumeOnly=Reply(columns); volumeOnly.Samples=null;
+                Require(saved.Survey.Merge(volumeOnly) && saved.Survey.Read(tile,4)==null && saved.Survey.HasPage(tile),
+                    "volume-only survey allocated unused top samples or lost page coverage");
+            }
+            using var restored=new SurfaceStore(path,voxelPriorities:priority);
+            Require(columns[0]!.SameAs(restored.Survey.ReadVoxels(tile,4)![0]),"persistent voxel cache lost intervals");
+            var live=Flat(SurfaceSource.Observed,32,1);
+            live.Volume=new(0,[VoxelVolume.Section.Pack(Enumerable.Repeat(1,32768).ToArray())]);
+            restored.Put(new(0,0),live);
+            restored.Survey.Merge(Reply(columns));
+            Require(restored.Survey.ReadVoxels(tile,4)![0]!.MaxY==32,"saved voxel reply overwrote a live edit");
+        }
+        finally { File.Delete(path); }
+
+        // A column override, including an explicit empty value, supersedes a
+        // legacy page while the remaining columns migrate in the same flush.
+        try
+        {
+            using (var schema=new SurfaceStore(path)) { }
+            using (var sql=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path};Pooling=False"))
+            {
+                sql.Open();
+                using var command=sql.CreateCommand();
+                command.CommandText="INSERT INTO surveyvolume VALUES(0,0,4,$data)";
+                command.Parameters.AddWithValue("$data",SurveyVoxels.Encode(columns,4));
+                command.ExecuteNonQuery();
+                command.CommandText="INSERT INTO surveycolumn VALUES(0,0,4,0,$data)";
+                command.Parameters["$data"].Value=Array.Empty<byte>();
+                command.ExecuteNonQuery();
+            }
+            using (var migrated=new SurfaceStore(path,voxelPriorities:priority))
+            {
+                Require(migrated.Survey.ReadVoxel(new(0,0),4)==null &&
+                    columns[1]!.SameAs(migrated.Survey.ReadVoxel(new(1,0),4)),
+                    "legacy voxel page overwrote a column override");
+                migrated.Survey.Flush();
+            }
+            using var restored=new SurfaceStore(path,voxelPriorities:priority);
+            Require(restored.Survey.ReadVoxel(new(0,0),4)==null &&
+                columns[1]!.SameAs(restored.Survey.ReadVoxel(new(1,0),4)),
+                "migration resurrected an empty column or lost an unchecked neighbour");
+        }
+        finally { File.Delete(path); }
+
+        // Several bounded replies can accumulate past the network page limit.
+        // Only the changed columns are encoded again during each disk flush.
+        try
+        {
+            var dense=new SurveyVoxels?[WorldSurvey.Count];
+            var randomCache=new Random(1837);
+            for (int c=0;c<128;c++)
+            {
+                var rays=new FarSurface.Run[256][];
+                for (int r=0;r<rays.Length;r++)
+                    rays[r]=Enumerable.Range(0,96).Select(y=>new FarSurface.Run(y*2,y*2+2,randomCache.Next(1,8388608))).ToArray();
+                dense[c]=new(2,0,rays);
+            }
+            using (var saved=new SurfaceStore(path))
+            {
+                for (int start=0;start<128;start+=16)
+                {
+                    var batch=new SurveyVoxels?[WorldSurvey.Count];
+                    var mask=new byte[128];
+                    for (int i=start;i<start+16;i++) { batch[i]=dense[i]; WorldSurvey.Mark(mask,i); }
+                    saved.Survey.Merge(new(){Step=2,Checked=mask,Voxels=SurveyVoxels.Encode(batch,2)});
+                    saved.Survey.Flush();
+                }
+            }
+            using var restored=new SurfaceStore(path);
+            var decoded=restored.Survey.ReadVoxels(tile,2)!;
+            Require(Enumerable.Range(0,128).All(i=>dense[i]!.SameAs(decoded[i])),
+                "dense incremental cache lost columns beyond the network transfer limit");
+            using var sql=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path};Pooling=False");
+            sql.Open();
+            using var command=sql.CreateCommand();
+            command.CommandText="SELECT SUM(length(samples)) FROM surveycolumn";
+            Require(Convert.ToInt64(command.ExecuteScalar())>SurveyVoxels.MaxPayload,
+                "dense cache fixture did not exercise the page transfer limit");
+        }
+        finally { File.Delete(path); }
+
+        void CheckPacking(TileGeometry original,GpuGeometry packed)
+        {
+            string Key(int id,int axis,IEnumerable<Vector3> corners)=>id+"/"+axis+"/"+
+                string.Join("/",corners.Select(p=>FormattableString.Invariant($"{p.X:R},{p.Y:R},{p.Z:R}")));
+            var faces=new HashSet<string>();
+            var source=original.Mesh;
+            for (int i=0;i<source.VerticesCount;i+=4)
+                faces.Add(Key((int)source.Uv[i*2],(int)source.Uv[i*2+1],Enumerable.Range(i,4).Select(v=>
+                    new Vector3(source.xyz[v*3],source.xyz[v*3+1],source.xyz[v*3+2]))));
+            foreach (var cluster in packed.Clusters)
+            for (int at=cluster.FirstRecord;at<cluster.FirstRecord+cluster.Count/6;at++)
+            {
+                var a=packed.Geometry[at];var b=packed.Attributes[at+a.D-packed.Geometry.Length];
+                int axis=(int)BitConverter.Int32BitsToSingle(b.B),side=axis%6;
+                int x0=a.A&4095,z0=(a.A>>12)&4095,x1=a.B&4095,z1=(a.B>>12)&4095;
+                float y0=((a.C&65535)|((a.A>>24)<<16))/8f,y1=((int)((uint)a.C>>16)|((a.B>>24)<<16))/8f;
+                var positions=new Vector3[4];
+                for (int c=0;c<4;c++)
+                {
+                    bool middle=c is 1 or 2,latter=c>=2,reversed=side is 1 or 4,end=reversed?latter:middle;
+                    bool low=side is not (0 or 5) && (reversed?middle:latter);
+                    positions[c]=side is 0 or 5?new(latter?x1:x0,y0,middle?z1:z0):
+                        side<=2?new(x0,low?y1:y0,end?z1:z0):new(end?x1:x0,low?y1:y0,z0);
+                    if (side==5) positions[c]=new(middle?x1:x0,y0,latter?z1:z0);
+                }
+                Require(faces.Remove(Key((int)BitConverter.Int32BitsToSingle(b.A),axis,positions)),
+                    "GPU voxel packing changed a face, direction or material");
+            }
+            Require(faces.Count==0,"GPU voxel packing dropped a face");
+        }
+    }
+
+    private static void CheckProjectedTerrain()
+    {
+        HorizonView View(int projection,int native=128,HorizonView? previous=null,double heading=1)=>
+            new(4096,4096,32768,native,heading,0,25000,25000,true,36864,
+                previous:previous,projectionScale:projection,surveyAssistance:true,cameraHeight:160);
+        var broad=View(640);
+        var zoom=View(1920,previous:broad);
+        var turn=View(1920,previous:zoom,heading:-1);
+        var tile=new HorizonTile(4576,4096,32);
+        Require(!broad.Refines(tile) && zoom.Refines(tile) && zoom.NeedsVolume(ColumnPos.At(tile.X,tile.Z)),
+            "projected block size failed to extend detailed models beyond the native view boundary");
+        Require(broad.Selected!=zoom.Selected && broad.SurveyPages!=zoom.SurveyPages &&
+            zoom.Selected==turn.Selected && zoom.BuildOrder==turn.BuildOrder,
+            "zoom reused an obsolete LOD selection or rotation rebuilt terrain");
+        int nearbyStep=zoom.StepAt(4608,4096,64),farStep=zoom.StepAt(8192,4096,64);
+        Require(nearbyStep<farStep && nearbyStep<=broad.StepAt(4608,4096,64),
+            "terrain tiles failed to follow screen-space cell size");
+        var page=new HorizonTile(8192,4096,WorldSurvey.Size);
+        Require(zoom.SurveyResolution(page)<broad.SurveyResolution(page) &&
+            zoom.SurveyStride(page)<broad.SurveyStride(page),
+            "zoom did not request finer real samples and smaller surface patches");
+        double near=zoom.SurfaceDistance(4608,4096,32,150,180);
+        double high=zoom.SurfaceDistance(4608,4096,32,5000,5100);
+        Require(high>near && zoom.ProjectedPixels(16,high)<zoom.ProjectedPixels(16,near),
+            "screen-space quality ignored vertical distance to the object");
+        var foliage=new HorizonTile(4320,4096,32);
+        Require(broad.UsesFarModels(foliage) && !zoom.UsesFarModels(foliage),
+            "model LOD ignored projected block size when the native far-model range was unbounded");
     }
 
     private static void CheckDistantSurfaces()

@@ -32,6 +32,9 @@ internal sealed class HorizonView
     public readonly (int X,int Z,int Width,int Height) Bounds;
     public readonly HashSet<HorizonTile> Selected;
     public readonly HorizonTile[] BuildOrder;
+    public readonly HorizonTile[] SurveyPages;
+    public readonly HorizonTile[] SurveyTiles;
+    public readonly bool SurveyAssistance;
     public readonly HashSet<HorizonTile> Resident;
     public readonly ColumnPos[] Requests;
     public readonly int CenterX, CenterZ, Native, MapX, MapZ, Altitude, CullRadius;
@@ -39,6 +42,12 @@ internal sealed class HorizonView
     public readonly float FineModelDistance;
     public readonly float FarModelDistance;
     internal readonly int ProjectionScale;
+    internal readonly int CameraHeight;
+    internal readonly int DetailRadius;
+    internal static int RefinementRange(int native)=>Math.Max(768,native+384);
+    public int RefinementRadius=>Math.Max(RefinementRange(Native),DetailRadius+128);
+    private int VolumeRange=>Math.Max(VolumeRadius(Native),DetailRadius+128);
+    public int PatchSlots=>SurveyAssistance ? 1 : RequestRadius>=8192 ? 4 : 2;
     private readonly double forwardX, forwardZ;
     private readonly double focusDistance, horizontalWeight;
     private readonly bool elevated;
@@ -49,8 +58,11 @@ internal sealed class HorizonView
         tile.Distance(CenterX,CenterZ)<=FineModelDistance*0.8+32;
     // The native far pool omits the interior of collapse-material foliage.
     // Use the nearest edge and account for snapping the camera to a column.
-    public bool UsesFarModels(HorizonTile tile) =>
-        tile.DistanceSquared(CenterX,CenterZ,CameraMargin)>(double)FarModelDistance*FarModelDistance;
+    public bool UsesFarModels(HorizonTile tile)
+    {
+        double distance=ProjectionScale>0 ? Math.Min(FarModelDistance,ProjectionScale/8d) : FarModelDistance;
+        return tile.DistanceSquared(CenterX,CenterZ,CameraMargin)>distance*distance;
+    }
 
     public double Priority(int px, int pz)
     {
@@ -71,22 +83,101 @@ internal sealed class HorizonView
     }
     internal static int VolumeRadius(int native)=>Math.Max(1024,native+384);
     public bool UsesDetailedMesh(HorizonTile tile)=>tile.Step<8 || tile.Step==8 &&
-        Altitude<VolumeRadius(Native) && tile.Distance(CenterX,CenterZ)<=VolumeRadius(Native);
+        Altitude<VolumeRange && tile.Distance(CenterX,CenterZ)<=VolumeRange;
     public bool DetailedAt(int x,int z,int step)=>step<8 || step==8 && UsesDetailedMesh(new(x & -256,z & -256,256));
     // Approximate the projected width of one block at the nearest edge.
     public int ProfileStride(HorizonTile tile)
     {
         if (Overview || ProjectionScale<=0 || tile.Step<8) return 0;
         double distance=tile.Distance(CenterX,CenterZ);
-        if (distance<Math.Max(VolumeRadius(Native)+256,2*ProjectionScale)) return 0;
+        if (distance<Math.Max(VolumeRange+256,2*ProjectionScale)) return 0;
         return distance>=8*ProjectionScale ? 8 : distance>=4*ProjectionScale ? 4 : 2;
+    }
+
+    // Focal length is measured in framebuffer pixels, including FOV and zoom.
+    // Keep the surrounding geometry at the same quality during camera rotation.
+    internal double ProjectedPixels(double size,double distance)=>ProjectionScale*size/Math.Max(1,distance);
+
+    internal double SurfaceDistance(int x,int z,int size,double minY,double maxY)
+    {
+        double dy=CameraHeight==int.MinValue ? Altitude : Math.Max(Math.Max(minY-CameraHeight,CameraHeight-maxY),0);
+        return Math.Max(1,Math.Sqrt(new HorizonTile(x,z,size).DistanceSquared(CenterX,CenterZ,CameraMargin)+dy*dy));
+    }
+
+    public int SurveyStride(HorizonTile tile)
+    {
+        double d=tile.DistanceSquared(CenterX,CenterZ)+(double)Altitude*Altitude;
+        if (ProjectionScale>0)
+        {
+            int stride=8;
+            while (stride<128 && ProjectedPixels(stride*2,Math.Sqrt(d))<=32) stride*=2;
+            return stride;
+        }
+        if (d<512d*512) return 8;
+        int band=Math.Max(4096,ProjectionScale*4);
+        return d>=16d*band*band ? 128 : d>=4d*band*band ? 64 : d>=(double)band*band ? 32 : 16;
+    }
+    public int SurveyResolution(HorizonTile tile)
+    {
+        double d=tile.DistanceSquared(CenterX,CenterZ,ProjectionScale>0 ? CameraMargin : 0)+(double)Altitude*Altitude;
+        if (ProjectionScale>0)
+        {
+            double distance=Math.Sqrt(d);
+            int step=WorldSurvey.MinStep;
+            while (step<16 && ProjectedPixels(step*2,distance)<=WorldSurvey.VoxelPixels) step*=2;
+            return step;
+        }
+        return d<1024d*1024 ? 1 : d<2048d*2048 ? 2 : d<4096d*4096 ? 4 : d<8192d*8192 ? 8 : 16;
+    }
+    // Fine columns can arrive independently. Keep their upload and rebuild
+    // footprint small, while distant patches continue to batch many columns.
+    public HorizonTile SurveyTile(ColumnPos p)
+    {
+        if (!SurveyAssistance) return WorldSurvey.Tile(p);
+        var patch=WorldSurvey.MeshTile(p);
+        int size=SurveyResolution(patch)<=2 ? 64 : patch.Size;
+        return new(p.X*32 & -size,p.Z*32 & -size,size);
+    }
+
+    // Fine jobs cover only columns whose projected voxels need this level.
+    // Bounding each job keeps nearby refinement from delaying the world survey.
+    internal byte[]? SurveyColumns(HorizonTile tile,int step,byte[]? attempted,int limit=WorldSurvey.FineBatch,byte[]? unavailable=null)
+    {
+        var candidates=new List<(int Index,double Distance)>();
+        for (int z=0;z<WorldSurvey.Columns;z++)
+        for (int x=0;x<WorldSurvey.Columns;x++)
+        {
+            int i=z*WorldSurvey.Columns+x;
+            var column=new HorizonTile(tile.X+x*32,tile.Z+z*32,32);
+            if (attempted!=null && WorldSurvey.Has(attempted,i) || unavailable!=null && WorldSurvey.Has(unavailable,i) ||
+                column.X>=MapX || column.Z>=MapZ ||
+                column.DistanceSquared(CenterX,CenterZ)>(double)RequestRadius*RequestRadius || SurveyResolution(column)!=step) continue;
+            candidates.Add((i,column.DistanceSquared(CenterX,CenterZ)));
+        }
+        if (candidates.Count==0) return null;
+        candidates.Sort((a,b)=>a.Distance.CompareTo(b.Distance));
+        var mask=new byte[WorldSurvey.Count/8];
+        for (int i=0;i<Math.Min(limit,candidates.Count);i++) WorldSurvey.Mark(mask,candidates[i].Index);
+        return mask;
     }
     public bool NeedsVolume(ColumnPos p)
     {
         double dx=p.X*32+16-CenterX,dz=p.Z*32+16-CenterZ;
         double d=Math.Sqrt(dx*dx+dz*dz);
-        return !IsAhead(p) && Altitude<VolumeRadius(Native) && d>=Math.Max(0,Native*0.72-64) &&
-            d<=VolumeRadius(Native) && StepAt(p.X*32,p.Z*32,64)<=8;
+        return !IsAhead(p) && Altitude<VolumeRange && d>=Math.Max(0,Native*0.72-64) &&
+            d<=(SurveyAssistance ? DetailRadius : VolumeRange) && StepAt(p.X*32,p.Z*32,64)<=8;
+    }
+
+    // Inside the native renderer we only need fine geometry for the handoff.
+    // Elsewhere the survey parent remains the owner until a leaf is in this band.
+    public bool Refines(HorizonTile t)
+    {
+        if (Overview || !SurveyAssistance && halfWidth<RefinementRadius) return true;
+        double near=t.DistanceSquared(CenterX,CenterZ);
+        double dx=Math.Max(Math.Abs(t.X-CenterX),Math.Abs(t.X+t.Size-CenterX));
+        double dz=Math.Max(Math.Abs(t.Z-CenterZ),Math.Abs(t.Z+t.Size-CenterZ));
+        double inner=Math.Max(0,Native*0.72-64);
+        return near+(double)Altitude*Altitude<=(double)DetailRadius*DetailRadius && dx*dx+dz*dz>=inner*inner;
     }
 
     public int StepAt(int x, int z, int fallback)
@@ -114,7 +205,7 @@ internal sealed class HorizonView
     public HorizonView(int x, int z, int radius, int native, double forwardX, double forwardZ,
         int mapX, int mapZ, bool assistance, int serverLimit = 32768, float fineModelDistance = 0, int altitude=0,
         bool overview=false, double pitch=0, int heightAboveGround=0, int preloadBlocks=0,HorizonView? previous=null,
-        float farModelDistance=float.PositiveInfinity,int projectionScale=0)
+        float farModelDistance=float.PositiveInfinity,int projectionScale=0,bool surveyAssistance=false,int cameraHeight=int.MinValue)
     {
         CenterX=x; CenterZ=z; Native=native;
         MapX=mapX=mapX/32*32; MapZ=mapZ=mapZ/32*32; Altitude=altitude; Overview=overview; halfWidth=radius;
@@ -122,6 +213,11 @@ internal sealed class HorizonView
         FineModelDistance=fineModelDistance;
         FarModelDistance=farModelDistance;
         ProjectionScale=projectionScale;
+        CameraHeight=cameraHeight;
+        // Native models retain fine shape around the handoff. The voxel pyramid
+        // supplies finer-than-tile geometry beyond this bounded model band.
+        DetailRadius=Math.Max(native+128,projectionScale>0 ? (Math.Clamp(projectionScale/4,128,512)+63)&-64 : 0);
+        SurveyAssistance=surveyAssistance && !overview && assistance;
         this.forwardX=forwardX;
         this.forwardZ=forwardZ;
         double horizontal=Math.Max(0,Math.Cos(pitch));
@@ -142,8 +238,14 @@ internal sealed class HorizonView
             bool handoff=far>=Math.Max(0,native*0.72-64);
             // Face detail is independent of tile size. Limit the amount of
             // exact geometry rebuilt and uploaded for a single column edit.
-            if (t.Size > HorizonTile.MinSize && (t.Size>512 || (near<t.Size*2.5 && (handoff || t.Size>256)) ||
-                handoff && t.Size>128 && near<=VolumeRadius(native) ||
+            bool surveyLeaf=!overview && t.Size==WorldSurvey.Size && near>=RefinementRadius && far<=radius+CameraMargin;
+            bool projectedSplit=projectionScale>0 ? ProjectedPixels(t.Step,near)>8 : near<t.Size*2.5;
+            // A survey parent and a partially ready native-model tile must
+            // have different GPU slots for per-column coverage to select both.
+            bool sharesSurveySlot=SurveyAssistance && t.Size<=WorldSurvey.MeshSize &&
+                t.Size==SurveyTile(ColumnPos.At(t.X,t.Z)).Size && Refines(t);
+            if (!surveyLeaf && t.Size > HorizonTile.MinSize && (sharesSurveySlot || t.Size>512 || (projectedSplit && (handoff || t.Size>256)) ||
+                handoff && t.Size>128 && near<=VolumeRange ||
                 handoff && (near<native+112 || t.Size>64 && near<native+224)))
             {
                 int s = t.Size / 2;
@@ -155,9 +257,11 @@ internal sealed class HorizonView
 
         if (previous!=null && previous.CenterX==x && previous.CenterZ==z && previous.halfWidth==radius &&
             previous.Native==native && previous.Altitude==altitude && previous.Overview==overview &&
-            previous.MapX==mapX && previous.MapZ==mapZ)
+            previous.MapX==mapX && previous.MapZ==mapZ && previous.SurveyAssistance==SurveyAssistance &&
+            previous.ProjectionScale==projectionScale)
         {
             Tiles=previous.Tiles; Selected=previous.Selected; Resident=previous.Resident; Bounds=previous.Bounds;
+            BuildOrder=previous.BuildOrder; SurveyPages=previous.SurveyPages; SurveyTiles=previous.SurveyTiles;
         }
         else
         {
@@ -179,14 +283,38 @@ internal sealed class HorizonView
                 var p=t;
                 while (p.Size<HorizonTile.MaxSize) { p=p.Parent; Resident.Add(p); }
             }
+            SurveyPages=overview ? [] : Resident.Where(t=>t.Size==WorldSurvey.Size).ToArray();
+            Array.Sort(SurveyPages,(a,b)=>WorldSurvey.PageOrder(a,b,x,z));
+            var surveyTiles=new List<HorizonTile>();
+            if (SurveyAssistance)
+                foreach (var page in SurveyPages)
+                for (int dz=0;dz<WorldSurvey.Size;dz+=WorldSurvey.MeshSize)
+                for (int dx=0;dx<WorldSurvey.Size;dx+=WorldSurvey.MeshSize)
+                {
+                    var patch=new HorizonTile(page.X+dx,page.Z+dz,WorldSurvey.MeshSize);
+                    if (patch.X>=mapX || patch.Z>=mapZ || patch.DistanceSquared(x,z,CameraMargin)>(double)radius*radius) continue;
+                    int size=SurveyTile(ColumnPos.At(patch.X,patch.Z)).Size;
+                    for (int pz=patch.Z;pz<Math.Min(mapZ,patch.Z+patch.Size);pz+=size)
+                    for (int px=patch.X;px<Math.Min(mapX,patch.X+patch.Size);px+=size)
+                    {
+                        var part=new HorizonTile(px,pz,size);
+                        if (part.DistanceSquared(x,z,CameraMargin)>(double)radius*radius) continue;
+                        Resident.Add(part);
+                        surveyTiles.Add(part);
+                    }
+                }
+            SurveyTiles=SurveyAssistance ? surveyTiles.OrderBy(t=>t.DistanceSquared(x,z)).ToArray() : SurveyPages;
+            BuildOrder=Tiles.Where(t=>(overview || t.Size!=WorldSurvey.Size) && Refines(t))
+                .OrderBy(t=>Priority(t.X+t.Size/2,t.Z+t.Size/2)).ToArray();
         }
-        // Keep previously uploaded ancestors while a leaf is loading. Build current leaves
-        // first so an incoming column does not trigger a remesh of a 2048-block ancestor.
-        BuildOrder=Tiles.OrderBy(t=>Priority(t.X+t.Size/2,t.Z+t.Size/2)).ToArray();
+        // Dedicated voxel reads and the broad, saved-world survey have independent ranges.
         RequestRadius=Math.Min(overview ? (int)Math.Ceiling(radius*Math.Sqrt(2)) : radius+preloadBlocks,serverLimit);
         if (!assistance) { Requests=[]; Patches=[]; AheadPatches=[]; return; }
+        // The large, view-independent survey reads saved surfaces. Reserve
+        // expensive voxel and generation requests for the local refinement band.
+        if (SurveyAssistance && Altitude>=RefinementRadius) { Requests=[]; Patches=[]; AheadPatches=[]; return; }
         var detail=new List<ColumnPos>();
-        int band=Math.Min(RequestRadius,VolumeRadius(native));
+        int band=Math.Min(RequestRadius,VolumeRange);
         for (int cz=Math.Max(0,(z-band)>>5);cz<=Math.Min((mapZ-1)>>5,(z+band)>>5);cz++)
         for (int cx=Math.Max(0,(x-band)>>5);cx<=Math.Min((mapX-1)>>5,(x+band)>>5);cx++)
             if (CanRequest(new(cx,cz)) && NeedsVolume(new(cx,cz))) detail.Add(new(cx,cz));
@@ -195,10 +323,12 @@ internal sealed class HorizonView
         int span=PatchWidth*32;
         var patches=new List<ColumnPos>();
         int reach=(overview ? Math.Min(radius,RequestRadius) : RequestRadius)+CameraMargin;
+        if (SurveyAssistance) reach=Math.Min(reach,DetailRadius+CameraMargin);
         for (int pz=Math.Max(0,(z-reach)&-span);pz<mapZ && pz<=z+reach;pz+=span)
         for (int px=Math.Max(0,(x-reach)&-span);px<mapX && px<=x+reach;px+=span)
         {
             double nearSquared=new HorizonTile(px,pz,span).DistanceSquared(x,z,CameraMargin);
+            if (SurveyAssistance && nearSquared>(double)DetailRadius*DetailRadius) continue;
             if (nearSquared<=(double)RequestRadius*RequestRadius && (overview || nearSquared<=(double)radius*radius ||
                 InPreloadDirection(px+span/2-x,pz+span/2-z,span))) patches.Add(ColumnPos.At(px,pz));
         }

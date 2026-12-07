@@ -25,6 +25,7 @@ internal sealed class VoxelModels
     internal const int CutoutFlag = 1 << 22;
     internal const int TransparentFlag = 1 << 23;
     private readonly BlockInfo[] blocks;
+    internal byte[] VoxelPriorities { get; }
     private readonly byte[] sunLevels=Enumerable.Range(0,32).Select(i=>(byte)(255*i/31)).ToArray();
     public int OpenSkyLevel { get; }=31;
     public byte OpenSky => sunLevels[OpenSkyLevel];
@@ -75,11 +76,13 @@ internal sealed class VoxelModels
                 b.FaceCullMode==EnumFaceCullMode.CollapseMaterial && b.Lod2Shape==null,b.BlockMaterial==EnumBlockMaterial.Leaves,
                 b.BlockMaterial==EnumBlockMaterial.Ice,SurfaceCapture.UsesFarIceFaces(b),b.DoNotRenderAtLod2);
         }
+        VoxelPriorities = SurveyVoxels.Priorities(api.World.Blocks);
     }
 
     internal VoxelModels(BlockInfo[] infos, Dictionary<int,Face[]> models)
     {
         blocks=infos;
+        VoxelPriorities = SurveyVoxels.Priorities(this, blocks.Length);
         foreach (var (id, faces) in models) shapes[id]=new([faces],false);
     }
 

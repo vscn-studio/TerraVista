@@ -9,6 +9,16 @@ internal static class GeometryChecks
 
     private static void Main(string[] args)
     {
+        if (args is ["--check-ridge-voxels",var voxelSave,var voxelCache,var voxelBlocks])
+        {
+            NativeSaveChecks.CheckSurveyVoxels(voxelSave,voxelCache,voxelBlocks);
+            return;
+        }
+        if (args is ["--check-ridge-survey",var save,var cache,var blocks])
+        {
+            NativeSaveChecks.CheckSurvey(save,cache,blocks);
+            return;
+        }
         if (args.FirstOrDefault() == "--check-server-load")
         {
             if (args.Length != 3) throw new ArgumentException("Expected a mod ZIP and a game installation directory.");

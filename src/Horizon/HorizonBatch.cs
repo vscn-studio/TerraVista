@@ -243,10 +243,11 @@ internal sealed class HorizonBatch : IDisposable
         {
             GL.BindBuffer(BufferTarget.ArrayBuffer, commands);
             GL.BufferData(BufferTarget.ArrayBuffer, bounds.Length * DrawBytes, IntPtr.Zero, BufferUsageHint.DynamicCopy);
-            GL.BindBuffer(BufferTarget.ArrayBuffer, metadata);
-            GL.BufferData(BufferTarget.ArrayBuffer, bounds.Length * BoundsBytes, IntPtr.Zero, BufferUsageHint.DynamicDraw);
         }
         GL.BindBuffer(BufferTarget.ArrayBuffer, metadata);
+        // The previous frame may still be culling from this buffer. Replace
+        // its backing store before publishing a different cluster selection.
+        GL.BufferData(BufferTarget.ArrayBuffer, bounds.Length * BoundsBytes, IntPtr.Zero, BufferUsageHint.StreamDraw);
         GL.BufferSubData(BufferTarget.ArrayBuffer, IntPtr.Zero, count * BoundsBytes, bounds);
         GL.BindBuffer(BufferTarget.ArrayBuffer, oldArray);
     }
