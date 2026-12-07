@@ -27,7 +27,7 @@ internal sealed class HorizonTextureCache : IDisposable
     public int Count { get; private set; }
     public long Bytes { get; private set; }
     public int Texture=>enabled ? texture : 0;
-    public string Statistics=>settings.Enabled && settings.CacheProcessedTextures && size==1 ? "material colours, 0 KiB allocated" :
+    public string Statistics=>settings.Enabled && settings.CacheProcessedTextures && size==1 ? "material colours, 0 KiB allocated for detail atlas" :
         enabled ? $"{Count}/{Grid*Grid} sprites, {Bytes/1024} KiB allocated" : "off";
 
     public HorizonTextureCache(ICoreClientAPI api,TextureOptimizationSettings settings,Action<int,int> publish)
@@ -65,7 +65,7 @@ internal sealed class HorizonTextureCache : IDisposable
         return sprite.Slot<0 ? 0 : Flags(sprite);
     }
 
-    public void Prepare()
+    public void Prepare(int limit)
     {
         if (!enabled) return;
         if (api.BlockTextureAtlas.AtlasTextures.Count>=8) { enabled=false; Dispose(); return; }
@@ -94,7 +94,7 @@ internal sealed class HorizonTextureCache : IDisposable
             GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer,readFbo);
             GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer,drawFbo);
             GL.ReadBuffer(ReadBufferMode.ColorAttachment0); GL.DrawBuffer(DrawBufferMode.ColorAttachment0);
-            for (int n=0;n<2 && pending.TryDequeue(out var sprite);n++)
+            for (int n=0;n<limit && pending.TryDequeue(out var sprite);n++)
             {
                 if (Copy(Count,sprite.Position,sprite.FirstLevel))
                 {
@@ -148,6 +148,8 @@ internal sealed class HorizonTextureCache : IDisposable
 
     public void Bind(IShaderProgram shader)
     {
+        shader.Uniform("textureRange", settings.Enabled && settings.CacheProcessedTextures ? (float)settings.MaxTextureResolution : -1f,
+            (float)settings.MinTextureResolution, settings.DistanceBasedScaling ? 1f : 0f, settings.GenerateMipmaps ? 1f : 0f);
         shader.Uniform("cacheSettings", enabled ? (float)Count : 0f,(float)distanceLevels,settings.GenerateMipmaps?1f:0f,(float)lastLevel);
         shader.Uniform("textureNativeDetail",enabled && settings.MaxTextureResolution==0 ? 1f : 0f);
         float average=settings.Enabled && settings.CacheProcessedTextures && settings.MinTextureResolution==1 ?

@@ -174,6 +174,8 @@ public sealed class SettingsProbe : ModSystem
         Log("Cache released and repopulated with the same terrain worker and renderer.");
         V(); Tab(1); Press("texture-max",GlKeys.Home); Press("texture-max",GlKeys.Down); Press("apply");
         Check(Stats().Contains("material colours, 0 KiB allocated"),"Fixed 1x1 allocated a private atlas");
+        foreach (int wait in SpritePaletteCheck.Run(api,Field(renderer,"materials")!)) yield return wait;
+        Log("Foliage, ice, water and grass GPU palette levels matched the original atlas RGBA texels.");
         V(); Tab(1); Press("texture-max",GlKeys.Home); Press("texture-distance"); Press("texture-mipmaps"); Press("apply");
         var adaptive=Json("terravista")["TextureOptimization"]!;
         Check((int)adaptive["MaxTextureResolution"]! == 0 && (int)adaptive["MinTextureResolution"]! == 1,

@@ -45,6 +45,18 @@ internal static class GeometryChecks
             CheckSurface(axis, positive, topsoil, edge);
 
         CheckFlatTerrain();
+        foreach (int id in new[] { 1,127,128,255,256,32767,32768,65535 })
+        foreach (float uv in new[] { 0f,0.00001f,0.321456f,0.99999f,1f })
+        {
+            int Decode(int part)
+            {
+                float encoded=ModelSpriteIndex.Pack(uv,part);
+                int bits=BitConverter.SingleToInt32Bits(encoded);
+                Require(float.IsNormal(encoded) && Math.Abs((bits&8388607)/8388607f-uv)<=0.00000012f,"Native model UV lost precision");
+                return (((bits>>23)&255)-64)|((bits>>>31)<<7);
+            }
+            Require((Decode(id)|(Decode(id>>8)<<8))==id,"Baked model sprite ID did not round-trip");
+        }
         CheckLightingGradient();
         CheckUnsupportedGeometry();
         HorizonChecks.Run();

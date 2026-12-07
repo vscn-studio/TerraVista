@@ -60,6 +60,7 @@ internal sealed class HorizonRenderer : IRenderer
         api.Event.ReloadShader += LoadShader;
         LoadShader();
         materials = new HorizonMaterials(api,textures);
+        models.UseSprite=materials.UseSprite;
         nativeSections=new((ClientMain)api.World);
         geometryBudget=HorizonBatch.GeometryBudget();
         batch = HorizonBatch.TryCreate(api,geometryBudget);
@@ -241,7 +242,7 @@ internal sealed class HorizonRenderer : IRenderer
             waitingForSpace.Clear();
         }
         spaceFreed=false;
-        materials.Cache.Prepare();
+        materials.Prepare(budgetMs>0.3 && Stopwatch.GetElapsedTime(start).TotalMilliseconds<budgetMs);
     }
 
     private void Render(HorizonView view,Vec3d camera,bool transparent)
@@ -466,7 +467,7 @@ internal sealed class HorizonRenderer : IRenderer
                 foreach (var cluster in slot.Clusters)
                     if (cluster.FirstRecord<0) modelFaces+=cluster.Count/6; else rectangles+=cluster.Count/6;
         return $"native={Native}, horizon={Distance} blocks | drawn={drawn}, wholly beyond={beyond}, " +
-            $"farthest near edge={farthest} blocks, surface chunk={evidence}, texture cache={materials.Cache.Statistics}, " +
+            $"farthest near edge={farthest} blocks, surface chunk={evidence}, texture cache={materials.Cache.Statistics}, sampled sprites={materials.SampledSprites}, palette={materials.PaletteKiB} KiB, " +
             $"mode={(batch != null ? "GPU indirect" : "tile draws")}, submissions={submissions}, textured materials={materials.Count}, voxel tiles={drawList.Count(t=>uploaded[t].Volume)}, baked models={models.Count}, substituted faces={models.MissingFaces}, mixed LOD={drawList.Count(t=>uploaded[t].Volume && t.Step>1)}, native sections={nativeSections.Count}, climate patches={coverage.ClimateCount}, owned columns={ownership.OwnedColumns}, GPU terrain={ReservedBytes>>20} MiB, resident mesh={tileBytes>>20} MiB, cube quads={rectangles}, model quads={modelFaces}, decoded={stream.CacheBytes>>20} MiB, pending GPU={waitingForSpace.Count}, overview={previousView?.Overview}";
     }
 
@@ -481,6 +482,6 @@ internal sealed class HorizonRenderer : IRenderer
         api.Event.UnregisterRenderer(this, EnumRenderStage.OIT);
         foreach (var mesh in uploaded.Values) mesh.Ref?.Dispose();
         pendingUpload=null;
-        uploaded.Clear(); batch?.Dispose(); nativeSections.Dispose(); coverage.Dispose(); depth.Dispose(); materials.Dispose(); shader?.Dispose();
+        uploaded.Clear(); batch?.Dispose(); nativeSections.Dispose(); coverage.Dispose(); depth.Dispose(); models.UseSprite=null; materials.Dispose(); shader?.Dispose();
     }
 }

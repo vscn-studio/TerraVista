@@ -14,6 +14,7 @@
     <Compile Include="../src/Horizon/SurfaceClimate.cs" />
     <Compile Include="../src/Horizon/WorldSurvey.cs;../src/Horizon/SurveyMesher.cs" />
     <Compile Include="../src/Horizon/SurveyVoxels.cs" />
+    <Compile Include="../src/Horizon/ModelSpriteIndex.cs" />
     <Compile Include="../src/Horizon/SurfaceMap.cs" />
     <Compile Include="../src/Horizon/IncompleteColumns.cs" />
     <Compile Include="../src/Horizon/VoxelVolume.cs;../src/Horizon/VoxelMesher.cs;../src/Horizon/VoxelModels.cs;../src/Horizon/SurfaceCapture.cs" />

@@ -17,6 +17,9 @@ internal sealed class VoxelModels
     internal readonly record struct ModelVertex(Vector3 Position, Vector2 Uv,int Normal=-1,byte Wind=0);
     internal sealed record Face(ModelVertex[] Corners, int Flags, int CullSide,int Tint=0,bool Detail=false,bool Fixed=false,int LightSide=6);
     internal const int ModelFlag = 1 << 28;
+    internal const int ModelSpriteFlag = 1 << 24;
+    private readonly ModelSpriteIndex? spriteIndex;
+    internal System.Func<int,bool>? UseSprite { get; set; }
     // Terrain caps use alpha and flag bits 24..27 for four horizon slopes.
     internal const int ReliefFlag=1<<20, ReliefMask=ReliefFlag|(15<<24);
     internal const int PageShift = 18;
@@ -50,6 +53,7 @@ internal sealed class VoxelModels
     public VoxelModels(ICoreClientAPI api)
     {
         this.api = api;
+        spriteIndex=new(api.BlockTextureAtlas);
         var curve=api.World.SunLightLevels;
         OpenSkyLevel=Math.Clamp(api.World.SunBrightness,0,31);
         for (int i=0;i<Math.Min(curve.Length,32);i++) sunLevels[i]=(byte)Math.Clamp(curve[i]*255.999f,0,255);
@@ -332,6 +336,16 @@ internal sealed class VoxelModels
                 unknown.atlasNumber==page && unknown.ContainsUV(mid.X,mid.Y);
             if (missing) MissingFaces++;
             int flags=ModelFlag | (missing?0:page)<<PageShift | PackNormal(normal);
+            if (!missing)
+            {
+                int sub = spriteIndex!.Find(page, mid, v);
+                if (sub >= 0 && UseSprite?.Invoke(sub)==true)
+                {
+                    flags |= ModelSpriteFlag;
+                    for (int i = 0; i < v.Length; i++)
+                        v[i] = v[i] with { Uv = new(ModelSpriteIndex.Pack(v[i].Uv.X, sub), ModelSpriteIndex.Pack(v[i].Uv.Y, sub >> 8)) };
+                }
+            }
             if (detail) flags|=DetailFlag;
             if (Info(b.Id).Cutout) flags|=CutoutFlag;
             int rawPass=face<mesh.RenderPassCount ? mesh.RenderPassesAndExtraBits[face] : -1;

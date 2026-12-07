@@ -21,6 +21,8 @@ uniform sampler2D atlas7;
 uniform vec4 cacheSettings; // published slots, maximum reduction level, mip filtering, final level
 uniform float textureNativeDetail;
 uniform float textureAverageAllowed;
+uniform vec4 textureRange; // maximum (0 = native), minimum, adaptive, blend mip levels
+uniform int spriteTableRow;
 flat in int modelFlags;
 flat in vec2 modelOwner;
 flat in float modelOwnerY;
@@ -174,16 +176,110 @@ vec4 cachedFace(int flags,vec2 uv,float footprint,vec2 axis) {
     }
     return color/float(taps);
 }
+
+ivec2 spriteAddress(int sub) {
+    return ivec2((sub&31)*8,spriteTableRow+(sub>>5));
+}
+vec3 unpackColor(float value) {
+    return vec3((ivec3(int(value))>>ivec3(0,8,16))&255)/255.0;
+}
+float spriteFootprint(vec2 dx,vec2 dy) {
+    float a=dot(dx,dx), b=dot(dx,dy), c=dot(dy,dy);
+    float major=sqrt(max(0.00000001,0.5*(a+c+length(vec2(a-c,2.0*b)))));
+    float minor=abs(dx.x*dy.y-dx.y*dy.x)/major;
+    return max(minor,0.25*major);
+}
+float requestedWidth(float footprint,float width) {
+    float upper=textureRange.x>0.0 ? min(textureRange.x,width) : width;
+    return textureRange.z>0.0 ? clamp(1.0/max(0.000001,footprint),min(textureRange.y,upper),upper) : upper;
+}
+
+// RGB and coverage are independent. Native alpha still shapes leaves, ice,
+// grass and water, including when their entire colour texture is a single texel.
+// part selects the whole sprite (0) or one of the two grass overlays (1,2).
+vec3 regionColor(int sub,int part,int page,vec2 origin,vec2 extent,vec2 local,float footprint,vec3 native) {
+    if (textureRange.x<0.0 || sub<=0) return native;
+    vec2 atlasSize=vec2(textureSize(atlas0,0));
+    vec2 size=max(vec2(1.0),ceil((origin+extent)*atlasSize)-floor(origin*atlasSize));
+    float width=max(size.x,size.y), wanted=requestedWidth(footprint,width);
+    if ((textureRange.x==0.0 || textureRange.x>=width) && width*footprint<=1.0) return native;
+    if (textureRange.w<0.5) wanted=clamp(exp2(floor(log2(wanted)+0.5)),1.0,width);
+    // Native mips already serve readable uncapped sprites. A manually selected
+    // cap uses a stable texel grid inside the particular face or overlay.
+    bool capped=textureRange.x>0.0 && textureRange.x<width && footprint*textureRange.x<1.0;
+    bool atMinimum=textureRange.y>1.0 && footprint*textureRange.y>1.0;
+    if ((wanted>4.0 || part!=0 && wanted>2.0) && (capped || atMinimum)) {
+        vec2 grid=max(vec2(1.0),round(size*(wanted/width)));
+        vec2 center=(clamp(floor(local*grid),vec2(0.0),grid-1.0)+0.5)/grid;
+        vec2 grad=extent/grid*0.5;
+        vec4 cap=sprite(page,origin+center*extent,vec2(grad.x,0.0),vec2(0.0,grad.y));
+        if (cap.a>0.01) native=cap.rgb;
+        else {
+            vec4 swatch=texelFetch(materialTable,spriteAddress(sub)+ivec2(1,0),0);
+            if (swatch.w>0.5) native=unpackColor(swatch[part]);
+        }
+    }
+    if (wanted>=8.0 || part!=0 && wanted>=4.0) return native;
+    ivec2 address=spriteAddress(sub);
+    vec4 means=texelFetch(materialTable,address+ivec2(1,0),0);
+    if (means.w<0.5) return native;
+    vec3 mean=unpackColor(means[part]);
+    if (wanted<=1.0) return mean;
+    ivec2 cell=clamp(ivec2(floor(local*4.0)),ivec2(0),ivec2(3)), halfCell=cell/2;
+    vec3 two;
+    if (part==0) two=unpackColor(texelFetch(materialTable,address+ivec2(2,0),0)[halfCell.y*2+halfCell.x]);
+    else {
+        int x=(part-1)*2+halfCell.x, row=4+2*halfCell.y;
+        two=0.5*(unpackColor(texelFetch(materialTable,address+ivec2(row,0),0)[x])+
+                 unpackColor(texelFetch(materialTable,address+ivec2(row+1,0),0)[x]));
+    }
+    if (wanted<=2.0) return mix(mean,two,log2(wanted));
+    if (part!=0) return mix(two,native,log2(wanted*0.5));
+    vec3 four=unpackColor(texelFetch(materialTable,address+ivec2(4+cell.y,0),0)[cell.x]);
+    if (wanted<=4.0) return mix(two,four,log2(wanted*0.5));
+    return mix(four,native,log2(wanted*0.25));
+}
+
+int terrainSide(vec3 normal) {
+    return normal.y>0.5 ? 0 : normal.y < -0.5 ? 5 : normal.x < -0.5 ? 1 : normal.x > 0.5 ? 2 : normal.z < 0.0 ? 3 : 4;
+}
+float faceGradients(vec2 dx,vec2 dy,out vec2 gx,out vec2 gy,out vec2 axis,out float minor) {
+    float aa=dot(dx,dx), bb=dot(dx,dy), cc=dot(dy,dy);
+    float major=sqrt(max(0.000001,0.5*(aa+cc+length(vec2(aa-cc,2.0*bb)))));
+    minor=abs(dx.x*dy.y-dx.y*dy.x)/major;
+    bool oblique=major>0.16 && minor<0.55*major && minor<1.5;
+    float footprint=oblique ? max(minor,major*0.25) : major;
+    float scale=min(0.8*footprint,0.16)/major;
+    gx=dx*scale; gy=dy*scale; axis=vec2(0.0);
+    if (oblique) {
+        axis=aa>=cc ? dx : dy;
+        axis*=min(1.0,1.0/max(length(axis),0.0001));
+    }
+    return footprint;
+}
+bool cutoutHole(vec2 uv,vec2 dx,vec2 dy) {
+    int index=abs(faceMaterial)*16+terrainSide(faceNormal)*2;
+    ivec2 at=ivec2(index&255,index>>8);
+    if (faceMaterial==0 || at.y>=spriteTableRow) return false;
+    int flags=int(texelFetch(materialTable,at+ivec2(1,0),0).w), page=(flags&15)-1;
+    if ((flags&16)==0 || page<0) return false;
+    vec4 rect=texelFetch(materialTable,at,0);
+    vec2 gx,gy,axis; float minor;
+    faceGradients(dx,dy,gx,gy,axis,minor);
+    return sampleFace(page,rect.xy,rect.zw-rect.xy,uv,gx,gy,axis).a<0.25;
+}
 vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shadow,out bool isWater,out float opacity) {
     isWater=false;
     opacity=1.0;
     if (faceMaterial == 0) return albedo;
-    int side=normal.y>0.5 ? 0 : normal.y < -0.5 ? 5 : normal.x < -0.5 ? 1 : normal.x > 0.5 ? 2 : normal.z < 0.0 ? 3 : 4;
+    int side=terrainSide(normal);
     int index = abs(faceMaterial) * 16 + side*2;
     ivec2 at = ivec2(index & 255, index >> 8);
-    if (at.y >= textureSize(materialTable,0).y-int(skySize.y)) return albedo;
+    if (at.y >= spriteTableRow) return albedo;
     vec4 rect = texelFetch(materialTable, at, 0);
     vec4 info = texelFetch(materialTable, at + ivec2(1,0), 0);
+    int sub=int(info.x)>>8;
+    vec3 average=vec3(float(int(info.x)&255)/255.0,info.yz);
     int page = (int(info.w)&15) - 1;
     if (page < 0) return albedo;
     vec2 size = rect.zw - rect.xy;
@@ -208,7 +304,13 @@ vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shad
         float stretch=min(1.0,0.5/max(0.0001,max(length(dx),length(dy))));
         vec2 gx=dx*size*stretch,gy=dy*size*stretch;
         vec4 tex=sprite(page,rect.xy+uv*size,gx,gy);
-        if (flow==vec2(0.0)) tex=mix(sprite(page,rect.xy+(1.0-uv)*size,-gx,-gy),tex,weight);
+        float waterFootprint=spriteFootprint(dx,dy);
+        tex.rgb=regionColor(sub,0,page,rect.xy,size,uv,waterFootprint,tex.rgb);
+        if (flow==vec2(0.0)) {
+            vec4 reverse=sprite(page,rect.xy+(1.0-uv)*size,-gx,-gy);
+            reverse.rgb=regionColor(sub,0,page,rect.xy,size,1.0-uv,waterFootprint,reverse.rgb);
+            tex=mix(reverse,tex,weight);
+        }
         vec4 tint=getColorMapped(colorAtlas,vec4(1.0));
         vec3 eye=normalize(relativePos-vec3(0,3.5,0));
         float fresnel=max(0.2,0.01+4.5*pow(max(0.0,1.0+dot(eye,normal)),3.0));
@@ -262,18 +364,12 @@ vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shad
     }
     // Explicit derivatives preserve tiling on greedy quads. Limit the far mip footprint
     // to the tile's own texels so adjacent sprites never bleed into the horizon.
-    float aa=dot(dx,dx), bb=dot(dx,dy), cc=dot(dy,dy);
-    float major=sqrt(max(0.000001,0.5*(aa+cc+length(vec2(aa-cc,2.0*bb)))));
-    float minor=abs(dx.x*dy.y-dx.y*dy.x)/major;
-    bool oblique=major>0.16 && minor<0.55*major && minor<1.5;
-    float footprint=oblique ? max(minor,major*0.25) : major;
-    float scale=min(0.8*footprint,0.16)/major;
-    vec2 gx=dx*scale,gy=dy*scale,axis=vec2(0.0);
-    if (oblique) {
-        axis=aa>=cc ? dx : dy;
-        axis*=min(1.0,1.0/max(length(axis),0.0001));
-    }
+    vec2 gx,gy,axis; float minor;
+    float footprint=faceGradients(dx,dy,gx,gy,axis,minor);
     bool cached=(flags>>15)>0 && cacheSettings.x>0.0;
+    vec2 sourceSize=size*vec2(textureSize(atlas0,0));
+    float sourceWidth=max(sourceSize.x,sourceSize.y);
+    float wanted=textureRange.x<0.0 ? 1e5 : requestedWidth(footprint,sourceWidth);
     float nativeWeight=0.0;
     if (cached && textureNativeDetail>0.0) {
         float cell=float(textureSize(atlas7,0).x/16);
@@ -282,7 +378,8 @@ vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shad
     vec4 tex;
     // The per-face material table also covers opaque sprites outside the cache.
     // A fixed 1x1 selection needs no private atlas or source texture fetch.
-    if ((flags&1024)!=0 && (textureAverageAllowed>1.5 || textureAverageAllowed>0.0 && footprint>=1.8)) tex=vec4(info.rgb,1.0);
+    if ((flags&1024)!=0 && sourceWidth>4.0 && wanted<=4.0 && sub>0 && texelFetch(materialTable,spriteAddress(sub)+ivec2(1,0),0).w>0.5) tex=vec4(average,1.0);
+    else if ((flags&1024)!=0 && (textureAverageAllowed>1.5 || textureAverageAllowed>0.0 && footprint>=1.8)) tex=vec4(average,1.0);
     else if (!cached || nativeWeight>=1.0) tex=sampleFace(page,rect.xy,size,worldUV,gx,gy,axis);
     else {
         tex=cachedFace(flags,worldUV,footprint,axis);
@@ -290,16 +387,25 @@ vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shad
     }
     opacity=tex.a;
     if ((flags&16)!=0 && tex.a<0.25) discard;
-    vec3 filtered=mix(tex.rgb,info.rgb,smoothstep(0.85,1.8,minor));
+    vec3 filtered=mix(tex.rgb,average,smoothstep(0.85,1.8,minor));
+    if (textureRange.x>=0.0) {
+        // The private opaque atlas handles the intermediate levels. Other
+        // materials can use their native rectangle all the way to this palette.
+        if (!cached || wanted<8.0)
+            filtered=regionColor(sub,0,page,rect.xy,size,fract(worldUV),footprint,tex.rgb);
+        else filtered=tex.rgb;
+    }
     if ((flags & 16384)!=0 && (modelFlags & (1<<19))==0) {
         // Vintage Story stores the grass side and top side by side, over a
         // separate soil texture. The bottom remains the base soil material.
         ivec2 overlayAt=ivec2((index & 240)+12,at.y);
         vec4 layer=texelFetch(materialTable,overlayAt,0);
-        int grassPage=int(texelFetch(materialTable,overlayAt+ivec2(1,0),0).w)-1;
+        vec4 overlayInfo=texelFetch(materialTable,overlayAt+ivec2(1,0),0);
+        int grassPage=int(overlayInfo.w)-1;
         vec2 extent=(layer.zw-layer.xy)*vec2(0.5,1.0);
         vec2 uv0=layer.xy+vec2(side==0?extent.x:0.0,0.0);
         vec4 grass=sampleGrass(grassPage,uv0,extent,worldUV,gx,gy,axis);
+        grass.rgb=regionColor(int(overlayInfo.x)>>8,side==0 ? 2 : 1,grassPage,uv0,extent,fract(worldUV),footprint,grass.rgb);
         return mix(filtered,getColorMapped(colorAtlas,grass).rgb,grass.a);
     }
     return getColorMapped(colorAtlas,vec4(filtered,1.0)).rgb;
@@ -357,18 +463,32 @@ void main() {
     int cut=(modelFlags>>12)&7;
     bool texturedModel=model && cut!=7;
     vec4 modelTex=vec4(1.0);
+    vec4 modelRect=vec4(0.0);
+    bool knownSprite=texturedModel && textureRange.x>=0.0 && faceMaterial>0;
     if (model) {
         int page=(modelFlags>>18)&7;
-        if (texturedModel) modelTex=sprite(page,uv,dx,dy);
+        if (texturedModel) {
+            if (knownSprite) {
+                modelRect=texelFetch(materialTable,spriteAddress(faceMaterial),0);
+                vec2 extent=modelRect.zw-modelRect.xy;
+                vec2 localDx=dx/extent, localDy=dy/extent;
+                float span=max(length(localDx),length(localDy));
+                vec2 sampleUv=uv;
+                float scale=1.0;
+                if (span>0.25) {
+                    scale=0.25/span;
+                    vec2 inset=min(0.49*extent,(abs(dx)+abs(dy))*scale);
+                    sampleUv=clamp(uv,modelRect.xy+inset,modelRect.zw-inset);
+                }
+                modelTex=sprite(page,sampleUv,dx*scale,dy*scale);
+            } else modelTex=sprite(page,uv,dx,dy);
+        }
         const float cuts[8]=float[8](0.001,0.25,0.42,0.20,0.0625,0.105,0.05,0.001);
         float fade=(modelFlags&(1<<21))!=0 ? clamp(10.0*d/max(0.001,fineModelDistance)-7.0,0.0,1.0) : 0.0;
         if (modelTex.a-fade<cuts[cut]) discard;
     }
     if (depthPass==1) {
-        if (!model && (modelFlags&(1<<16))!=0) {
-            bool water;
-            surfaceColor(faceNormal,uv,dx,dy,0.0,1.0,water,opacity);
-        }
+        if (!model && (modelFlags&(1<<16))!=0 && cutoutHole(uv,dx,dy)) discard;
         OITreveal=vec4(eyeDepth);
         return;
     }
@@ -382,6 +502,11 @@ void main() {
     setFaceClimate(model);
     float shadow=getBrightnessFromShadowMap();
     if (model) {
+        if (knownSprite) {
+            vec2 extent=modelRect.zw-modelRect.xy;
+            modelTex.rgb=regionColor(faceMaterial,0,(modelFlags>>18)&7,modelRect.xy,extent,
+                (uv-modelRect.xy)/extent,spriteFootprint(dx/extent,dy/extent),modelTex.rgb);
+        }
         vec4 mapped=getColorMapped(colorAtlas,modelTex);
         surface=texturedModel ? mapped.rgb*albedo : albedo;
         opacity=mapped.a;

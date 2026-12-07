@@ -17,6 +17,12 @@ internal sealed class HorizonMaterials : IDisposable
     private readonly bool[] resolved;
     public HorizonTextureCache Cache { get; private set; }
     private readonly List<(int Sub, int FlagIndex, int AtlasFlags)> cacheableFaces = [];
+    private readonly HashSet<int> usedSprites = [];
+    private readonly int spriteTableRow, spriteCount;
+    private HorizonSwatches? swatches;
+    public int SampledSprites { get; private set; }
+    public int PaletteKiB => (table.Length/(Width*4)-spriteTableRow)*Width*16/1024;
+    private long nextDeferredBake;
     private readonly float[] table, row=new float[Width*4];
     private readonly HashSet<int> changed=[];
     private readonly int lookup;
@@ -34,8 +40,11 @@ internal sealed class HorizonMaterials : IDisposable
         this.api=api;
         Cache=new(api,settings,PublishSprite);
         resolved=new bool[api.World.Blocks.Count];
-        int height=(resolved.Length*Entries+Width-1)/Width;
+        spriteTableRow=(resolved.Length*Entries+Width-1)/Width;
+        spriteCount=Math.Min(ModelSpriteIndex.Limit,api.BlockTextureAtlas.Positions.Length);
+        int height=spriteTableRow+(spriteCount*8+Width-1)/Width;
         table=new float[Width*height*4];
+        if (settings.Enabled && settings.CacheProcessedTextures) swatches=new(PublishSwatch);
         int old=GL.GetInteger(GetPName.TextureBinding2D);
         lookup=GL.GenTexture();
         GL.BindTexture(TextureTarget.Texture2D,lookup);
@@ -140,13 +149,64 @@ internal sealed class HorizonMaterials : IDisposable
         var u=atlas.UnknownTexturePosition;
         return u!=null && u.atlasNumber==p.atlasNumber && u.ContainsUV((p.x1+p.x2)*0.5f,(p.y1+p.y2)*0.5f) ? -1 : id;
     }
+    private int SpriteIndex(int sub) => (spriteTableRow*Width+sub*8)*4;
+
+    public bool UseSprite(int sub)
+    {
+        if ((uint)sub >= spriteCount) return false;
+        if (!usedSprites.Add(sub)) return true;
+        var atlas = api.BlockTextureAtlas;
+        var p = atlas.Positions[sub];
+        int k = SpriteIndex(sub);
+        table[k]=p.x1; table[k+1]=p.y1; table[k+2]=p.x2; table[k+3]=p.y2;
+        changed.Add(k/(Width*4));
+        swatches?.Add(atlas,sub);
+        return true;
+    }
+
+    private void PublishSwatch(int sub, int width, int height, HorizonSwatches.Mean[] cells)
+    {
+        Span<HorizonSwatches.Mean> quarters = stackalloc HorizonSwatches.Mean[4];
+        quarters.Clear();
+        for (int i=0;i<16;i++) quarters[(i>>3)*2+((i&3)>>1)] += cells[i];
+        var left=quarters[0]+quarters[2];
+        var right=quarters[1]+quarters[3];
+        int whole=(left+right).Color(), k=SpriteIndex(sub);
+        table[k+4]=whole; table[k+5]=left.Color(whole); table[k+6]=right.Color(whole); table[k+7]=1;
+        // A one-pixel-high strip fills every thumbnail row with its own texels.
+        static int Bin(int index,int length,int bins)
+        {
+            if (length>=bins) return index;
+            int pixel=(int)((index+0.5)*length/bins);
+            return (int)((pixel+0.5)*bins/length);
+        }
+        for (int y=0;y<2;y++) for (int x=0;x<2;x++)
+            table[k+8+2*y+x]=quarters[2*Bin(y,height,2)+Bin(x,width,2)].Color(whole);
+        for (int y=0;y<4;y++) for (int x=0;x<4;x++)
+            table[k+16+4*y+x]=cells[4*Bin(y,height,4)+Bin(x,width,4)].Color(whole);
+        changed.Add(k/(Width*4));
+        SampledSprites++;
+    }
+
+    public void Prepare(bool spareTime)
+    {
+        long now=Environment.TickCount64;
+        if (!spareTime && now<nextDeferredBake) return;
+        nextDeferredBake=now+40;
+        int limit=spareTime ? 2 : 1;
+        Cache.Prepare(limit);
+        swatches?.Prepare(limit);
+    }
+
     private void Define(int k,int sub,int flags,bool cache=false)
     {
         var atlas=api.BlockTextureAtlas;
         if (sub<0 || sub>=atlas.Positions.Length || atlas.Positions[sub] is not {} p || p.atlasNumber>=8) return;
         table[k]=p.x1; table[k+1]=p.y1; table[k+2]=p.x2; table[k+3]=p.y2;
         int avg=atlas.GetAverageColor(sub);
-        table[k+4]=(avg&255)/255f; table[k+5]=((avg>>8)&255)/255f; table[k+6]=((avg>>16)&255)/255f;
+        UseSprite(sub);
+        table[k+4]=((sub<spriteCount ? sub : 0)<<8)|(avg&255);
+        table[k+5]=((avg>>8)&255)/255f; table[k+6]=((avg>>16)&255)/255f;
         int atlasFlags = (p.atlasNumber+1) | flags | (cache ? 1<<10 : 0);
         if (cache) cacheableFaces.Add((sub, k+7, atlasFlags));
         table[k+7] = atlasFlags | (cache ? Cache.Register(sub,p,k+7) : 0);
@@ -156,6 +216,16 @@ internal sealed class HorizonMaterials : IDisposable
     {
         Cache.Dispose();
         Cache = new(api, settings, PublishSprite);
+        if (settings.Enabled && settings.CacheProcessedTextures)
+        {
+            if (swatches == null)
+            {
+                swatches = new(PublishSwatch);
+                foreach (int sub in usedSprites)
+                    if (table[SpriteIndex(sub)+7] == 0) swatches.Add(api.BlockTextureAtlas,sub);
+            }
+        }
+        else { swatches?.Dispose(); swatches=null; }
         // Resident meshes reference material IDs. Restore their original atlas flags
         // until Prepare publishes fresh slots, including when the cache is switched off.
         foreach (var (sub, index, atlasFlags) in cacheableFaces)
@@ -198,6 +268,7 @@ internal sealed class HorizonMaterials : IDisposable
             GL.BindTexture(TextureTarget.Texture2D,old); changed.Clear();
         }
         shader.BindTexture2D("materialTable",lookup,12);
+        shader.Uniform("spriteTableRow",spriteTableRow);
         var atlas=api.BlockTextureAtlas.AtlasTextures;
         if (atlas.Count==0) return;
         shader.BindTexture2D("colorAtlas",atlas[0].TextureId,2);
@@ -221,5 +292,5 @@ internal sealed class HorizonMaterials : IDisposable
         GL.BindSampler(2,previousClimateSampler);
         GL.ActiveTexture((TextureUnit)previousUnit);
     }
-    public void Dispose() { Cache.Dispose(); GL.DeleteFramebuffer(skyFramebuffer); GL.DeleteSampler(climateSampler); GL.DeleteTexture(lookup); }
+    public void Dispose() { swatches?.Dispose(); Cache.Dispose(); GL.DeleteFramebuffer(skyFramebuffer); GL.DeleteSampler(climateSampler); GL.DeleteTexture(lookup); }
 }

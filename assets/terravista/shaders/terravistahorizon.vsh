@@ -79,14 +79,23 @@ void main() {
         relativePos = position + origin;
     }
     localPos = position;
-    faceMaterial = int(material.x);
     lodStep = pooled!=0 ? tileInfo.z/32 : tileStep;
     modelFlags = flags;
     modelUv = material;
     bool model=(flags&(1<<28))!=0;
+    if (model) {
+        faceMaterial=0;
+        if ((flags&(1<<24))!=0) {
+            uvec2 bits=floatBitsToUint(material);
+            uvec2 id=(((bits>>23u)&255u)-64u)|((bits>>31u)<<7u);
+            faceMaterial=int(id.x|(id.y<<8u));
+            modelUv=vec2(bits&8388607u)/8388607.0;
+        }
+    }
     int attributes=int(round(color.a*255.0));
     modelShell=attributes>>7;
-    int side = int(material.y);
+    int side = model ? 0 : int(material.y);
+    if (!model) faceMaterial=int(material.x);
     const vec3 normals[6] = vec3[6](vec3(0,1,0), vec3(-1,0,0), vec3(1,0,0),
         vec3(0,0,-1), vec3(0,0,1), vec3(0,-1,0));
     if ((flags & (1<<28)) != 0) {
