@@ -33,7 +33,7 @@ public sealed class TerraVistaSystem : ModSystem
         settingsDialog=new(api,config,horizon.ApplySettings);
         api.Gui.RegisterDialog(settingsDialog);
         harmony = new Harmony("terravista.native-fade");
-        HorizonClouds.Install(harmony,config);
+        HorizonClouds.Install(harmony);
         harmony.Patch(AccessTools.PropertySetter(typeof(ShaderProgramChunkliquid),nameof(ShaderProgramChunkliquid.DropletIntensity)),
             postfix:new HarmonyMethod(typeof(TerraVistaSystem),nameof(RainChanged)));
         harmony.Patch(AccessTools.Method(typeof(ChunkRenderer),nameof(ChunkRenderer.AddTesselatedChunk)),

@@ -148,6 +148,19 @@ void main() {
     if (depthPass==1) return;
     eyeNormal = mat3(view) * faceNormal;
     modelLight=max(max(terrainLight.x,0.5+0.5*dot(faceNormal,sun)),faceNormal.y*0.95);
+    if (!model && (flags&(1<<20))!=0) {
+        int packedRise=attributes|(((flags>>24)&15)<<8);
+        vec4 rise=vec4((ivec4(packedRise)>>ivec4(0,3,6,9))&7)/7.0;
+        rise*=rise;
+        vec3 slopeNormal=normalize(vec3(rise.x-rise.y,1.0,rise.z-rise.w));
+        float relief=clamp(0.95+0.55*(dot(slopeNormal,sun)-sun.y),0.55,1.05);
+#if SHADOWQUALITY > 0
+        vec4 towards=max(vec4(-sun.x,sun.x,-sun.z,sun.z),vec4(0.0));
+        float blocked=smoothstep(-0.06,0.08,dot(rise,towards)-sun.y);
+        relief*=1.0-0.32*blocked*smoothstep(0.0,0.15,sun.y);
+#endif
+        modelLight=mix(modelLight,relief,smoothstep(nativeRadius,nativeRadius+256.0,length(relativePos.xz)));
+    }
     calcShadowMapCoords(view,shadowPos);
 #if SHADOWQUALITY > 0
     blockBrightness=0.0;

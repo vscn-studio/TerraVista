@@ -33,6 +33,7 @@ internal sealed class SurfaceStore : IDisposable
             return raw!=0;
         }
         public bool ContainsKey(ColumnPos p)=>TryGetValue(p,out _);
+        public bool HasRegion(ColumnPos region)=>regions.ContainsKey(region);
         public void Remove(ColumnPos p) { if (regions.TryGetValue(Region(p),out var data)) data[Offset(p)]=0; }
     }
     private sealed class WaterColumns
@@ -54,6 +55,7 @@ internal sealed class SurfaceStore : IDisposable
         }
         public SurfaceColumn? GetValueOrDefault(ColumnPos p)=>regions.TryGetValue(Region(p),out var data)?types[data[Offset(p)]]:null;
         public bool ContainsKey(ColumnPos p)=>GetValueOrDefault(p)!=null;
+        public bool HasRegion(ColumnPos region)=>regions.ContainsKey(region);
         public void Remove(ColumnPos p) { if (regions.TryGetValue(Region(p),out var data)) data[Offset(p)]=0; }
     }
     private readonly ColumnSources keys=new();
@@ -256,6 +258,13 @@ internal sealed class SurfaceStore : IDisposable
     public bool HasSurface(ColumnPos p)=>keys.TryGetValue(p,out var source) && source>=SurfaceSource.Saved;
     public bool HasVerifiedWater(ColumnPos p)=>oceans.ContainsKey(p);
     public bool HasCoverage(ColumnPos p)=>keys.ContainsKey(p) || oceans.ContainsKey(p);
+    public bool MayHaveRegion(HorizonTile tile)
+    {
+        for (int z=tile.Z>>9;z<=(tile.Z+tile.Size-1)>>9;z++)
+        for (int x=tile.X>>9;x<=(tile.X+tile.Size-1)>>9;x++)
+            if (keys.HasRegion(new(x,z)) || oceans.HasRegion(new(x,z))) return true;
+        return false;
+    }
     public bool PatchCovered(ColumnPos origin,int mapX,int mapZ)
     {
         int endX=Math.Min(origin.X+8,mapX/32),endZ=Math.Min(origin.Z+8,mapZ/32);

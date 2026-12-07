@@ -28,6 +28,7 @@ internal static class HorizonChecks
         CheckGrassFaces();
         CheckGroundUnderSnowCover();
         CheckDistantSurfaces();
+        CheckProjectedProfiles();
         CheckDistantBlockFaces();
         CheckOffGridDetail();
         CheckExactVolumeFaces();
@@ -35,6 +36,7 @@ internal static class HorizonChecks
         CheckEnclosedFoliage();
         CheckNativeIndices();
         CheckPackedFaces();
+        CheckSpatialClusters();
         CheckMap();
         CheckIncompleteColumns();
         CheckCameraStreaming();
@@ -220,6 +222,11 @@ internal static class HorizonChecks
         Require(!SurfaceCapture.UsesCubeFaces(gravel),"offset gravel variant treated as a full cube");
         gravel.Shape=new(){Base=new("game:block/basic/submersiblelayers/8voxel")};
         Require(!SurfaceCapture.UsesCubeFaces(gravel),"half-height gravel layer replaced with full cube");
+        var ice=new Block {DrawType=EnumDrawType.JSON,BlockMaterial=EnumBlockMaterial.Ice,
+            Shape=new(){Base=new("game:block/basic/cube-nozfight")}};
+        Require(SurfaceCapture.UsesFarIceFaces(ice) && !SurfaceCapture.UsesCubeFaces(ice),"inset ice lost its native close model");
+        ice.Shape.offsetY=0.5f;
+        Require(!SurfaceCapture.UsesFarIceFaces(ice),"a displaced ice model was treated as a full cube");
         int[] tops = Enumerable.Repeat(-1,1024).ToArray();
         var upper = new int[32768];
         var lower = new int[32768];
@@ -557,6 +564,100 @@ internal static class HorizonChecks
         var fallback=FarMesher.Build(store,split,width,depth,view,models,true);
         AxisFaces(fallback);
     }
+
+    private static void CheckProjectedProfiles()
+    {
+        var tile=new HorizonTile(12288,0,512);
+        HorizonView View(int scale,bool overview=false)=>new(16,16,32768,128,1,0,65536,65536,false,
+            overview:overview,projectionScale:scale);
+        Require(View(960).ProfileStride(tile)==8 && View(4096).ProfileStride(tile)==2 &&
+            View(8192).ProfileStride(tile)==0 && View(960,true).ProfileStride(tile)==0,
+            "projected terrain detail did not follow zoom or overview mode");
+        var solid=new VoxelModels.BlockInfo(false,false,true,false,false,0);
+        var models=new VoxelModels([default,solid,solid,solid with {Water=true},solid with {Ice=true},
+            solid with {Model=true,Leaves=true,Cutout=true},solid with {Model=true}],new(){[6]=[new([
+                new(new(0,0.5f,0),new(0,0)),new(new(0,0.5f,1),new(0,1)),
+                new(new(1,0.5f,1),new(1,1)),new(new(1,0.5f,0),new(1,0))],VoxelModels.ModelFlag,-1)]});
+        var column=Flat(SurfaceSource.Saved,80,1);
+        for (int z=0;z<8;z++)
+        for (int x=0;x<24;x++)
+        {
+            int material=x<8 ? 1+(x&1) : x<12 ? -3 : x<16 ? 4 : 1;
+            column.Set(z*32+x,80,0x909090,material);
+        }
+        var surface=FarSurface.Capture(column,64,98,(x,y,z)=>
+        {
+            if (y>=80)
+            {
+                if (x==1 && z==12 && y>=90) return 5;
+                return x>=16 && z>=16 && y==85 ? 6 : 0;
+            }
+            if (x>=20 && x<24 && z<8 && y is >=66 and <77) return 0;
+            return Math.Abs(column.Sample(x,z).Material);
+        });
+        var sampled=FarMesher.ReadRay(surface,0,0,8,models,8);
+        Require(sampled.Size==8 && sampled.Ground.Material==column.Sample(sampled.X,sampled.Z).Material &&
+            FarMesher.ReadRay(surface,0,0,8,models).Size==1,"representative ray lost its world coordinate or full-resolution data");
+        for (int x=8;x<16;x++)
+        {
+            var coast=FarMesher.ReadRay(surface,x,0,8,models,8);
+            Require(coast.Size<=4 && coast.Ground.Material==(x<12?-3:4),"a subpixel footprint merged water and ice");
+        }
+        var cave=FarMesher.ReadRay(surface,20,0,8,models,8);
+        Require(cave.Size<=4 && cave.Runs.Length==2 &&
+            FarMesher.ReadRay(surface,19,0,8,models,8).Runs.Length==1,"projected terrain filled a visible cave mouth");
+        var crown=FarMesher.ReadRay(surface,1,12,8,models,8);
+        Require(crown is {Size:1,X:1,Z:12} && crown.Runs[^1].Material==5 && crown.Runs[^1].Top==98,
+            "an isolated tall canopy was lost or spread over open ground");
+        var roof=FarMesher.ReadRay(surface,19,20,8,models,8);
+        Require(roof.Size==8 && roof.Runs[^1].Material==6,"a homogeneous roof lost its model or failed to merge");
+
+        using var store=new SurfaceStore(null);
+        column.FarVoxels=surface;
+        store.Put(ColumnPos.At(tile.X,0),column);
+        var buffer=new MeshData(128,192,withUv:true,withRgba:true,withFlags:true);
+        var first=SurfaceMesher.Build(store,tile,tile.X+32,32,View(960),models,buffer);
+        float roofArea=0;
+        for (int i=0;i<first.Mesh.VerticesCount;i+=4)
+        {
+            if ((first.Mesh.Flags[i]&VoxelModels.ModelFlag)==0) continue;
+            var xyz=first.Mesh.xyz;
+            Require(xyz[i*3+1]==85.5f && xyz[(i+2)*3+1]==85.5f,"a merged model changed the height of a roof");
+            roofArea+=(xyz[(i+2)*3]-xyz[i*3])*(xyz[(i+2)*3+2]-xyz[i*3+2]);
+        }
+        Require(roofArea==16*16,"a repeated roof left gaps or crossed its measured boundary");
+        var packed=GpuGeometry.Pack(first,models);
+        var direct=SurfaceMesher.Build(store,tile,tile.X+32,32,View(960),models,buffer,packFar:true);
+        var actual=direct.Packed!;
+        var expectedFaces=Unpack(packed);
+        var actualFaces=Unpack(actual);
+        Require(direct.SourceMesh==null && direct.SurfaceTriangles==first.SurfaceTriangles &&
+            actual.Water==packed.Water && actual.Materials.ToHashSet().SetEquals(packed.Materials) &&
+            actualFaces.Count==expectedFaces.Count && expectedFaces.All(e=>actualFaces.GetValueOrDefault(e.Key)==e.Value),
+            "direct GPU meshing changed a face, material, light value or model vertex");
+        var empty=FarMesher.Build(store,tile with { X=tile.X+512 },65536,65536,View(960),models,buffer:buffer);
+        Require(ReferenceEquals(first.Mesh,empty.Mesh) && empty.Mesh.IndicesCount==0 && packed.Records>0 &&
+            packed.Clusters.Sum(c=>c.Count)==3*first.SurfaceTriangles,"reusing a build buffer changed already packed geometry or carried faces forward");
+
+        static Dictionary<(int,GeometryTexel,GeometryTexel),int> Unpack(GpuGeometry data)
+        {
+            var records=new Dictionary<(int,GeometryTexel,GeometryTexel),int>();
+            foreach (var c in data.Clusters)
+            {
+                bool model=c.FirstRecord<0;
+                int start=model ? ~c.FirstRecord : c.FirstRecord;
+                int count=c.Count/6*(model?4:1);
+                for (int i=start;i<start+count;i++)
+                {
+                    var face=data.Geometry[i];
+                    var attribute=data.Attributes[i+(model?face.D>>5:face.D)-data.Geometry.Length];
+                    var key=(c.Direction,face with { D=model?face.D&31:0 },attribute);
+                    records[key]=records.GetValueOrDefault(key)+1;
+                }
+            }
+            return records;
+        }
+    }
     private static void CheckOffGridDetail()
     {
         const int origin=2048;
@@ -588,6 +689,12 @@ internal static class HorizonChecks
         var sampled=previous.FarVoxels!.CellAt(0,0);
         Require(upgraded.TryDetail(1,2,out var raised,out int floorLimit,out _) && raised.Ground.Height==81 && floorLimit<0 &&
             upgraded.TryDetail(sampled.X,sampled.Z,out _,out int verifiedFloor,out _) && verifiedFloor==64,"old cache lost a measured ray or fabricated cave occupancy");
+        for (int z=0;z<8;z++)
+        for (int x=0;x<8;x++)
+        {
+            var ray=FarMesher.ReadRay(upgraded,x,z,8,models,8);
+            Require((ray.Floor>=0)==(x==sampled.X && z==sampled.Z),"screen-space reduction extended a legacy survey beyond its measured coordinate");
+        }
         using var db=new SurfaceStore(null);
         db.Put(ColumnPos.At(origin,origin),column);
         foreach (int size in new[]{256,512,1024,2048})
@@ -772,6 +879,8 @@ internal static class HorizonChecks
             mesh.AddQuadIndices(first);
         }
         Cap(8192.875f,2,false); Cap(84,1,false); Cap(-3,1,true);
+        const int relief=VoxelModels.ReliefFlag|(9<<24);
+        Array.Fill(mesh.Flags,relief,4,4);
         for (int side=1;side<=4;side++)
             SurfaceMesher.AddWall(mesh,side,2048,13,96,83,86,86,1,tint,true);
         int modelStart=mesh.VerticesCount;
@@ -825,7 +934,9 @@ internal static class HorizonChecks
                     }
                     Require(x==mesh.xyz[v*3] && y==mesh.xyz[v*3+1] && z==mesh.xyz[v*3+2] &&
                         attrs.A==BitConverter.SingleToInt32Bits(mesh.Uv[v*2]) && attrs.B==BitConverter.SingleToInt32Bits(mesh.Uv[v*2+1]) &&
-                        attrs.C==BitConverter.ToInt32(mesh.Rgba,4*v) && (model?mesh.Flags[v]:models.FaceFlags((int)Math.Abs(mesh.Uv[2*v]),(int)mesh.Uv[2*v+1]))==flags,
+                        attrs.C==BitConverter.ToInt32(mesh.Rgba,4*v) &&
+                        (model ? mesh.Flags[v] : models.FaceFlags((int)Math.Abs(mesh.Uv[2*v]),(int)mesh.Uv[2*v+1])|
+                            (mesh.Flags[v]&VoxelModels.ReliefMask))==flags,
                         "GPU record changed a corner, block face, UV, colour or owner");
                 }
                 if (cluster.FirstRecord>=0) at++;
@@ -835,7 +946,7 @@ internal static class HorizonChecks
             "GPU geometry lost a face or material");
         var original=mesh.Indices.AsSpan(0,mesh.IndicesCount).ToArray();
         var draws=TileDrawData.Prepare(mesh,models);
-        Require(draws.TransparentIndices==12 && draws.OpaqueIndices+12==mesh.IndicesCount &&
+        Require((mesh.Flags[4]&VoxelModels.ReliefMask)==relief && draws.TransparentIndices==12 && draws.OpaqueIndices+12==mesh.IndicesCount &&
             draws.Water && draws.Materials.ToHashSet().SetEquals([1,2]),"tile draw ranges lost transparent faces");
         int opaque=0,transparent=draws.OpaqueIndices;
         for (int start=0;start<original.Length;start+=6)
@@ -847,6 +958,35 @@ internal static class HorizonChecks
                 "tile draw changed index winding or assigned a face to the wrong pass");
             if (glassOrWater) transparent+=6; else opaque+=6;
         }
+    }
+
+    private static void CheckSpatialClusters()
+    {
+        var models=new VoxelModels([default,new(false,false,true,false,false,0)],[]);
+        const int quads=8*GpuGeometry.ClusterQuads;
+        var mesh=new MeshData(4*quads,6*quads,withUv:true,withRgba:true,withFlags:true);
+        for (int q=0;q<quads;q++)
+        {
+            int x=(q%4)*128+(q/16)%128,z=(q/4%4)*128+q/2048;
+            mesh.AddVertex(x,80,z,1,0,-1); mesh.AddVertex(x,80,z+1,1,0,-1);
+            mesh.AddVertex(x+1,80,z+1,1,0,-1); mesh.AddVertex(x+1,80,z,1,0,-1);
+            mesh.AddQuadIndices(q*4);
+        }
+        var data=GpuGeometry.Pack(new(new(0,0,512),mesh,80,80,quads*2,new(0,0),80),models);
+        var seen=new HashSet<(int,int)>();
+        foreach (var c in data.Clusters)
+        {
+            Require(c.Direction==0 && c.MaxX-c.MinX<=129 && c.MaxZ-c.MinZ<=129,
+                "a dense cluster spans more than its local column group");
+            for (int i=c.FirstRecord;i<c.FirstRecord+c.Count/6;i++)
+            {
+                var r=data.Geometry[i];
+                int x=r.A&4095,z=(r.A>>12)&4095;
+                Require(x>=c.MinX && x+1<=c.MaxX && z>=c.MinZ && z+1<=c.MaxZ && seen.Add((x,z)),
+                    "cluster bounds missed or duplicated a packed face");
+            }
+        }
+        Require(seen.Count==quads,"spatial clustering dropped a face");
     }
 
     private static void CheckEnclosedFoliage()
@@ -1223,6 +1363,17 @@ internal static class HorizonChecks
         owners.Select(view,ready,revisions);
         Require(owners.Steps.SequenceEqual(partialSteps) && owners.OwnedColumns==partialCount,
             "regional ownership update disagrees with a full selection");
+        var fullWorld=new HorizonView(2048,2048,8192,128,0,1,4096,4096,false);
+        var moved=new HorizonView(2080,2048,8192,128,0,1,4096,4096,false);
+        ready=fullWorld.Tiles.ToDictionary(t=>t,t=>(byte[]?)null);
+        foreach (var tile in moved.Tiles) ready.TryAdd(tile,null);
+        owners.Select(fullWorld,ready,[]);
+        var changed=owners.Select(moved,ready,[],[]);
+        var reference=new HorizonOwnership();
+        reference.Select(moved,ready,[]);
+        Require(changed is {Count:>0} && owners.Steps.SequenceEqual(reference.Steps) &&
+            owners.Owners.SetEquals(reference.Owners) && owners.OwnedColumns==reference.OwnedColumns,
+            "crossing a chunk boundary lost coverage or retained an old owner");
     }
 
     private static void CheckSkylight()

@@ -29,6 +29,7 @@ internal sealed class HorizonView
     public bool HasPreload=>!Overview && RequestRadius>halfWidth;
     private readonly int halfWidth;
     public readonly HorizonTile[] Tiles;
+    public readonly (int X,int Z,int Width,int Height) Bounds;
     public readonly HashSet<HorizonTile> Selected;
     public readonly HorizonTile[] BuildOrder;
     public readonly HashSet<HorizonTile> Resident;
@@ -37,6 +38,7 @@ internal sealed class HorizonView
     public readonly bool Overview;
     public readonly float FineModelDistance;
     public readonly float FarModelDistance;
+    internal readonly int ProjectionScale;
     private readonly double forwardX, forwardZ;
     private readonly double focusDistance, horizontalWeight;
     private readonly bool elevated;
@@ -71,6 +73,14 @@ internal sealed class HorizonView
     public bool UsesDetailedMesh(HorizonTile tile)=>tile.Step<8 || tile.Step==8 &&
         Altitude<VolumeRadius(Native) && tile.Distance(CenterX,CenterZ)<=VolumeRadius(Native);
     public bool DetailedAt(int x,int z,int step)=>step<8 || step==8 && UsesDetailedMesh(new(x & -256,z & -256,256));
+    // Approximate the projected width of one block at the nearest edge.
+    public int ProfileStride(HorizonTile tile)
+    {
+        if (Overview || ProjectionScale<=0 || tile.Step<8) return 0;
+        double distance=tile.Distance(CenterX,CenterZ);
+        if (distance<Math.Max(VolumeRadius(Native)+256,2*ProjectionScale)) return 0;
+        return distance>=8*ProjectionScale ? 8 : distance>=4*ProjectionScale ? 4 : 2;
+    }
     public bool NeedsVolume(ColumnPos p)
     {
         double dx=p.X*32+16-CenterX,dz=p.Z*32+16-CenterZ;
@@ -93,16 +103,25 @@ internal sealed class HorizonView
         return StepAt(x,z,tile.Step);
     }
 
+    public (int Step,int Profile) BorderDetail(HorizonTile tile,int side,int along)
+    {
+        int x=side==0 ? tile.X-1 : side==1 ? tile.X+tile.Size : tile.X+along;
+        int z=side==2 ? tile.Z-1 : side==3 ? tile.Z+tile.Size : tile.Z+along;
+        int step=StepAt(x,z,tile.Step), size=step*HorizonTile.Cells;
+        return (step,ProfileStride(new(x & -size,z & -size,size)));
+    }
+
     public HorizonView(int x, int z, int radius, int native, double forwardX, double forwardZ,
         int mapX, int mapZ, bool assistance, int serverLimit = 32768, float fineModelDistance = 0, int altitude=0,
         bool overview=false, double pitch=0, int heightAboveGround=0, int preloadBlocks=0,HorizonView? previous=null,
-        float farModelDistance=float.PositiveInfinity)
+        float farModelDistance=float.PositiveInfinity,int projectionScale=0)
     {
         CenterX=x; CenterZ=z; Native=native;
         MapX=mapX=mapX/32*32; MapZ=mapZ=mapZ/32*32; Altitude=altitude; Overview=overview; halfWidth=radius;
         CullRadius=overview ? (int)Math.Ceiling(radius*Math.Sqrt(2))+64 : radius;
         FineModelDistance=fineModelDistance;
         FarModelDistance=farModelDistance;
+        ProjectionScale=projectionScale;
         this.forwardX=forwardX;
         this.forwardZ=forwardZ;
         double horizontal=Math.Max(0,Math.Cos(pitch));
@@ -138,7 +157,7 @@ internal sealed class HorizonView
             previous.Native==native && previous.Altitude==altitude && previous.Overview==overview &&
             previous.MapX==mapX && previous.MapZ==mapZ)
         {
-            Tiles=previous.Tiles; Selected=previous.Selected; Resident=previous.Resident;
+            Tiles=previous.Tiles; Selected=previous.Selected; Resident=previous.Resident; Bounds=previous.Bounds;
         }
         else
         {
@@ -147,6 +166,12 @@ internal sealed class HorizonView
             for (int ix = (x - tileReach) & -HorizonTile.MaxSize; ix <= x + tileReach; ix += HorizonTile.MaxSize)
                 Visit(new(ix, iz, HorizonTile.MaxSize));
             Tiles=tiles.ToArray();
+            if (Tiles.Length>0)
+            {
+                int x0=Tiles.Min(t=>t.X), z0=Tiles.Min(t=>t.Z);
+                Bounds=(x0,z0,(Math.Min(mapX,Tiles.Max(t=>t.X+t.Size))-x0)/32,
+                    (Math.Min(mapZ,Tiles.Max(t=>t.Z+t.Size))-z0)/32);
+            }
             Selected = [.. Tiles];
             Resident = [.. Selected];
             foreach (var t in Tiles)

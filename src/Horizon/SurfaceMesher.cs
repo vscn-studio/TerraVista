@@ -60,7 +60,7 @@ internal static class SurfaceMesher
     // overlay. The top block of a height sample owns the only grass fringe.
     internal const int BaseSoilAxis=6;
     internal static int AddWall(MeshData mesh,int side,int plane,int from,int to,float bottom,float top,
-        float surfaceTop,int material,int color,bool topsoil)
+        float surfaceTop,int material,int color,bool topsoil,GpuGeometry.Rectangles? rectangles=null)
     {
         int count=0;
         if (topsoil && bottom<surfaceTop-1)
@@ -73,6 +73,13 @@ internal static class SurfaceMesher
 
         void Quad(float low,float high,int axis)
         {
+            count++;
+            if (rectangles!=null)
+            {
+                if (side<=2) rectangles.Add(plane,high,from,plane,low,to,-material,axis,color);
+                else rectangles.Add(from,high,plane,to,low,plane,-material,axis,color);
+                return;
+            }
             int first=mesh.VerticesCount;
             void V(int u,float y)
             {
@@ -83,18 +90,19 @@ internal static class SurfaceMesher
             if (side is 1 or 4) { V(from,high); V(from,low); V(to,low); V(to,high); }
             else { V(from,high); V(to,high); V(to,low); V(from,low); }
             mesh.AddQuadIndices(first);
-            count++;
         }
     }
 
-    public static TileGeometry Build(SurfaceStore store,HorizonTile tile,int mapX,int mapZ,HorizonView? view=null,VoxelModels? models=null)
+    public static TileGeometry Build(SurfaceStore store,HorizonTile tile,int mapX,int mapZ,HorizonView? view=null,
+        VoxelModels? models=null,MeshData? buffer=null,bool packFar=false)
     {
-        if (view!=null && !view.UsesDetailedMesh(tile)) return FarMesher.Build(store,tile,mapX,mapZ,view,models);
-        try { return BuildDetailed(store,tile,mapX,mapZ,view,models); }
-        catch (MeshBudgetExceeded) when (view!=null) { return FarMesher.Build(store,tile,mapX,mapZ,view,models); }
+        if (view!=null && !view.UsesDetailedMesh(tile)) return FarMesher.Build(store,tile,mapX,mapZ,view,models,buffer:buffer,pack:packFar);
+        try { return BuildDetailed(store,tile,mapX,mapZ,view,models,buffer,packFar); }
+        catch (MeshBudgetExceeded) when (view!=null) { return FarMesher.Build(store,tile,mapX,mapZ,view,models,buffer:buffer,pack:packFar); }
     }
 
-    private static TileGeometry BuildDetailed(SurfaceStore store,HorizonTile tile,int mapX,int mapZ,HorizonView? view,VoxelModels? models)
+    private static TileGeometry BuildDetailed(SurfaceStore store,HorizonTile tile,int mapX,int mapZ,HorizonView? view,
+        VoxelModels? models,MeshData? buffer,bool packFar)
     {
         int step=Math.Min(tile.Step,32), n=tile.Size/step, cols=tile.Size/32;
         var sampler=new Sampler(store,tile.Step>8,mapX,mapZ);
@@ -103,12 +111,12 @@ internal static class SurfaceMesher
             for (int z=0;z<cols;z++)
             for (int x=0;x<cols;x++)
                 if (sampler.At(tile.X+x*32,tile.Z+z*32) is { Volume:null })
-                    return FarMesher.Build(store,tile,mapX,mapZ,view,models);
+                    return FarMesher.Build(store,tile,mapX,mapZ,view,models,buffer:buffer,pack:packFar);
         }
         var volumetric=new bool[cols*cols];
-        var volume=models!=null && tile.Step<=8 ? VoxelMesher.TryBuild(store,tile,models,mapX,mapZ,view,volumetric) : null;
+        var volume=models!=null && tile.Step<=8 ? VoxelMesher.TryBuild(store,tile,models,mapX,mapZ,view,volumetric,buffer) : null;
         if (volume is {Complete:true}) return volume;
-        var mesh=volume?.Mesh ?? new MeshData(128,192,withUv:true,withRgba:true,withFlags:models!=null && step<=8);
+        var mesh=volume?.Mesh ?? buffer?.Clear() ?? new MeshData(128,192,withUv:true,withRgba:true,withFlags:models!=null && step<=8);
         int low=volume?.MinY??int.MaxValue,high=volume?.MaxY??0,faces=0;
         int wx=tile.X,wz=tile.Z,witnessY=volume?.WitnessY??0;
         if (volume!=null) { wx=volume.Witness.X*32; wz=volume.Witness.Z*32; }

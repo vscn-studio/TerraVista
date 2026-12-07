@@ -8,10 +8,24 @@ namespace TerraVista;
 internal sealed class FarSurface
 {
     internal const int Unit=8, Version=4, MaxBytes=512*1024;
-    internal readonly record struct Run(int Bottom,int Top,int Material);
+    // The wire format stores two unsigned heights and a material in eight bytes.
+    [StructLayout(LayoutKind.Sequential,Pack=1)]
+    internal readonly record struct Run
+    {
+        private readonly ushort bottom,top;
+        public readonly int Material;
+        public int Bottom=>bottom;
+        public int Top=>top;
+        public Run(int bottom,int top,int material)
+        {
+            this.bottom=checked((ushort)bottom);
+            this.top=checked((ushort)top);
+            Material=material;
+        }
+    }
     internal readonly record struct Cell(SurfacePoint Ground,int X,int Z,int First,int Count);
     private readonly Cell[] cells;
-    private readonly Run[] runs;
+    private readonly Run[]? runs;
     // Equal vertical profiles share their material runs, including air gaps.
     // The index is still the actual block's X/Z, even on a busy hillside.
     private sealed class Patch(int floor,Cell[] palette,byte[] indices)
@@ -21,6 +35,7 @@ internal sealed class FarSurface
         public readonly byte[] Indices=indices;
         public Cell At(int x,int z)=>Palette[Indices.Length==0?0:Indices[(z&7)*8+(x&7)]];
         public readonly byte[] Sizes=Footprints(indices);
+        public byte[]? LodSizes;
 
         private static byte[] Footprints(byte[] indices)
         {
@@ -55,11 +70,12 @@ internal sealed class FarSurface
         previous[0]=2;
         return previous;
     }
-    public int Bytes => Data.Length+cells.Length*40+runs.Length*12+96+patchBytes;
+    public int Bytes => Data.Length+cells.Length*40+(runs?.Length??0)*8+96+patchBytes;
     private readonly int patchBytes;
     public Cell CellAt(int x,int z)=>cells[cells.Length==1 ? 0 : ((z&31)/Unit)*4+(x&31)/Unit];
     public SurfacePoint At(int x,int z)=>CellAt(x,z).Ground;
-    public ReadOnlySpan<Run> Runs(Cell cell)=>runs.AsSpan(cell.First,cell.Count);
+    public ReadOnlySpan<Run> Runs(Cell cell)=>runs!=null ? runs.AsSpan(cell.First,cell.Count) :
+        MemoryMarshal.Cast<byte,Run>(Data.AsSpan(cell.First,cell.Count*8));
     public bool Uniform => cells.Length==1 && patches==null;
     internal bool TryDetail(int x,int z,out Cell cell,out int floor,out int size)
     {
@@ -81,6 +97,85 @@ internal sealed class FarSurface
             if ((x&7)==measured.X && (z&7)==measured.Z) { cell=measured; floor=Floor; }
         }
         return true;
+    }
+    // Choose a real ray within each subpixel footprint. Subdivide again at
+    // shores, ice, cave mouths and sharp changes of the ground elevation.
+    internal bool TryProfile(int x,int z,int stride,VoxelModels models,out Cell cell,out int floor,out int size)
+    {
+        if (stride<2 || patches?[(z&31)/Unit*4+(x&31)/Unit] is not {} patch || patch.Floor<0 && Measured)
+            return TryDetail(x,z,out cell,out floor,out size);
+        size=Unit;
+        if (patch.Sizes.Length>0)
+        {
+            patch.LodSizes??=ProfileSizes(patch,models);
+            int i=(z&7)*Unit+(x&7);
+            size=Math.Max(patch.Sizes[i],Math.Min(stride,patch.LodSizes[i]));
+        }
+        int sx=(x & -size)+size/2,sz=(z & -size)+size/2;
+        cell=patch.At(sx,sz) with {X=sx&7,Z=sz&7};
+        floor=patch.Floor;
+        return true;
+    }
+
+    private byte[] ProfileSizes(Patch patch,VoxelModels models)
+    {
+        var sizes=new byte[Unit*Unit];
+        Array.Fill(sizes,(byte)1);
+        Span<int> kinds=stackalloc int[patch.Palette.Length];
+        Span<int> gaps=stackalloc int[patch.Palette.Length];
+        Span<int> tops=stackalloc int[patch.Palette.Length];
+        Span<int> topModels=stackalloc int[patch.Palette.Length];
+        for (int i=0;i<kinds.Length;i++)
+        {
+            var cell=patch.Palette[i];
+            int material=cell.Ground.Material;
+            // Water levels/ice keep their own material on both sides of a coast.
+            kinds[i]=cell.Ground.Height==0 ? int.MinValue :
+                material<0 || models.Info(material).Ice ? material : 0;
+            int end=-1,gap=0,top=(int)cell.Ground.Height,topModel=0;
+            foreach (var run in Runs(cell))
+            {
+                var info=models.Info(run.Material);
+                if (info.Leaves || info.Model && !info.Cutout && !info.SkipAtLod2 && run.Top>=cell.Ground.Height)
+                {
+                    top=Math.Max(top,run.Top);
+                    if (!info.Leaves) topModel=run.Material;
+                }
+                if (run.Bottom<cell.Ground.Height)
+                {
+                    if (end>=0) gap=Math.Max(gap,run.Bottom-end);
+                    end=run.Top;
+                }
+            }
+            gaps[i]=gap;
+            tops[i]=top;
+            topModels[i]=topModel;
+        }
+        for (int span=2;span<=Unit;span*=2)
+        for (int z=0;z<Unit;z+=span)
+        for (int x=0;x<Unit;x+=span)
+        {
+            int first=Index(x,z), kind=kinds[first];
+            if (kind==int.MinValue) continue;
+            int low=int.MaxValue,high=0,lowTop=int.MaxValue,highTop=0;
+            bool merge=true;
+            for (int dz=0;dz<span && merge;dz++)
+            for (int dx=0;dx<span;dx++)
+            {
+                int index=Index(x+dx,z+dz);
+                int ground=(int)patch.Palette[index].Ground.Height;
+                low=Math.Min(low,ground); high=Math.Max(high,ground);
+                lowTop=Math.Min(lowTop,tops[index]); highTop=Math.Max(highTop,tops[index]);
+                if (kinds[index]!=kind || topModels[index]!=topModels[first] ||
+                    (gaps[index]>=span)!=(gaps[first]>=span) || high-low>span || highTop-lowTop>span)
+                { merge=false; break; }
+            }
+            if (merge)
+                for (int dz=0;dz<span;dz++) Array.Fill(sizes,(byte)span,(z+dz)*Unit+x,span);
+        }
+        return sizes;
+
+        int Index(int x,int z)=>patch.Indices[z*Unit+x];
     }
     private byte[]? groups;
     // Keep measured shorelines, unknown cells and disconnected solid layers
@@ -169,7 +264,9 @@ internal sealed class FarSurface
         Floor=BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(2));
         if (Floor is < -1 or > 65534) throw new InvalidDataException("Invalid distant section floor.");
         cells=new Cell[data[1]];
-        var decoded=new List<Run>();
+        // Current cache pages keep validated slices of the original blob. Legacy
+        // upgrade code needs stable run indices while it appends new observations.
+        var decoded=data[0]==Version && BitConverter.IsLittleEndian ? null : new List<Run>();
         using var input=new BinaryReader(new MemoryStream(data,6,data.Length-6,false));
         for (int i=0;i<cells.Length;i++) cells[i]=ReadCell(Floor);
         primaryBytes=6+(int)input.BaseStream.Position;
@@ -205,7 +302,7 @@ internal sealed class FarSurface
             patches![i]=new(floor,palette,indices);
         }
         if (input.BaseStream.Position!=input.BaseStream.Length) throw new InvalidDataException("Trailing distant voxel data.");
-        runs=decoded.ToArray();
+        runs=decoded?.ToArray();
         patchBytes=PatchBytes(patches);
 
         Cell ReadCell(int floor)
@@ -214,20 +311,24 @@ internal sealed class FarSurface
             int offset=input.ReadByte(),count=input.ReadUInt16();
             if (id is < -16777215 or >16777215 || offset>=64 || count*8>input.BaseStream.Length-input.BaseStream.Position)
                 throw new InvalidDataException("Invalid distant voxel cell.");
-            var cell=new Cell(new(height,rgb,id),offset%Unit,offset/Unit,decoded.Count,count);
+            int start=6+(int)input.BaseStream.Position;
+            var cell=new Cell(new(height,rgb,id),offset%Unit,offset/Unit,decoded?.Count??start,count);
+            var packed=decoded==null ? MemoryMarshal.Cast<byte,Run>(data.AsSpan(start,count*8)) : default;
             int end=Math.Max(0,floor);
             for (int j=0;j<count;j++)
             {
-                var run=new Run(input.ReadUInt16(),input.ReadUInt16(),input.ReadInt32());
+                var run=decoded==null ? packed[j] : new Run(input.ReadUInt16(),input.ReadUInt16(),input.ReadInt32());
                 if (run.Bottom<end || run.Top<=run.Bottom || run.Material is <=0 or >16777215)
                     throw new InvalidDataException("Invalid distant voxel run.");
-                decoded.Add(run); end=run.Top;
+                decoded?.Add(run); end=run.Top;
             }
+            if (decoded==null) input.BaseStream.Position+=count*8;
             return cell;
         }
     }
 
-    private static int PatchBytes(Patch?[]? values)=>values==null?0:160+values.Sum(p=>p==null?0:120+40*p.Palette.Length+p.Indices.Length+p.Sizes.Length);
+    // Reserve the lazy 8x8 screen-space split table in the cache budget.
+    private static int PatchBytes(Patch?[]? values)=>values==null?0:160+values.Sum(p=>p==null?0:208+40*p.Palette.Length+p.Indices.Length+p.Sizes.Length);
 
     // A newly surveyed archive may fill gaps in a live observation, but an
     // observed solid or air interval can also reflect a more recent edit.
@@ -260,7 +361,7 @@ internal sealed class FarSurface
             foreach (var run in fresh)
             {
                 if (run.Top<=bottom) continue;
-                if (j==known.Length || (run with {Bottom=Math.Max(bottom,run.Bottom)})!=known[j++]) return false;
+                if (j==known.Length || new Run(Math.Max(bottom,run.Bottom),run.Top,run.Material)!=known[j++]) return false;
             }
             if (j!=known.Length) return false;
         }
@@ -304,7 +405,7 @@ internal sealed class FarSurface
         if (column.Volume is {} vol) return Capture(column,vol.Bottom,vol.Top,vol.Get);
         if (column.FarVoxels is not {} old) return Capture(column,-1,0,null);
         if (old.Data[0]==Version) return old;
-        var upgraded=old.runs.ToList();
+        var upgraded=old.runs!.ToList();
         // V3 stored the full footprint in the patches it could encode.
         // Keep those observations. Elsewhere only the primary ray and the
         // per-block surface/cover are known until the original save is read.

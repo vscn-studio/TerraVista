@@ -51,17 +51,13 @@ internal sealed class HorizonOwnership
         return true;
     }
 
-    public void Select(HorizonView view, Dictionary<HorizonTile, byte[]?> ready, Dictionary<HorizonTile,int[]> versions,
+    public HashSet<ColumnPos>? Select(HorizonView view, Dictionary<HorizonTile, byte[]?> ready, Dictionary<HorizonTile,int[]> versions,
         HashSet<ColumnPos>? changed=null)
     {
         if (layout?.Selected != view.Selected)
         {
-            layout = view;
-            changed=null;
-            X = view.Tiles.Length == 0 ? 0 : view.Tiles.Min(t => t.X);
-            Z = view.Tiles.Length == 0 ? 0 : view.Tiles.Min(t => t.Z);
-            Width = view.Tiles.Length == 0 ? 0 : (Math.Min(view.MapX,view.Tiles.Max(t => t.X+t.Size))-X+31)/32;
-            Height = view.Tiles.Length == 0 ? 0 : (Math.Min(view.MapZ,view.Tiles.Max(t => t.Z+t.Size))-Z+31)/32;
+            if (layout==null || layout.Bounds!=view.Bounds) changed=null;
+            (X,Z,Width,Height)=view.Bounds;
             if (wanted.Length != Width * Height)
             {
                 wanted = new byte[Width * Height];
@@ -69,10 +65,21 @@ internal sealed class HorizonOwnership
                 revisions = new int[wanted.Length];
                 quality = new byte[wanted.Length];
             }
-            else Array.Clear(wanted);
+            else if (changed==null) Array.Clear(wanted);
+            if (changed!=null)
+                foreach (var tile in layout!.Tiles)
+                {
+                    if (view.Selected.Contains(tile)) continue;
+                    SetWanted(tile,0);
+                    changed.Add(Region(tile));
+                }
             foreach (var t in view.Tiles)
-                for (int z = (t.Z - Z) / 32; z < Math.Min(Height,(t.Z + t.Size - Z) / 32); z++)
-                    Array.Fill(wanted, (byte)t.Step, z * Width + (t.X - X) / 32, Math.Min(t.Size/32,Width-(t.X-X)/32));
+            {
+                if (changed!=null && layout!.Selected.Contains(t)) continue;
+                SetWanted(t,(byte)t.Step);
+                changed?.Add(Region(t));
+            }
+            layout=view;
         }
 
         if (changed==null)
@@ -106,6 +113,14 @@ internal sealed class HorizonOwnership
         foreach (var t in fallback) Claim(t, ready[t],versions.GetValueOrDefault(t));
         foreach (var (tile, count) in counts)
             if (count>0) Owners.Add(tile);
+        return changed;
+    }
+
+    private void SetWanted(HorizonTile tile,byte step)
+    {
+        int x=(tile.X-X)/32, z=(tile.Z-Z)/32, span=tile.Size/32;
+        for (int row=z;row<Math.Min(Height,z+span);row++)
+            Array.Fill(wanted,step,row*Width+x,Math.Min(span,Width-x));
     }
 
     private void Claim(HorizonTile tile, byte[]? mask,int[]? versions)

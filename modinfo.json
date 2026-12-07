@@ -4,7 +4,7 @@
   "name": "TerraVista",
   "authors": ["HansJack"],
   "description": "High-performance voxel terrain LOD rendering for Vintage Story.",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "side": "Universal",
   "requiredOnServer": false,
   "requiredOnClient": false,

@@ -101,14 +101,24 @@ internal sealed class HorizonBatch : IDisposable
             free.Insert(i,(start,length)); Used--;
         }
 
-        public void Upload(Slot slot,GpuGeometry data)
+        public void Upload(Slot slot,GpuGeometry data,int first,int count)
         {
             int old=GL.GetInteger(GetPName.ArrayBufferBinding);
             GL.BindBuffer(BufferTarget.ArrayBuffer,vbo);
-            GL.BufferSubData(BufferTarget.ArrayBuffer,(IntPtr)(slot.Start*GeometryTexel.Bytes),data.Geometry.Length*GeometryTexel.Bytes,data.Geometry);
-            GL.BufferSubData(BufferTarget.ArrayBuffer,(IntPtr)((slot.Start+data.Geometry.Length)*GeometryTexel.Bytes),
-                data.Attributes.Length*GeometryTexel.Bytes,data.Attributes);
-            GL.BindBuffer(BufferTarget.ArrayBuffer,old);
+            try
+            {
+                int geometryCount=Math.Clamp(data.Geometry.Length-first,0,count);
+                Write(data.Geometry,first,first,geometryCount);
+                Write(data.Attributes,Math.Max(0,first-data.Geometry.Length),first+geometryCount,count-geometryCount);
+            }
+            finally { GL.BindBuffer(BufferTarget.ArrayBuffer,old); }
+
+            void Write(GeometryTexel[] records,int source,int destination,int length)
+            {
+                if (length==0) return;
+                GL.BufferSubData(BufferTarget.ArrayBuffer,(IntPtr)((slot.Start+destination)*GeometryTexel.Bytes),
+                    length*GeometryTexel.Bytes,ref records[source]);
+            }
         }
 
         public void Dispose() { GL.DeleteVertexArray(Vao); GL.DeleteTexture(Texture); GL.DeleteBuffer(vbo); }
@@ -167,27 +177,23 @@ internal sealed class HorizonBatch : IDisposable
         radius = GL.GetUniformLocation(program, "radius"); nativeOrigin = GL.GetUniformLocation(program, "nativeOrigin");
     }
 
-    public Slot? Upload(GpuGeometry geometry,Slot? previous)
+    public Slot? Reserve(int records,Slot? reusable)
     {
-        int capacity=(geometry.Records+31)&~31;
-        Slot? slot=previous!=null && previous.Length>=capacity && previous.Length<=capacity*2 ? previous : null;
-        if (slot==null)
-        {
-            foreach (var page in pages) if ((slot=page.Allocate(capacity))!=null) break;
-            if (slot==null)
-            {
-                int available=(int)((budget-ReservedBytes)/GeometryTexel.Bytes);
-                // Grow from 2 to 8 MiB pages as coverage fills, keeping sparse
-                // worlds cheap and reducing multi-draw submissions in dense ones.
-                int target=131072<<Math.Min(2,pages.Count);
-                int size=Math.Min(Math.Min(pageLimit,available),Math.Max(target,capacity));
-                if (size<capacity) return null;
-                var page=new Page(size,quadIndices,metadata);
-                pages.Add(page); slot=page.Allocate(capacity)!;
-            }
-        }
-        if (previous!=null && slot!=previous) Release(previous);
-        slot.Page.Upload(slot,geometry);
+        int capacity=(records+31)&~31;
+        if (reusable!=null && reusable.Length>=capacity && reusable.Length<=capacity*2) return reusable;
+        foreach (var p in pages) if (p.Allocate(capacity) is {} slot) return slot;
+        int available=(int)((budget-ReservedBytes)/GeometryTexel.Bytes);
+        // Grow from 2 to 8 MiB pages as coverage fills.
+        int target=131072<<Math.Min(2,pages.Count);
+        int size=Math.Min(Math.Min(pageLimit,available),Math.Max(target,capacity));
+        if (size<capacity) return null;
+        var page=new Page(size,quadIndices,metadata);
+        pages.Add(page);
+        return page.Allocate(capacity);
+    }
+
+    public static void Publish(Slot slot,GpuGeometry geometry)
+    {
         var clusters=geometry.Clusters;
         for (int i=0;i<clusters.Length;i++)
         {
@@ -195,7 +201,6 @@ internal sealed class HorizonBatch : IDisposable
             clusters[i]=clusters[i] with {FirstRecord=first<0 ? ~(slot.Start+~first) : slot.Start+first};
         }
         slot.Clusters=clusters;
-        return slot;
     }
 
     public void Release(Slot slot)

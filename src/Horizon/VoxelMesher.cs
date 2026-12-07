@@ -10,13 +10,14 @@ internal static class VoxelMesher
 
     private readonly record struct Face(int Material,int Color,float Inset);
 
-    public static TileGeometry? TryBuild(SurfaceStore store,HorizonTile tile,VoxelModels models,int mapX,int mapZ,HorizonView? view,bool[] volumetric)
+    public static TileGeometry? TryBuild(SurfaceStore store,HorizonTile tile,VoxelModels models,int mapX,int mapZ,
+        HorizonView? view,bool[] volumetric,MeshData? buffer=null)
     {
         int cols=tile.Size/32;
         if (tile.Step>8) return null;
         bool fineModels=view?.NeedsFineModels(tile)??true;
         bool farModels=view?.UsesFarModels(tile)??false;
-        var mesh=new MeshData(256,384,withUv:true,withRgba:true,withFlags:true);
+        var mesh=buffer?.Clear()??new MeshData(256,384,withUv:true,withRgba:true,withFlags:true);
         var faces=new Face[6*1024];
         int min=int.MaxValue,max=0,witness=0,count=0;
         byte[]? quality=null;

@@ -1,10 +1,11 @@
 using System.Collections.Concurrent;
+using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 
 namespace TerraVista;
 
 internal readonly record struct ViewRequest(int X, int Z, int Radius, int Native, int Heading, bool Assist, int ServerLimit,
-    float FineModelDistance,int Altitude,bool Overview,int Pitch,int HeightAboveGround,int Preload,float FarModelDistance);
+    float FineModelDistance,int Altitude,bool Overview,int Pitch,int HeightAboveGround,int Preload,float FarModelDistance,int ProjectionScale);
 
 internal sealed class SurfaceStream : IDisposable
 {
@@ -133,6 +134,7 @@ internal sealed class SurfaceStream : IDisposable
 
     private void Pump(SurfaceStore store)
     {
+        MeshData? buildBuffer=null;
         var dirty = new HashSet<HorizonTile>();
         var built = new HashSet<HorizonTile>();
         var reduced=new HashSet<HorizonTile>();
@@ -234,21 +236,21 @@ internal sealed class SurfaceStream : IDisposable
                 double angle = v.Heading * Math.PI / 16;
                 var plan = new HorizonView(v.X, v.Z, v.Radius, v.Native, Math.Sin(angle), Math.Cos(angle),
                     mapX, mapZ, v.Assist, v.ServerLimit,v.FineModelDistance,v.Altitude,v.Overview,
-                    v.Pitch*Math.PI/32,v.HeightAboveGround,v.Preload,view,v.FarModelDistance);
+                    v.Pitch*Math.PI/32,v.HeightAboveGround,v.Preload,view,v.FarModelDistance,v.ProjectionScale);
                 built.IntersectWith(plan.Selected); dirty.IntersectWith(plan.Selected);
                 reduced.IntersectWith(plan.Selected);
                 updates.Clear(); queued.Clear();
                 foreach (var tile in plan.BuildOrder)
                 {
                     if (!built.Contains(tile)) { dirty.Add(tile); continue; }
-                    if (view==null || view.Selected==plan.Selected && view.FineModelDistance==plan.FineModelDistance &&
+                    if (view==null || view.Selected==plan.Selected && view.ProjectionScale==plan.ProjectionScale && view.FineModelDistance==plan.FineModelDistance &&
                         view.FarModelDistance==plan.FarModelDistance) continue;
-                    if (view.NeedsFineModels(tile)!=plan.NeedsFineModels(tile) ||
+                    if (view.ProfileStride(tile)!=plan.ProfileStride(tile) || view.NeedsFineModels(tile)!=plan.NeedsFineModels(tile) ||
                         view.UsesDetailedMesh(tile)!=plan.UsesDetailedMesh(tile) || view.UsesFarModels(tile)!=plan.UsesFarModels(tile))
                     { dirty.Add(tile); continue; }
                     for (int side=0; side<4; side++)
-                        if (view.BorderStep(tile,side,0)!=plan.BorderStep(tile,side,0) ||
-                            view.BorderStep(tile,side,tile.Size/2)!=plan.BorderStep(tile,side,tile.Size/2))
+                        if (view.BorderDetail(tile,side,0)!=plan.BorderDetail(tile,side,0) ||
+                            view.BorderDetail(tile,side,tile.Size/2)!=plan.BorderDetail(tile,side,tile.Size/2))
                         { dirty.Add(tile); break; }
                 }
                 foreach (var queue in new[]{requests,groundRequests,gapRequests,aheadRequests})
@@ -434,13 +436,26 @@ internal sealed class SurfaceStream : IDisposable
                 }
                 if (nextTile is {} selected)
                 {
-                    var mesh = reduced.Contains(selected) ? FarMesher.Build(store,selected,mapX,mapZ,view,models,true) :
-                        SurfaceMesher.Build(store,selected,mapX,mapZ,view,models);
-                    if (mesh.SurfaceTriangles>0)
-                        mesh=PackGpuMeshes ? mesh with { Packed=GpuGeometry.Pack(mesh,models), SourceMesh=null }
-                            : mesh with { DrawData=TileDrawData.Prepare(mesh.Mesh,models) };
-                    meshes.Enqueue(mesh with { Revisions = store.SnapshotRevisions(selected) });
-                    built.Add(selected); worked=true;
+                    built.Add(selected);
+                    // The first arriving column will invalidate this tile. Regions
+                    // with withdrawn observations also remain in the source index.
+                    if (!store.MayHaveRegion(selected)) continue;
+                    // Only the packed path publishes a detached copy. Tile draws keep their
+                    // source arrays until the render thread has uploaded them.
+                    bool pack=PackGpuMeshes;
+                    var buffer=pack ? buildBuffer??=new MeshData(128,192,withUv:true,withRgba:true,withFlags:true) : null;
+                    var mesh = reduced.Contains(selected) ? FarMesher.Build(store,selected,mapX,mapZ,view,models,true,buffer,pack) :
+                        SurfaceMesher.Build(store,selected,mapX,mapZ,view,models,buffer,pack);
+                    if (pack)
+                    {
+                        mesh=mesh with { Packed=mesh.Packed??(mesh.SurfaceTriangles>0 ? GpuGeometry.Pack(mesh,models) : null), SourceMesh=null };
+                        if (buffer!.SizeInBytes()>(64<<20)) buildBuffer=null;
+                    }
+                    else if (mesh.SurfaceTriangles>0) mesh=mesh with { DrawData=TileDrawData.Prepare(mesh.Mesh,models) };
+                    var revisions=store.SnapshotRevisions(selected);
+                    if (revisions!=null || mesh.ColumnCoverage==null || mesh.ColumnCoverage.AsSpan().ContainsAnyExcept((byte)0))
+                        meshes.Enqueue(mesh with { Revisions = revisions });
+                    worked=true;
                 }
             }
             if (Map.ProcessNext(store)) worked = true;

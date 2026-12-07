@@ -1,45 +1,15 @@
 using HarmonyLib;
 using Vintagestory.API.Client;
 using Vintagestory.Client.NoObf;
-using Vintagestory.GameContent;
-using FluffyClouds;
 
 namespace TerraVista;
 
 internal static class HorizonClouds
 {
-    private static TerraVistaConfig? settings;
-    private static WeakReference<CloudRenderer>? classic;
-    private static WeakReference<CloudRendererMap>? volume;
-    internal static void Install(Harmony harmony,TerraVistaConfig config)
+    internal static void Install(Harmony harmony)
     {
-        settings=config;
         harmony.Patch(AccessTools.Method(typeof(ShaderRegistry),"LoadShader"),
             postfix:new HarmonyMethod(typeof(HorizonClouds),nameof(AdaptShader)));
-        var adjust=new HarmonyMethod(typeof(HorizonClouds),nameof(GridSize));
-        harmony.Patch(AccessTools.Method(typeof(CloudRendererMap),nameof(CloudRendererMap.InitCloudTiles)),prefix:adjust);
-        harmony.Patch(AccessTools.Method(typeof(CloudRenderer),nameof(CloudRenderer.InitCloudTiles)),prefix:adjust);
-    }
-
-    // Both native renderers sample real weather per 50-block cell. Fill the
-    // game's complete 200-cell climate grid for the largest horizon settings.
-    private static void GridSize(object __instance,ref int viewDistance)
-    {
-        if (__instance is CloudRenderer renderer) classic=new(renderer);
-        if (__instance is CloudRendererMap map) volume=new(map);
-        if (settings is {} config) viewDistance=Math.Max(viewDistance,Math.Min(10000,2*config.HorizonDistanceBlocks));
-    }
-
-    internal static void DistanceChanged(int previous,int next,int native)
-    {
-        int Tiles(int radius)=>Math.Clamp(Math.Max(native*8,Math.Min(10000,2*radius))/50,20,200);
-        if (Tiles(previous)==Tiles(next)) return;
-        // The engine applies its pending rebuild after the weather worker
-        // hands back its buffers. Request it through the same callbacks as its slider.
-        if (classic?.TryGetTarget(out var renderer)==true)
-            AccessTools.Method(typeof(CloudRenderer),"OnViewDistanceChanged").Invoke(renderer,[native]);
-        if (volume?.TryGetTarget(out var map)==true)
-            AccessTools.Method(typeof(CloudRendererMap),"OnViewDistanceChanged").Invoke(map,[native]);
     }
 
     private static void AdaptShader(ShaderProgram program,EnumShaderType shaderType)

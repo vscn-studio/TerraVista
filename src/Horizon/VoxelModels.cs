@@ -11,12 +11,14 @@ internal sealed class VoxelModels
 {
     internal readonly record struct BlockInfo(bool Hidden, bool Model, bool Occludes, bool Cutout, bool TopSoil, int Color,int Maps=0,float LiquidInset=0,EnumBlockMaterial Collapse=default,
         bool Rotate=false,float SizeAdjust=0,int DrawOffset=0,bool VaryY=false,bool Water=false,EnumFaceCullMode CullMode=EnumFaceCullMode.Default,byte OpaqueFaces=0,bool Transparent=false,
-        bool HideEnclosedFoliage=false);
+        bool HideEnclosedFoliage=false,bool Leaves=false,bool Ice=false,bool FarIceCube=false,bool SkipAtLod2=false);
     internal static readonly BlockFacing[] NativeFaces=[BlockFacing.UP,BlockFacing.WEST,BlockFacing.EAST,BlockFacing.NORTH,BlockFacing.SOUTH,BlockFacing.DOWN];
     private static readonly int[] Opposite=[5,2,1,4,3,0];
     internal readonly record struct ModelVertex(Vector3 Position, Vector2 Uv,int Normal=-1,byte Wind=0);
     internal sealed record Face(ModelVertex[] Corners, int Flags, int CullSide,int Tint=0,bool Detail=false,bool Fixed=false,int LightSide=6);
     internal const int ModelFlag = 1 << 28;
+    // Terrain caps use alpha and flag bits 24..27 for four horizon slopes.
+    internal const int ReliefFlag=1<<20, ReliefMask=ReliefFlag|(15<<24);
     internal const int PageShift = 18;
     internal const int DetailFlag = 1 << 21;
     private const int MissingTexture = 7 << 12;
@@ -32,9 +34,12 @@ internal sealed class VoxelModels
             Variants[GameMath.MurmurHash3Mod(x,VaryY?y:0,z,Variants.Length)];
     }
     private readonly ConcurrentDictionary<int,ShapeSet> shapes=new();
-    private readonly ConcurrentDictionary<int,byte> pending = new();
     private readonly ConcurrentQueue<int> requests = new();
-    private readonly ConcurrentDictionary<int,ConcurrentDictionary<HorizonTile,byte>> waiting=new();
+    private IEnumerator<bool>? bake;
+    private int bakingId;
+    private readonly object waitLock=new();
+    private readonly Dictionary<int,HashSet<HorizonTile>> waiting=new();
+    private readonly Dictionary<HorizonTile,int> missingModels=new();
     private readonly ConcurrentQueue<HorizonTile> changed=new();
     public bool TryChanged(out HorizonTile tile)=>changed.TryDequeue(out tile);
     private readonly ICoreClientAPI? api;
@@ -67,7 +72,8 @@ internal sealed class VoxelModels
                 b.RandomizeRotations,b.RandomSizeAdjust,b.RandomDrawOffset,b.RandomizeAxes==EnumRandomizeAxes.XYZ,
                 b.BlockMaterial==EnumBlockMaterial.Water && b.DrawType==EnumDrawType.Liquid,b.FaceCullMode,opaqueFaces,
                 b.RenderPass==EnumChunkRenderPass.Transparent,cutout && b.Lod0Shape!=null &&
-                b.FaceCullMode==EnumFaceCullMode.CollapseMaterial && b.Lod2Shape==null);
+                b.FaceCullMode==EnumFaceCullMode.CollapseMaterial && b.Lod2Shape==null,b.BlockMaterial==EnumBlockMaterial.Leaves,
+                b.BlockMaterial==EnumBlockMaterial.Ice,SurfaceCapture.UsesFarIceFaces(b),b.DoNotRenderAtLod2);
         }
     }
 
@@ -125,19 +131,22 @@ internal sealed class VoxelModels
     public Face[]? Shape(int id,HorizonTile tile,int x,int y,int z)
     {
         if (shapes.TryGetValue(id,out var model)) return model.At(x,y,z);
-        waiting.GetOrAdd(id,static _=>new())[tile]=0;
-        if (shapes.TryGetValue(id,out model))
+        lock (waitLock)
         {
-            if (waiting.TryRemove(id,out var updated)) foreach (var t in updated.Keys) changed.Enqueue(t);
-            return model.At(x,y,z);
+            if (shapes.TryGetValue(id,out model)) return model.At(x,y,z);
+            if (!waiting.TryGetValue(id,out var tiles))
+            {
+                waiting.Add(id,tiles=[]);
+                requests.Enqueue(id);
+            }
+            if (tiles.Add(tile)) missingModels[tile]=missingModels.GetValueOrDefault(tile)+1;
         }
-        if (pending.TryAdd(id,0)) requests.Enqueue(id);
         return null;
     }
 
     // x and z are tile-local for upload; world coordinates select the native model variant.
     public bool Append(MeshData mesh,HorizonTile tile,int id,int x,int y,int z,int occluded,bool detail,int shade,int fallback,
-        ReadOnlySpan<byte> faceLight=default,int blockers=0,bool bounded=true)
+        ReadOnlySpan<byte> faceLight=default,int blockers=0,bool bounded=true,int footprint=1)
     {
         int wx=tile.X+x,wz=tile.Z+z;
         if (Shape(id,tile,wx,y,wz) is not {} shape) return false;
@@ -187,6 +196,13 @@ internal sealed class VoxelModels
                 }
                 int color=missing ? fallback : CornerLight(light,face.LightSide,p,blockers)|(face.Tint<<8);
                 int rgba=(color&0xffffff)|((v.Wind|shell)<<24);
+                if (footprint>1)
+                {
+                    // Stretch the unit cell across its measured footprint, preserving
+                    // native heights and the original length of protruding parts.
+                    p.X+=(x & -footprint)-x+Math.Clamp(p.X,0,1)*(footprint-1);
+                    p.Z+=(z & -footprint)-z+Math.Clamp(p.Z,0,1)*(footprint-1);
+                }
                 mesh.AddVertexWithFlags(x+p.X,y+p.Y+heightOffset,z+p.Z,v.Uv.X,v.Uv.Y,rgba,(face.Flags & ~4095)|normal|owner);
             }
             mesh.AddQuadIndices(first);
@@ -196,22 +212,39 @@ internal sealed class VoxelModels
 
     // The game may lazily tessellate a block. Only the render thread accesses its
     // manager; the worker consumes immutable geometry copied out of the result.
-    public bool ResolveNext()
+    public bool ResolveNext(out bool published)
     {
-        if (!requests.TryDequeue(out int id) || api == null) return false;
-        var block=api.World.Blocks[id];
-        try { shapes[id]=Read(block); }
+        published=false;
+        if (api==null || bake==null && !requests.TryDequeue(out bakingId)) return false;
+        var block=api.World.Blocks[bakingId];
+        try
+        {
+            bake??=Bake(block).GetEnumerator();
+            if (bake.MoveNext()) return true;
+        }
         catch (Exception e)
         {
-            shapes[id]=new([[]],false);
+            shapes[bakingId]=new([[]],false);
             api.Logger.Warning("TerraVista could not read the block mesh for {0}: {1}",block.Code,e.Message);
         }
-        pending.TryRemove(id,out _);
-        if (waiting.TryRemove(id,out var tiles)) foreach (var tile in tiles.Keys) changed.Enqueue(tile);
+        bake?.Dispose(); bake=null;
+        // A partially drawn tile keeps its current mesh while its other
+        // missing shapes bake. Rebuild it once the last dependency is ready.
+        lock (waitLock)
+        {
+            if (waiting.Remove(bakingId,out var tiles))
+                foreach (var tile in tiles)
+                {
+                    if (--missingModels[tile]>0) continue;
+                    missingModels.Remove(tile);
+                    changed.Enqueue(tile);
+                    published=true;
+                }
+        }
         return true;
     }
 
-    private ShapeSet Read(Block b)
+    private IEnumerable<bool> Bake(Block b)
     {
         var manager=api!.TesselatorManager;
         var main=manager.GetDefaultBlockMesh(b);
@@ -220,13 +253,21 @@ internal sealed class VoxelModels
         var detailVariants=native?.altblockModelDatasLod0?[b.Id];
         int n=Math.Max(1,Math.Max(variants?.Length??0,detailVariants?.Length??0));
         var result=new Face[n][];
+        int remaining=64;
         for (int i=0;i<n;i++)
         {
-            var body=ReadFaces(b,variants is {Length:>0}?variants[i%variants.Length]:main);
+            var body=variants is {Length:>0}?variants[i%variants.Length]:main;
             var fine=detailVariants is {Length:>0}?detailVariants[i%detailVariants.Length]:b.Lod0Mesh;
-            result[i]=fine!=null ? [..body,..ReadFaces(b,fine,body.Length!=0)] : body;
+            var faces=new List<Face>((body?.VerticesCount??0)/4);
+            for (int pass=0;pass<2;pass++)
+                foreach (var face in ReadFaces(b,pass==0 ? body : fine,pass!=0 && faces.Count>0))
+                {
+                    faces.Add(face);
+                    if (--remaining==0) { remaining=64; yield return true; }
+                }
+            result[i]=faces.ToArray();
         }
-        return new(result,b.RandomizeAxes==EnumRandomizeAxes.XYZ);
+        shapes[b.Id]=new(result,b.RandomizeAxes==EnumRandomizeAxes.XYZ);
     }
 
     // Each entry can use the GPU's fixed quad indices (A,B,C,A,C,D).
@@ -252,11 +293,10 @@ internal sealed class VoxelModels
         }
     }
 
-    private Face[] ReadFaces(Block b,MeshData? mesh,bool detail=false)
+    private IEnumerable<Face> ReadFaces(Block b,MeshData? mesh,bool detail)
     {
         var atlas=api!.BlockTextureAtlas;
-        if (mesh?.Uv==null || mesh.IndicesCount==0) return [];
-        var faces=new List<Face>(mesh.VerticesCount/4);
+        if (mesh?.Uv==null || mesh.IndicesCount==0) yield break;
         foreach (var primitive in IndexedFaces(mesh))
         {
             int face=primitive.Face;
@@ -265,7 +305,11 @@ internal sealed class VoxelModels
             {
                 int idx=mesh.TextureIndices[face];
                 if (idx<mesh.TextureIds.Length)
-                    page=atlas.AtlasTextures.FindIndex(t=>t.TextureId==mesh.TextureIds[idx]);
+                {
+                    page=0;
+                    while (page<atlas.AtlasTextures.Count && atlas.AtlasTextures[page].TextureId!=mesh.TextureIds[idx]) page++;
+                    if (page==atlas.AtlasTextures.Count) page=-1;
+                }
             }
             var v=new ModelVertex[4]; Vector2 mid=default;
             for (int k=0;k<4;k++)
@@ -303,7 +347,9 @@ internal sealed class VoxelModels
             {
                 if (Math.Abs(normal[axis])<0.9999f) continue;
                 bool positive=normal[axis]>0;
-                if (v.All(c=>Math.Abs(c.Position[axis]-(positive?1:0))<0.0001))
+                float plane=positive?1:0;
+                if (Math.Abs(v[0].Position[axis]-plane)<0.0001 && Math.Abs(v[1].Position[axis]-plane)<0.0001 &&
+                    Math.Abs(v[2].Position[axis]-plane)<0.0001 && Math.Abs(v[3].Position[axis]-plane)<0.0001)
                     side=axis==1?(positive?0:5):axis==0?(positive?2:1):(positive?4:3);
             }
             int tint=Info(b.Id).Maps;
@@ -316,9 +362,8 @@ internal sealed class VoxelModels
             {
                 1=>3,2=>2,3=>4,4=>1,5=>0,6=>5,_=>6
             } : 6;
-            faces.Add(new(v,flags,side,tint,detail,rawPass>=1024,lightSide));
+            yield return new(v,flags,side,tint,detail,rawPass>=1024,lightSide);
         }
-        return faces.ToArray();
     }
 
     internal static int PackNormal(Vector3 n) => (VertexFlags.PackNormal(n.X,n.Y,n.Z)>>13)&4095;

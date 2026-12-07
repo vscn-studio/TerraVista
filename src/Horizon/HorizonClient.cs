@@ -155,7 +155,7 @@ internal sealed class HorizonClient : IDisposable
         var view = new ViewRequest(((int)cam.X & -32) + 16, ((int)cam.Z & -32) + 16,
             config.HorizonDistanceBlocks, native, heading, assist, serverLimit,MathF.Sqrt(game.frustumCuller.lod0BiasSq),
             Math.Max(0,((int)cam.Y-b.MapSizeY)&-128),overview,pitch,Math.Max(0,((int)cam.Y-ground)&-32),
-            config.PreloadDistanceBlocks,(float)Math.Sqrt(game.frustumCuller.lod2BiasSq));
+            config.PreloadDistanceBlocks,(float)Math.Sqrt(game.frustumCuller.lod2BiasSq),renderer.ProjectionScale);
         if (view != previous)
         {
             previous = view;
@@ -250,12 +250,9 @@ internal sealed class HorizonClient : IDisposable
 
     public void ApplySettings(int blocks,bool assistance,int preload)
     {
-        int previousDistance=config.HorizonDistanceBlocks;
         config.HorizonDistanceBlocks=Math.Clamp(blocks,256,32768);
         config.UseServerAssistance=assistance;
         config.PreloadDistanceBlocks=Math.Clamp(preload,0,4096);
-        if (previousDistance!=config.HorizonDistanceBlocks && api.World.Player is {} player)
-            HorizonClouds.DistanceChanged(previousDistance,config.HorizonDistanceBlocks,player.WorldData.DesiredViewDistance);
         api.StoreModConfig(config, "terravista.json");
     }
 

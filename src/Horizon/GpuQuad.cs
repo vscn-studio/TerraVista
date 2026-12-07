@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using Vintagestory.API.Client;
@@ -14,9 +15,13 @@ internal readonly record struct GeometryTexel(int A,int B,int C,int D)
     public static GeometryTexel Rectangle(float[] xyz,int vertex,int attributes)
     {
         int p=vertex*3,q=p+6;
-        int y0=(int)(xyz[p+1]*8),y1=(int)(xyz[q+1]*8);
-        static int Corner(float[] pos,int i,int y)=>(int)pos[i]|((int)pos[i+2]<<12)|((y>>16)<<24);
-        return new(Corner(xyz,p,y0),Corner(xyz,q,y1),(y0&65535)|(y1<<16),attributes);
+        return Rectangle((int)xyz[p],xyz[p+1],(int)xyz[p+2],(int)xyz[q],xyz[q+1],(int)xyz[q+2],attributes);
+    }
+
+    public static GeometryTexel Rectangle(int x0,float y0,int z0,int x1,float y1,int z1,int attribute)
+    {
+        int a=(int)(y0*8),b=(int)(y1*8);
+        return new(x0|(z0<<12)|((a>>16)<<24),x1|(z1<<12)|((b>>16)<<24),(a&65535)|(b<<16),attribute);
     }
 }
 
@@ -40,7 +45,7 @@ internal sealed record TileDrawData(int OpaqueIndices,int TransparentIndices,boo
             if ((flags&VoxelModels.ModelFlag)==0)
             {
                 int id=(int)Math.Abs(mesh.Uv[2*i]),side=(int)mesh.Uv[2*i+1];
-                flags=models.FaceFlags(id,side);
+                flags=models.FaceFlags(id,side)|(flags&VoxelModels.ReliefMask);
                 Array.Fill(mesh.Flags,flags,i,4);
                 if (id>0) materials.Add(id);
                 water|=(flags&(1<<17))!=0 && side==0;
@@ -74,12 +79,116 @@ internal sealed class GpuGeometry
     public bool Water;
     public int Records=>Geometry.Length+Attributes.Length;
 
+    // Far terrain supplies exact rectangle corners directly. Only native model
+    // faces need a four-vertex MeshData on the worker's indirect-draw path.
+    internal sealed class Rectangles(HorizonTile tile,VoxelModels models) : IDisposable
+    {
+        private sealed class Chunk(int direction)
+        {
+            public readonly int Direction=direction;
+            public readonly GeometryTexel[] Faces=ArrayPool<GeometryTexel>.Shared.Rent(ClusterQuads);
+            public int Count;
+            public Vector3 Min=new(float.MaxValue),Max=new(float.MinValue);
+            public bool Water;
+        }
+        private readonly List<Chunk> chunks=[];
+        private readonly int regions=tile.Size>=512 ? 16 : 1;
+        private readonly Chunk?[] active=new Chunk?[9*(tile.Size>=512 ? 16 : 1)];
+        private readonly Dictionary<GeometryTexel,int> palette=[];
+        private readonly HashSet<int> materials=[];
+        public int Count { get; private set; }
+
+        public void Add(int x0,float y0,int z0,int x1,float y1,int z1,int material,int axis,int color,int extraFlags=0)
+        {
+            int id=Math.Abs(material),flags=models.FaceFlags(id,axis)|extraFlags;
+            int direction=(flags&VoxelModels.TransparentFlag)!=0 ? 8 : (flags&(1<<18))!=0 ? axis%6 : 6;
+            int bin=direction*regions;
+            if (regions>1) bin+=SpatialBin(x0+x1,z0+z1,tile.Size);
+            if (active[bin] is not {} chunk || chunk.Count==ClusterQuads)
+            {
+                active[bin]=chunk=new(direction);
+                chunks.Add(chunk);
+            }
+            var key=new GeometryTexel(BitConverter.SingleToInt32Bits(material),BitConverter.SingleToInt32Bits(axis),color,flags);
+            if (!palette.TryGetValue(key,out int attribute)) palette.Add(key,attribute=palette.Count);
+            chunk.Faces[chunk.Count++]=GeometryTexel.Rectangle(x0,y0,z0,x1,y1,z1,attribute);
+            chunk.Min=Vector3.Min(chunk.Min,new(x0,Math.Min(y0,y1),z0));
+            chunk.Max=Vector3.Max(chunk.Max,new(x1,Math.Max(y0,y1),z1));
+            chunk.Water|=(flags&(1<<17))!=0 && axis==0;
+            materials.Add(id);
+            Count++;
+        }
+
+        public GpuGeometry Finish(TileGeometry tileMesh)
+        {
+            if (Count==0) return Pack(tileMesh,models);
+            var baked=tileMesh.Mesh.VerticesCount==0 ? null : Pack(tileMesh,models);
+            var geometry=new GeometryTexel[Count+(baked?.Geometry.Length??0)];
+            int modelAttributes=baked?.Attributes.Length??0;
+            var attributes=new GeometryTexel[modelAttributes+palette.Count];
+            var clusters=new GpuCluster[chunks.Count+(baked?.Clusters.Length??0)];
+            foreach (var entry in palette) attributes[modelAttributes+entry.Value]=entry.Key;
+            int at=0,i=0;
+            bool water=false;
+            foreach (var c in chunks)
+            {
+                var lo=c.Min; var hi=c.Max;
+                int nativeY=lo.Y<0 ? -1 : ((int)lo.Y>>5)|(((int)Math.Ceiling(hi.Y)>>5)<<16);
+                clusters[i++]=new(tile.X,tile.Z,tile.Size,c.Water?-1:nativeY,lo.X-0.5f,lo.Y-0.5f,lo.Z-0.5f,c.Count*6,
+                    hi.X+0.5f,hi.Y+0.5f,hi.Z+0.5f,at,c.Direction);
+                water|=c.Water;
+                foreach (var face in c.Faces.AsSpan(0,c.Count))
+                {
+                    geometry[at]=face with { D=geometry.Length+modelAttributes+face.D-at };
+                    at++;
+                }
+            }
+            if (baked!=null)
+            {
+                // Both model records and their attribute table shift by Count.
+                baked.Geometry.CopyTo(geometry,Count);
+                baked.Attributes.CopyTo(attributes,0);
+                foreach (var c in baked.Clusters)
+                    clusters[i++]=c with { FirstRecord=c.FirstRecord<0 ? ~(Count+~c.FirstRecord) : Count+c.FirstRecord };
+                materials.UnionWith(baked.Materials);
+                water|=baked.Water;
+            }
+            return new(){ Geometry=geometry,Attributes=attributes,Clusters=clusters,Materials=materials.ToArray(),Water=water };
+        }
+
+        public void Dispose()
+        {
+            foreach (var c in chunks) ArrayPool<GeometryTexel>.Shared.Return(c.Faces);
+        }
+    }
+
+    private static int SpatialBin(float twiceX,float twiceZ,int size)
+    {
+        int x=Math.Clamp((int)(twiceX/(size/2)),0,3),z=Math.Clamp((int)(twiceZ/(size/2)),0,3);
+        return z*4+x;
+    }
+
     public static GpuGeometry Pack(TileGeometry tile,VoxelModels models)
+    {
+        int quads=tile.Mesh.VerticesCount/4;
+        var groups=ArrayPool<byte>.Shared.Rent(quads);
+        var order=ArrayPool<int>.Shared.Rent(quads);
+        try { return Pack(tile,models,groups.AsSpan(0,quads),order); }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(groups);
+            ArrayPool<int>.Shared.Return(order);
+        }
+    }
+
+    private static GpuGeometry Pack(TileGeometry tile,VoxelModels models,Span<byte> groups,int[] order)
     {
         var mesh=tile.Mesh;
         const int twoSided=6,modelGroup=7,transparentCube=8,transparentModel=9;
-        var groups=new byte[mesh.VerticesCount/4];
-        var counts=new int[10];
+        // The far mesher visits columns in dispersed order. Give dense tiles
+        // local draw bounds so one visible corner doesn't submit every face.
+        int regions=tile.Tile.Size>=512 && groups.Length>=8*ClusterQuads ? 16 : 1;
+        var counts=new int[10*regions];
         for (int q=0;q<groups.Length;q++)
         {
             int i=q*4,group=modelGroup;
@@ -90,11 +199,18 @@ internal sealed class GpuGeometry
                 group=(flags & VoxelModels.TransparentFlag)!=0 ? transparentCube : (flags&(1<<18))!=0 ? side%6 : twoSided;
             }
             else if ((mesh.Flags![i]&VoxelModels.TransparentFlag)!=0) group=transparentModel;
-            groups[q]=(byte)group;
-            counts[group]++;
+            int bin=group*regions;
+            if (regions>1)
+            {
+                int p=i*3;
+                bin+=SpatialBin(mesh.xyz[p]+mesh.xyz[p+6],mesh.xyz[p+2]+mesh.xyz[p+8],tile.Tile.Size);
+            }
+            groups[q]=(byte)bin;
+            counts[bin]++;
         }
-        var geometry=new GeometryTexel[groups.Length+(counts[modelGroup]+counts[transparentModel])*3];
-        var order=new int[groups.Length];
+        int modelQuads=0;
+        for (int i=0;i<regions;i++) modelQuads+=counts[modelGroup*regions+i]+counts[transparentModel*regions+i];
+        var geometry=new GeometryTexel[groups.Length+modelQuads*3];
         var ends=new int[counts.Length];
         for (int g=1;g<ends.Length;g++) ends[g]=ends[g-1]+counts[g-1];
         for (int q=0;q<groups.Length;q++) order[ends[groups[q]]++]=q;
@@ -106,20 +222,21 @@ internal sealed class GpuGeometry
         int nativeY=tile.MinY<0 ? -1 : (tile.MinY>>5)|((tile.MaxY>>5)<<16);
         bool hasWater=false;
         int at=0;
-        for (int group=0;group<counts.Length;group++)
+        for (int bin=0;bin<counts.Length;bin++)
         {
-            if (counts[group]==0) continue;
+            if (counts[bin]==0) continue;
+            int group=bin/regions;
             bool model=group is modelGroup or transparentModel,water=false;
             int first=at,quads=0;
             Vector3 lo=new(float.MaxValue),hi=new(float.MinValue);
-            for (int n=ends[group]-counts[group];n<ends[group];n++)
+            for (int n=ends[bin]-counts[bin];n<ends[bin];n++)
             {
                 int i=order[n]*4;
                 if (!model)
                 {
                     int id=(int)Math.Abs(mesh.Uv[2*i]),side=(int)mesh.Uv[2*i+1];
                     materials.Add(id);
-                    int flags=models.FaceFlags(id,side);
+                    int flags=models.FaceFlags(id,side)|((mesh.Flags?[i]??0)&VoxelModels.ReliefMask);
                     water|=(flags&(1<<17))!=0 && side==0;
                     geometry[at]=GeometryTexel.Rectangle(mesh.xyz,i,Attribute(i,flags)-at);
                     at++;

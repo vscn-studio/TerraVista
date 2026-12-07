@@ -12,12 +12,21 @@ internal static class SurfaceCapture
     internal static bool UsesCubeFaces(Block block)
     {
         if (block.DrawType is EnumDrawType.Cube or EnumDrawType.TopSoil or EnumDrawType.Transparent or EnumDrawType.Liquid) return true;
+        return block.BlockMaterial is EnumBlockMaterial.Sand or EnumBlockMaterial.Gravel && HasCubeShape(block,false);
+    }
+    // Glacier ice uses a six-sided model inset by 0.006/16 blocks. In the
+    // subpixel LOD its exterior fits a terrain face. Detailed meshes keep the inset.
+    internal static bool UsesFarIceFaces(Block block)=>block.BlockMaterial==EnumBlockMaterial.Ice && HasCubeShape(block,true);
+
+    private static bool HasCubeShape(Block block,bool inset)
+    {
         if (block.DrawType!=EnumDrawType.JSON || block.RandomDrawOffset!=0 || block.RandomSizeAdjust!=0 ||
-            block.BlockMaterial is not (EnumBlockMaterial.Sand or EnumBlockMaterial.Gravel) ||
             block.Shape is not {} shape || !UnitCube(shape)) return false;
         return shape.Alternates==null || Array.TrueForAll(shape.Alternates,UnitCube);
 
-        static bool UnitCube(CompositeShape s) => s.Base is {Domain:"game", Path:"block/basic/cube" or "shapes/block/basic/cube.json"} &&
+        bool UnitCube(CompositeShape s) => s.Base is {Domain:"game"} source &&
+            (inset ? source.Path is "block/basic/cube-nozfight" or "shapes/block/basic/cube-nozfight.json" :
+                source.Path is "block/basic/cube" or "shapes/block/basic/cube.json") &&
             s.Scale==1 && s.rotateX==0 && s.rotateY%90==0 && s.rotateZ==0 && s.offsetX==0 && s.offsetY==0 && s.offsetZ==0 &&
             !s.VoxelizeTexture && s.Overlays is not {Length:>0} && s.SelectiveElements is not {Length:>0} &&
             s.IgnoreElements is not {Length:>0};

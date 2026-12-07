@@ -32,6 +32,7 @@ uniform vec2 nativeCamera;
 uniform vec2 depthProjection;
 uniform float underwater;
 uniform vec2 frameSize;
+uniform vec2 skySize;
 flat in int lodStep;
 uniform vec4 fogColor;
 #define rgbaFog fogColor
@@ -176,7 +177,7 @@ vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shad
     int side=normal.y>0.5 ? 0 : normal.y < -0.5 ? 5 : normal.x < -0.5 ? 1 : normal.x > 0.5 ? 2 : normal.z < 0.0 ? 3 : 4;
     int index = abs(faceMaterial) * 16 + side*2;
     ivec2 at = ivec2(index & 255, index >> 8);
-    if (at.y >= textureSize(materialTable,0).y) return albedo;
+    if (at.y >= textureSize(materialTable,0).y-int(skySize.y)) return albedo;
     vec4 rect = texelFetch(materialTable, at, 0);
     vec4 info = texelFetch(materialTable, at + ivec2(1,0), 0);
     int page = (int(info.w)&15) - 1;
@@ -354,7 +355,8 @@ void main() {
         OITreveal=vec4(eyeDepth);
         return;
     }
-    float depth = min(length(eyePos), 250.0);
+    float distanceToEye=length(eyePos);
+    float depth = min(distanceToEye, 250.0);
     float opticalDepth = depth * (fogDensity + max(0.0, -fogLayer.x * fogLayer.y / 60.0));
     float layerDepth = (relativePos.y - fogLayer.y) * fogLayer.x;
     float weather = 1.0 - exp(-max(0.0, max(opticalDepth, layerDepth)));
@@ -372,6 +374,17 @@ void main() {
     float light=modelLight;
     vec3 lit=isWater ? surface : surface*ambientLight*(sunlight*lightContrast*min(light,shadow)*terrainLight.y);
     vec3 color=isWater ? lit : mix(lit,fogColor.rgb,nativeFog);
+    float extra=distanceToEye-max(nativeRadius,250.0);
+    if (overview==0 && underwater<0.7 && extra>0.0 && skySize.x>0.0) {
+        vec2 tableSize=vec2(textureSize(materialTable,0));
+        vec2 skyPixel=clamp(gl_FragCoord.xy/frameSize*skySize,vec2(0.5),skySize-0.5);
+        skyPixel.y+=tableSize.y-skySize.y;
+        vec3 sky=textureLod(materialTable,skyPixel/tableSize,0.0).rgb;
+        float extinction=0.000055+0.025*max(0.0,fogDensity);
+        float air=1.0-exp(-extra*extinction);
+        color=mix(color,sky,air);
+        nativeFog+=(1.0-nativeFog)*air;
+    }
     if (depthPass==3) {
         if (opacity<=0.001) discard;
         OIT(vec4(color,opacity),0.0);
