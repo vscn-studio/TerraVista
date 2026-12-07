@@ -73,6 +73,9 @@ internal sealed class GpuGeometry
 {
     internal const int ClusterQuads=1024;
     private const int OwnerBits=unchecked((int)0xec000000);
+    [ThreadStatic] private static Dictionary<GeometryTexel,int>? modelPalette;
+    [ThreadStatic] private static List<GpuCluster>? modelClusters;
+    [ThreadStatic] private static HashSet<int>? modelMaterials;
     public required GeometryTexel[] Geometry, Attributes;
     public required GpuCluster[] Clusters;
     public required int[] Materials;
@@ -122,11 +125,13 @@ internal sealed class GpuGeometry
         public GpuGeometry Finish(TileGeometry tileMesh)
         {
             if (Count==0) return Pack(tileMesh,models);
-            var baked=tileMesh.Mesh.VerticesCount==0 ? null : Pack(tileMesh,models);
-            var geometry=new GeometryTexel[Count+(baked?.Geometry.Length??0)];
-            int modelAttributes=baked?.Attributes.Length??0;
-            var attributes=new GeometryTexel[modelAttributes+palette.Count];
-            var clusters=new GpuCluster[chunks.Count+(baked?.Clusters.Length??0)];
+            // Reserve the rectangle prefix in the final allocation. Model records
+            // already address their final attribute table and cluster positions.
+            var result=Pack(tileMesh,models,Count,palette.Count,chunks.Count);
+            var geometry=result.Geometry;
+            var attributes=result.Attributes;
+            var clusters=result.Clusters;
+            int modelAttributes=attributes.Length-palette.Count;
             foreach (var entry in palette) attributes[modelAttributes+entry.Value]=entry.Key;
             int at=0,i=0;
             bool water=false;
@@ -143,17 +148,10 @@ internal sealed class GpuGeometry
                     at++;
                 }
             }
-            if (baked!=null)
-            {
-                // Both model records and their attribute table shift by Count.
-                baked.Geometry.CopyTo(geometry,Count);
-                baked.Attributes.CopyTo(attributes,0);
-                foreach (var c in baked.Clusters)
-                    clusters[i++]=c with { FirstRecord=c.FirstRecord<0 ? ~(Count+~c.FirstRecord) : Count+c.FirstRecord };
-                materials.UnionWith(baked.Materials);
-                water|=baked.Water;
-            }
-            return new(){ Geometry=geometry,Attributes=attributes,Clusters=clusters,Materials=materials.ToArray(),Water=water };
+            materials.UnionWith(result.Materials);
+            result.Materials=materials.ToArray();
+            result.Water|=water;
+            return result;
         }
 
         public void Dispose()
@@ -168,12 +166,14 @@ internal sealed class GpuGeometry
         return z*4+x;
     }
 
-    public static GpuGeometry Pack(TileGeometry tile,VoxelModels models)
+    public static GpuGeometry Pack(TileGeometry tile,VoxelModels models)=>Pack(tile,models,0,0,0);
+
+    private static GpuGeometry Pack(TileGeometry tile,VoxelModels models,int rectangleRecords,int rectangleAttributes,int rectangleClusters)
     {
         int quads=tile.Mesh.VerticesCount/4;
         var groups=ArrayPool<byte>.Shared.Rent(quads);
         var order=ArrayPool<int>.Shared.Rent(quads);
-        try { return Pack(tile,models,groups.AsSpan(0,quads),order); }
+        try { return Pack(tile,models,groups.AsSpan(0,quads),order,rectangleRecords,rectangleAttributes,rectangleClusters); }
         finally
         {
             ArrayPool<byte>.Shared.Return(groups);
@@ -181,7 +181,8 @@ internal sealed class GpuGeometry
         }
     }
 
-    private static GpuGeometry Pack(TileGeometry tile,VoxelModels models,Span<byte> groups,int[] order)
+    private static GpuGeometry Pack(TileGeometry tile,VoxelModels models,Span<byte> groups,int[] order,
+        int rectangleRecords,int rectangleAttributes,int rectangleClusters)
     {
         var mesh=tile.Mesh;
         const int twoSided=6,modelGroup=7,transparentCube=8,transparentModel=9;
@@ -210,18 +211,18 @@ internal sealed class GpuGeometry
         }
         int modelQuads=0;
         for (int i=0;i<regions;i++) modelQuads+=counts[modelGroup*regions+i]+counts[transparentModel*regions+i];
-        var geometry=new GeometryTexel[groups.Length+modelQuads*3];
+        var geometry=new GeometryTexel[rectangleRecords+groups.Length+modelQuads*3];
         var ends=new int[counts.Length];
         for (int g=1;g<ends.Length;g++) ends[g]=ends[g-1]+counts[g-1];
         for (int q=0;q<groups.Length;q++) order[ends[groups[q]]++]=q;
-        var palette=new Dictionary<GeometryTexel,int>();
-        var attributes=new List<GeometryTexel>();
-        var materials=new HashSet<int>();
-        var clusters=new List<GpuCluster>();
+        var palette=modelPalette??=new Dictionary<GeometryTexel,int>();
+        var materials=modelMaterials??=new HashSet<int>();
+        var clusters=modelClusters??=new List<GpuCluster>();
+        palette.Clear(); materials.Clear(); clusters.Clear();
         var t=tile.Tile;
         int nativeY=tile.MinY<0 ? -1 : (tile.MinY>>5)|((tile.MaxY>>5)<<16);
         bool hasWater=false;
-        int at=0;
+        int at=rectangleRecords;
         for (int bin=0;bin<counts.Length;bin++)
         {
             if (counts[bin]==0) continue;
@@ -265,7 +266,15 @@ internal sealed class GpuGeometry
                 first=at; quads=0; water=false; lo=new(float.MaxValue); hi=new(float.MinValue);
             }
         }
-        return new(){Geometry=geometry,Attributes=attributes.ToArray(),Clusters=clusters.ToArray(),Materials=materials.ToArray(),Water=hasWater};
+        var attributes=new GeometryTexel[palette.Count+rectangleAttributes];
+        foreach (var entry in palette) attributes[entry.Value]=entry.Key;
+        var finalClusters=new GpuCluster[rectangleClusters+clusters.Count];
+        clusters.CopyTo(finalClusters,rectangleClusters);
+        var result=new GpuGeometry(){Geometry=geometry,Attributes=attributes,Clusters=finalClusters,Materials=materials.ToArray(),Water=hasWater};
+        // Keep worker scratch bounded after unusually complex authored models.
+        if (palette.Count>262144) modelPalette=null;
+        palette.Clear(); materials.Clear(); clusters.Clear();
+        return result;
 
         int Attribute(int v,int flags)
         {
@@ -273,8 +282,7 @@ internal sealed class GpuGeometry
                 BitConverter.ToInt32(mesh.Rgba,v*4),flags);
             if (!palette.TryGetValue(key,out int index))
             {
-                palette.Add(key,index=attributes.Count);
-                attributes.Add(key);
+                palette.Add(key,index=palette.Count);
             }
             return geometry.Length+index;
         }

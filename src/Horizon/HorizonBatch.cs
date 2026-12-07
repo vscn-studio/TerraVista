@@ -43,6 +43,7 @@ internal sealed class HorizonBatch : IDisposable
         private readonly int vbo;
         public readonly int Vao, Texture, Capacity;
         private readonly List<(int Start,int Count)> free=[];
+        public readonly List<Item> Selection=[];
         public int Used { get; private set; }
         public Page(int capacity,int quadIndices,int metadata)
         {
@@ -121,7 +122,7 @@ internal sealed class HorizonBatch : IDisposable
             }
         }
 
-        public void Dispose() { GL.DeleteVertexArray(Vao); GL.DeleteTexture(Texture); GL.DeleteBuffer(vbo); }
+        public void Dispose() { Selection.Clear(); GL.DeleteVertexArray(Vao); GL.DeleteTexture(Texture); GL.DeleteBuffer(vbo); }
     }
 
     internal sealed record Slot(Page Page,int Start,int Length)
@@ -183,8 +184,9 @@ internal sealed class HorizonBatch : IDisposable
         if (reusable!=null && reusable.Length>=capacity && reusable.Length<=capacity*2) return reusable;
         foreach (var p in pages) if (p.Allocate(capacity) is {} slot) return slot;
         int available=(int)((budget-ReservedBytes)/GeometryTexel.Bytes);
-        // Grow from 2 to 8 MiB pages as coverage fills.
-        int target=131072<<Math.Min(2,pages.Count);
+        // Grow from 2 to 32 MiB pages as coverage fills. More tiles share each
+        // indirect submission while the first uploads keep their small pages.
+        int target=131072<<Math.Min(4,pages.Count);
         int size=Math.Min(Math.Min(pageLimit,available),Math.Max(target,capacity));
         if (size<capacity) return null;
         var page=new Page(size,quadIndices,metadata);
@@ -215,13 +217,14 @@ internal sealed class HorizonBatch : IDisposable
         count = 0; ranges.Clear(); cullValid=false;
         int oldArray = GL.GetInteger(GetPName.ArrayBufferBinding);
         int oldCapacity = bounds.Length;
-        foreach (var group in selected.GroupBy(item => item.Slot.Page))
+        foreach (var page in pages) page.Selection.Clear();
+        foreach (var item in selected) item.Slot.Page.Selection.Add(item);
+        foreach (var page in pages)
         {
-            var page = group.Key;
             for (int pass=0;pass<2;pass++)
             {
                 int first=count;
-                foreach (var item in group)
+                foreach (var item in page.Selection)
                 {
                     foreach (var cluster in item.Slot.Clusters)
                     {

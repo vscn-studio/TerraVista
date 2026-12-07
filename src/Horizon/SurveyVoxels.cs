@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using System.IO.Compression;
 using Vintagestory.API.Common;
 using static TerraVista.FarSurface;
@@ -7,19 +8,74 @@ namespace TerraVista;
 
 // Occupied intervals retain air between terrain, branches and overhangs. Each
 // horizontal cell is a vertical stack of cubic voxels at the same LOD scale.
-internal sealed class SurveyVoxels(int step, int floor, Run[][] rays)
+internal sealed class SurveyVoxels
 {
     internal const int MaxPayload = 8 * 1024 * 1024;
-    public readonly int Step = step, Floor = floor;
-    public readonly Run[][] Rays = rays;
-    public readonly int MinY = rays.Where(r => r.Length > 0).Select(r => r[0].Bottom).DefaultIfEmpty(floor).Min();
-    public readonly int MaxY = rays.Where(r => r.Length > 0).Select(r => r[^1].Top).DefaultIfEmpty(floor).Max();
-    public readonly long ResidentBytes = 48L + rays.Length * 8L + rays.Sum(r => 24L + r.Length * 8L);
+    public readonly int Step, Floor, MinY, MaxY;
+    private readonly record struct RayRange(int First, int Count);
+    private readonly RayRange[] rays;
+    private readonly Run[] intervals;
+    [ThreadStatic] private static ArrayBufferWriter<Run>? work;
+    public int RayCount => rays.Length;
+    public ReadOnlySpan<Run> Ray(int index) => intervals.AsSpan(rays[index].First, rays[index].Count);
+    public readonly long ResidentBytes;
+
+    private SurveyVoxels(int step, int floor, RayRange[] rays, ArrayBufferWriter<Run> buffer)
+    {
+        Step=step; Floor=floor; this.rays=rays;
+        intervals=buffer.WrittenSpan.ToArray();
+        // A completed column owns its storage. The worker can reuse its scratch
+        // buffer while cached columns and mesh jobs continue reading this one.
+        if (buffer.Capacity>262144) work=null;
+        int low=int.MaxValue, high=int.MinValue;
+        foreach (var range in rays)
+        {
+            if (range.Count==0) continue;
+            var ray=intervals.AsSpan(range.First,range.Count);
+            low=Math.Min(low,ray[0].Bottom);
+            high=Math.Max(high,ray[^1].Top);
+        }
+        MinY=low==int.MaxValue ? floor : low;
+        MaxY=high==int.MinValue ? floor : high;
+        ResidentBytes=104L+rays.Length*8L+intervals.Length*8L;
+    }
+
+    private static ArrayBufferWriter<Run> Buffer()
+    {
+        var buffer=work??=new(256);
+        buffer.ResetWrittenCount();
+        return buffer;
+    }
+
+    internal static SurveyVoxels FromProfiles(int step, int floor, Run[][] profiles)
+    {
+        var buffer=Buffer();
+        var ranges=new RayRange[profiles.Length];
+        RayRange previous=default;
+        for (int i=0;i<profiles.Length;i++)
+        {
+            profiles[i].CopyTo(buffer.GetSpan(profiles[i].Length));
+            ranges[i]=previous=Commit(buffer,profiles[i].Length,previous);
+        }
+        return new(step,floor,ranges,buffer);
+    }
+
+    // Adjacent equal profiles share the same immutable slice, including during
+    // decoding. Reading a column allocates two arrays regardless of ray count.
+    private static RayRange Commit(ArrayBufferWriter<Run> buffer, int count, RayRange previous)
+    {
+        if (previous.Count==count && buffer.GetSpan(count)[..count]
+            .SequenceEqual(buffer.WrittenSpan.Slice(previous.First,previous.Count))) return previous;
+        var range=new RayRange(buffer.WrittenCount,count);
+        buffer.Advance(count);
+        return range;
+    }
+
     internal bool SameAs(SurveyVoxels? other)
     {
-        if (other == null || Step != other.Step || Floor != other.Floor || Rays.Length != other.Rays.Length) return false;
-        for (int i = 0; i < Rays.Length; i++)
-            if (!Rays[i].AsSpan().SequenceEqual(other.Rays[i])) return false;
+        if (other == null || Step != other.Step || Floor != other.Floor || RayCount != other.RayCount) return false;
+        for (int i = 0; i < RayCount; i++)
+            if (!Ray(i).SequenceEqual(other.Ray(i))) return false;
         return true;
     }
 
@@ -91,8 +147,15 @@ internal sealed class SurveyVoxels(int step, int floor, Run[][] rays)
 
     internal sealed class Builder(int step)
     {
-        private readonly List<Run>[] rays = Enumerable.Range(0, WorldSurvey.Rays(step)).Select(_ => new List<Run>()).ToArray();
+        private readonly List<Run>?[] rays = new List<Run>?[WorldSurvey.Rays(step)];
         private int floor;
+        public int Step=>step;
+
+        public void Reset()
+        {
+            foreach (var ray in rays) ray?.Clear();
+            floor=0;
+        }
 
         // Sections arrive from the sky down. Adjacent equal material intervals
         // merge across section boundaries without filling intervening air.
@@ -106,7 +169,7 @@ internal sealed class SurveyVoxels(int step, int floor, Run[][] rays)
             {
                 int id = cells[(y * n + z) * n + x];
                 if (id <= 0) continue;
-                var target = rays[z * n + x];
+                var target = rays[z * n + x] ??= new List<Run>();
                 int bottom = cy * 32 + y * step, top = bottom + step;
                 if (target.Count > 0 && target[^1].Material == id && target[^1].Bottom == top)
                     target[^1] = new(bottom, target[^1].Top, id);
@@ -118,22 +181,26 @@ internal sealed class SurveyVoxels(int step, int floor, Run[][] rays)
         public SurveyVoxels Finish(int? minimum = null, int maximum = ushort.MaxValue)
         {
             int low = minimum ?? floor;
-            var values = new Run[rays.Length][];
-            for (int i = 0; i < values.Length; i++)
+            var ranges = new RayRange[rays.Length];
+            var buffer=Buffer();
+            RayRange previous=default;
+            for (int i = 0; i < ranges.Length; i++)
             {
-                rays[i].Reverse();
-                if (low > floor)
+                var source=rays[i];
+                if (source==null) continue;
+                int first=0,last=source.Count-1;
+                while (first<=last && source[first].Bottom>=maximum) first++;
+                while (last>=first && source[last].Top<=low) last--;
+                int length=last-first+1;
+                var runs=buffer.GetSpan(length);
+                for (int j=0;j<length;j++)
                 {
-                    rays[i].RemoveAll(r => r.Top <= low);
-                    if (rays[i].Count > 0 && rays[i][0].Bottom < low)
-                        rays[i][0] = new(low, rays[i][0].Top, rays[i][0].Material);
+                    var run=source[last-j];
+                    runs[j]=new(Math.Max(low,run.Bottom),Math.Min(maximum,run.Top),run.Material);
                 }
-                rays[i].RemoveAll(r => r.Bottom >= maximum);
-                if (rays[i].Count > 0 && rays[i][^1].Top > maximum)
-                    rays[i][^1] = new(rays[i][^1].Bottom, maximum, rays[i][^1].Material);
-                values[i] = rays[i].ToArray();
+                ranges[i]=previous=Commit(buffer,length,previous);
             }
-            return new(step, low, values);
+            return new(step, low, ranges, buffer);
         }
     }
 
@@ -152,7 +219,7 @@ internal sealed class SurveyVoxels(int step, int floor, Run[][] rays)
                 data.Clear();
                 for (int z = 0; z < n; z++)
                 for (int x = 0; x < n; x++)
-                foreach (var run in Rays[z * n + x])
+                foreach (var run in Ray(z * n + x))
                 {
                     int first = Math.Max(0, (run.Bottom - cy * 32) / Step);
                     int last = Math.Min(n, (run.Top - cy * 32 + Step - 1) / Step);
@@ -168,27 +235,27 @@ internal sealed class SurveyVoxels(int step, int floor, Run[][] rays)
 
     internal static SurveyVoxels FromMeasured(FarSurface surface, ReadOnlySpan<byte> priority)
     {
-        var rays=new Run[1024][];
-        var profiles=new Dictionary<(int Start,int Count),Run[]>();
-        for (int i=0;i<rays.Length;i++)
+        var ranges=new RayRange[1024];
+        var profiles=new Dictionary<(int Start,int Count),RayRange>();
+        var buffer=Buffer();
+        RayRange previous=default;
+        for (int i=0;i<ranges.Length;i++)
         {
             var ray=FarMesher.ReadRay(surface,i&31,i>>5,1,null);
             var key=(ray.Cell.First,ray.Cell.Count);
-            if (!profiles.TryGetValue(key,out var runs))
+            if (!profiles.TryGetValue(key,out var range))
             {
                 var source=ray.Runs;
+                var runs=buffer.GetSpan(source.Length);
                 int count=0;
                 foreach (var run in source)
-                    if (priority.IsEmpty || (uint)run.Material<priority.Length && priority[run.Material]>0) count++;
-                runs=new Run[count];
-                int at=0;
-                foreach (var run in source)
-                    if (priority.IsEmpty || (uint)run.Material<priority.Length && priority[run.Material]>0) runs[at++]=run;
-                profiles.Add(key,runs);
+                    if (priority.IsEmpty || (uint)run.Material<priority.Length && priority[run.Material]>0) runs[count++]=run;
+                range=previous=Commit(buffer,count,previous);
+                profiles.Add(key,range);
             }
-            rays[i]=runs;
+            ranges[i]=range;
         }
-        return new(1,surface.Floor,rays);
+        return new(1,surface.Floor,ranges,buffer);
     }
 
     internal static SurveyVoxels? FromSurface(SurfaceColumn? column, int step, ReadOnlySpan<byte> priority)
@@ -242,6 +309,44 @@ internal sealed class SurveyVoxels(int step, int floor, Run[][] rays)
 
     // The versioned page is bounded before allocating ray arrays. Compression
     // and decoding run on terrain workers, outside rendering and packet handlers.
+    private sealed class VoxelReader(byte[] compressed) : IDisposable
+    {
+        private readonly BrotliStream stream=new(new MemoryStream(compressed,false),CompressionMode.Decompress);
+        private readonly byte[] buffer=ArrayPool<byte>.Shared.Rent(16384);
+        private int position,length;
+
+        private ReadOnlySpan<byte> Read(int count)
+        {
+            if (length-position<count)
+            {
+                int remaining=length-position;
+                buffer.AsSpan(position,remaining).CopyTo(buffer);
+                position=0;
+                length=remaining;
+                while (length<count)
+                {
+                    int read=stream.Read(buffer.AsSpan(length));
+                    if (read==0) throw new EndOfStreamException();
+                    length+=read;
+                }
+            }
+            var value=buffer.AsSpan(position,count);
+            position+=count;
+            return value;
+        }
+
+        public byte ReadByte()=>Read(1)[0];
+        public ushort ReadUInt16()=>BinaryPrimitives.ReadUInt16LittleEndian(Read(2));
+        public int ReadInt32()=>BinaryPrimitives.ReadInt32LittleEndian(Read(4));
+        public bool End=>position==length && stream.ReadByte()==-1;
+
+        public void Dispose()
+        {
+            try { stream.Dispose(); }
+            finally { ArrayPool<byte>.Shared.Return(buffer); }
+        }
+    }
+
     internal static byte[] Encode(SurveyVoxels?[] columns, int step)
     {
         if (step is not (1 or 2 or 4 or 8 or 16) || columns.Length != WorldSurvey.Count)
@@ -256,7 +361,7 @@ internal sealed class SurveyVoxels(int step, int floor, Run[][] rays)
             for (int i = 0; i < columns.Length; i++)
             {
                 if (columns[i] is not { } column) continue;
-                if (column.Step != step || column.Rays.Length != WorldSurvey.Rays(step))
+                if (column.Step != step || column.RayCount != WorldSurvey.Rays(step))
                     throw new InvalidDataException("Mismatched survey voxel resolution.");
                 writer.Write((ushort)i);
                 WriteColumn(writer, column);
@@ -270,10 +375,7 @@ internal sealed class SurveyVoxels(int step, int floor, Run[][] rays)
     {
         if (step is not (1 or 2 or 4 or 8 or 16) || bytes.Length > MaxPayload)
             throw new InvalidDataException("Invalid survey voxel page dimensions.");
-        using var input = new MemoryStream(bytes, false);
-        using var zip = new BrotliStream(input, CompressionMode.Decompress);
-        using var buffer = new BufferedStream(zip, 16384);
-        using var reader = new BinaryReader(buffer);
+        using var reader = new VoxelReader(bytes);
         if (reader.ReadByte() != 1 || reader.ReadByte() != step) throw new InvalidDataException("Unknown survey voxel format.");
         int count = reader.ReadUInt16(), total = 0;
         if (count > WorldSurvey.Count) throw new InvalidDataException("Too many survey columns.");
@@ -285,7 +387,7 @@ internal sealed class SurveyVoxels(int step, int floor, Run[][] rays)
                 throw new InvalidDataException("Invalid survey voxel column.");
             columns[index] = ReadColumn(reader, step, height, materials, ref total);
         }
-        if (buffer.ReadByte() != -1) throw new InvalidDataException("Trailing survey voxel data.");
+        if (!reader.End) throw new InvalidDataException("Trailing survey voxel data.");
         return columns;
     }
 
@@ -308,23 +410,42 @@ internal sealed class SurveyVoxels(int step, int floor, Run[][] rays)
     {
         if (step is not (1 or 2 or 4 or 8 or 16) || bytes.Length > MaxPayload)
             throw new InvalidDataException("Invalid cached survey column dimensions.");
-        using var input = new MemoryStream(bytes, false);
-        using var zip = new BrotliStream(input, CompressionMode.Decompress);
-        using var buffer = new BufferedStream(zip, 16384);
-        using var reader = new BinaryReader(buffer);
+        using var reader = new VoxelReader(bytes);
         if (reader.ReadByte() != 1 || reader.ReadByte() != step)
             throw new InvalidDataException("Unknown cached survey column format.");
         int total = 0;
         var column = ReadColumn(reader, step, ushort.MaxValue, 16777216, ref total);
-        if (buffer.ReadByte() != -1) throw new InvalidDataException("Trailing survey column data.");
+        if (!reader.End) throw new InvalidDataException("Trailing survey column data.");
         return column;
+    }
+
+    // An unchanged server reply already owns its decoded column. Compare the
+    // stored stream directly so merging it doesn't allocate a second copy.
+    internal static bool MatchesColumn(byte[] bytes, SurveyVoxels column)
+    {
+        if (bytes.Length>MaxPayload) return false;
+        try
+        {
+            using var reader=new VoxelReader(bytes);
+            if (reader.ReadByte()!=1 || reader.ReadByte()!=column.Step || reader.ReadUInt16()!=column.Floor) return false;
+            for (int i=0;i<column.RayCount;i++)
+            {
+                var ray=column.Ray(i);
+                if (reader.ReadUInt16()!=ray.Length) return false;
+                foreach (var run in ray)
+                    if (reader.ReadUInt16()!=run.Bottom || reader.ReadUInt16()!=run.Top || reader.ReadInt32()!=run.Material) return false;
+            }
+            return reader.End;
+        }
+        catch (Exception e) when (e is InvalidDataException or EndOfStreamException) { return false; }
     }
 
     private static void WriteColumn(BinaryWriter writer, SurveyVoxels column)
     {
         writer.Write(checked((ushort)column.Floor));
-        foreach (var ray in column.Rays)
+        for (int i=0;i<column.RayCount;i++)
         {
+            var ray=column.Ray(i);
             writer.Write(checked((ushort)ray.Length));
             foreach (var run in ray)
             {
@@ -335,28 +456,31 @@ internal sealed class SurveyVoxels(int step, int floor, Run[][] rays)
         }
     }
 
-    private static SurveyVoxels ReadColumn(BinaryReader reader, int step, int height, int materials, ref int total)
+    private static SurveyVoxels ReadColumn(VoxelReader reader, int step, int height, int materials, ref int total)
     {
         int floor = reader.ReadUInt16();
         if (floor > height) throw new InvalidDataException("Invalid survey voxel floor.");
-        var rays = new Run[WorldSurvey.Rays(step)][];
-        for (int r = 0; r < rays.Length; r++)
+        var ranges = new RayRange[WorldSurvey.Rays(step)];
+        var buffer=Buffer();
+        RayRange previousRange=default;
+        for (int r = 0; r < ranges.Length; r++)
         {
             int length = reader.ReadUInt16();
             total += length;
             if (length > height / step + 1 || total > 8 * 1024 * 1024)
                 throw new InvalidDataException("Too many survey voxel intervals.");
-            var runs = rays[r] = new Run[length];
+            var runs=buffer.GetSpan(length);
             int previous = floor;
             for (int j = 0; j < length; j++)
             {
                 int bottom = reader.ReadUInt16(), top = reader.ReadUInt16(), id = reader.ReadInt32();
                 if (bottom < previous || top <= bottom || top > height || id <= 0 || id >= materials)
                     throw new InvalidDataException("Invalid survey voxel interval.");
-                runs[j] = new(bottom, top, id);
+                runs[j]=new(bottom,top,id);
                 previous = top;
             }
+            ranges[r]=previousRange=Commit(buffer,length,previousRange);
         }
-        return new(step, floor, rays);
+        return new(step, floor, ranges, buffer);
     }
 }

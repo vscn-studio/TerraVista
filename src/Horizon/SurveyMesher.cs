@@ -6,15 +6,16 @@ namespace TerraVista;
 
 internal static class SurveyMesher
 {
-    private readonly record struct Profile(SurveyVoxels Column, Run[] Runs)
+    private readonly record struct Profile(SurveyVoxels Column, int Index)
     {
         public int Step => Column.Step;
+        public ReadOnlySpan<Run> Runs => Column.Ray(Index);
     }
     private readonly record struct Face(int Axis, int Plane, int Material, int Color, int SurfaceTop, int U0, int U1, int V0, int V1);
     [ThreadStatic] private static List<Face>? work;
 
     public static TileGeometry Build(SurveyCache survey, HorizonTile tile, int mapX, int mapZ,
-        VoxelModels models, bool pack, int stride = 16, int sampleStep = 16, HorizonView? view = null)
+        VoxelModels models, bool pack, int stride = 16, int sampleStep = 16, HorizonView? view = null, MeshData? buffer = null)
     {
         var faces = work ??= new List<Face>();
         var flatWater=new List<Face>();
@@ -35,12 +36,23 @@ internal static class SurveyMesher
             var page = Tile(p);
             int index = Index(p);
             SurveyVoxels? source = null;
-            for (int s = WorldSurvey.MinStep; s <= 16; s *= 2)
+            int preferred = Math.Min(16, Math.Max(WorldSurvey.MinStep, stride / 2));
+            if (view is { ProjectionScale: > 0 })
+            {
+                // The horizontal distance is a conservative lower bound until
+                // the column's actual height range has been decoded.
+                double distance = view.SurfaceDistance(p.X * 32, p.Z * 32, 32, 0, ushort.MaxValue);
+                preferred = WorldSurvey.MinStep;
+                while (preferred < 16 && view.ProjectedPixels(preferred * 2, distance) <= VoxelPixels) preferred *= 2;
+            }
+            for (int s = preferred; s >= WorldSurvey.MinStep; s /= 2)
             {
                 if (survey.ReadVoxel(p, s) is not { } candidate) continue;
                 source = candidate;
                 break;
             }
+            for (int s = preferred * 2; source == null && s <= 16; s *= 2)
+                source = survey.ReadVoxel(p, s);
             // Older servers and caches supply measured flat caps until a
             // voxel page arrives. Their unknown interiors remain air.
             if (source == null)
@@ -58,7 +70,7 @@ internal static class SurveyMesher
                         rays[r] = visible ? [new(Math.Max(0, top.Height - 1), top.Height, top.Block)] : [];
                         any |= visible;
                     }
-                    if (any) source = new(s, -1, rays);
+                    if (any) source = SurveyVoxels.FromProfiles(s, -1, rays);
                     break;
                 }
             }
@@ -88,7 +100,7 @@ internal static class SurveyMesher
         {
             if (Column(tile.X + x, tile.Z + z) is not { } column) return null;
             int step = column.Step, n = 32 / step;
-            return new(column, column.Rays[((z & 31) / step) * n + (x & 31) / step]);
+            return new(column, ((z & 31) / step) * n + (x & 31) / step);
         }
         bool Culls(int other, int material)
         {
@@ -105,11 +117,11 @@ internal static class SurveyMesher
             faces.Add(new(axis, plane, material, color, surfaceTop, u0, u1, v0, v1));
         }
 
-        var mesh = new MeshData(128,192,withUv:true,withRgba:true,withFlags:true);
+        var mesh = buffer?.Clear() ?? new MeshData(128,192,withUv:true,withRgba:true,withFlags:true);
         const int lightCell=16;
         int lightWidth=(width+lightCell-1)/lightCell;
         var relief=view==null ? null : new ushort[lightWidth*((depth+lightCell-1)/lightCell)];
-        System.Func<int,int,int> height=(x,z)=>At(x,z)?.Runs is {Length:>0} r ? r[^1].Top : 0;
+        System.Func<int,int,int> height=(x,z)=>At(x,z) is {} p && p.Runs is {Length:>0} r ? r[^1].Top : 0;
         using var rectangles = pack ? new GpuGeometry.Rectangles(tile, models) : null;
         for (int cz = 0; cz < depth; cz += 32)
         for (int cx = 0; cx < width; cx += 32)
@@ -164,7 +176,7 @@ internal static class SurveyMesher
                         if (other==null && view?.SurveyAssistance==true &&
                             (uint)(tile.X+ox)<mapX && (uint)(tile.Z+oz)<mapZ) break;
                         int next = other is { } adjacent ? Math.Min(end, (u & -adjacent.Step) + adjacent.Step) : end;
-                        var opposing = other?.Runs ?? [];
+                        ReadOnlySpan<Run> opposing = other is {} neighbor ? neighbor.Runs : [];
                         int first = 0;
                         for (int i=0;i<runs.Length;i++)
                         {
@@ -197,7 +209,11 @@ internal static class SurveyMesher
         var result = new TileGeometry(tile, mesh, low == int.MaxValue ? 0 : low, high,
             mesh.IndicesCount / 3 + 2 * (rectangles?.Count ?? 0), witness, witnessY, false,
             ColumnCoverage: mask, Lightweight: true, Survey: true);
-        return rectangles != null && result.SurfaceTriangles > 0 ? result with { Packed = rectangles.Finish(result), SourceMesh = null } : result;
+        return rectangles == null ? result : result with
+        {
+            Packed = result.SurfaceTriangles > 0 ? rectangles.Finish(result) : null,
+            SourceMesh = null
+        };
 
         void AddModels(int x,int z,Run run)
         {

@@ -126,7 +126,8 @@ internal sealed class SurveyCache(SqliteConnection db,SurfaceStore store,bool[]?
         public byte[]? Data;
         public SurveyVoxels?[]? Voxels;
         public bool Dirty, Legacy, HasColumns;
-        public long Bytes;
+        public long Bytes, VoxelBytes;
+        public int EvictionCursor;
         public readonly HashSet<int> Changed=[];
         public readonly HashSet<int> Loaded=[];
     }
@@ -134,8 +135,11 @@ internal sealed class SurveyCache(SqliteConnection db,SurfaceStore store,bool[]?
     private readonly Queue<(HorizonTile Tile,int Step)> order=new();
     private readonly HashSet<(HorizonTile Tile,int Step)> dirty=[];
     private readonly Dictionary<HorizonTile,bool> knownPages=[];
+    private readonly Dictionary<FarSurface,SurveyVoxels> measured=[];
+    private readonly Queue<FarSurface> measuredOrder=new();
+    private long measuredBytes;
     private long resident;
-    internal long ResidentBytes=>resident;
+    internal long ResidentBytes=>resident+measuredBytes;
     private readonly byte[] priorities=voxelPriorities ?? visible?.Select(v=>v ? (byte)3 : (byte)0).ToArray() ?? [];
 
     private Page Get(HorizonTile t,int step=16)
@@ -175,6 +179,7 @@ internal sealed class SurveyCache(SqliteConnection db,SurfaceStore store,bool[]?
             try
             {
                 page.Voxels=SurveyVoxels.Decode(voxels,step);
+                page.VoxelBytes=page.Voxels.Sum(v=>v?.ResidentBytes??0);
                 page.Legacy=true;
                 for (int i=0;i<page.Voxels.Length;i++) if (page.Voxels[i]!=null) page.Changed.Add(i);
                 page.Dirty=true; dirty.Add(key);
@@ -189,10 +194,44 @@ internal sealed class SurveyCache(SqliteConnection db,SurfaceStore store,bool[]?
 
     private void Measure(Page page)
     {
-        long size=(page.Data?.Length??0)+(page.Voxels?.Length??0)*8L+
-            (page.Voxels?.Sum(v=>v?.ResidentBytes??0)??0);
+        long size=(page.Data?.Length??0)+(page.Voxels?.Length??0)*8L+page.VoxelBytes;
         resident+=size-page.Bytes;
         page.Bytes=size;
+    }
+    private static void SetColumn(Page page,int index,SurveyVoxels? column)
+    {
+        page.VoxelBytes+=(column?.ResidentBytes??0)-(page.Voxels?[index]?.ResidentBytes??0);
+        if (column!=null || page.Voxels!=null) (page.Voxels??=new SurveyVoxels?[WorldSurvey.Count])[index]=column;
+    }
+
+    // A page can keep growing after Get has admitted it. Release decoded
+    // columns between mesh jobs, after persisting any overrides they contain.
+    public void Trim(long limit=64L<<20)
+    {
+        if (resident<=limit) return;
+        foreach (var key in order)
+        {
+            var page=pages[key];
+            if (page.VoxelBytes==0) continue;
+            Flush(key);
+            for (int scan=0;scan<WorldSurvey.Count && resident>limit;scan++)
+            {
+                int index=page.EvictionCursor;
+                page.EvictionCursor=(index+1)%WorldSurvey.Count;
+                if (page.Voxels?[index]==null) continue;
+                SetColumn(page,index,null);
+                page.Loaded.Remove(index);
+                Measure(page);
+            }
+            if (resident<=limit) return;
+        }
+        while (order.Count>1 && resident>limit)
+        {
+            var oldest=order.Dequeue();
+            Flush(oldest);
+            resident-=pages[oldest].Bytes;
+            pages.Remove(oldest);
+        }
     }
     private void Mark((HorizonTile Tile,int Step) key,Page p)
     {
@@ -205,18 +244,32 @@ internal sealed class SurveyCache(SqliteConnection db,SurfaceStore store,bool[]?
     private void LoadColumn(Page page,HorizonTile tile,int step,int index)
     {
         if (!page.Loaded.Add(index) || !page.HasColumns) return;
+        if (ReadColumnBlob(tile,step,index) is not {} blob) return;
+        try
+        {
+            SetColumn(page,index,blob.Length==0 ? null : SurveyVoxels.DecodeColumn(blob,step));
+        }
+        catch (Exception e) when (e is InvalidDataException or EndOfStreamException) { }
+        Measure(page);
+    }
+    private byte[]? ReadColumnBlob(HorizonTile tile,int step,int index)
+    {
         using var cmd=db.CreateCommand();
         cmd.Transaction=store.Transaction;
         cmd.CommandText="SELECT samples FROM surveycolumn WHERE x=$x AND z=$z AND step=$step AND c=$c";
         cmd.Parameters.AddWithValue("$x",tile.X); cmd.Parameters.AddWithValue("$z",tile.Z);
         cmd.Parameters.AddWithValue("$step",step); cmd.Parameters.AddWithValue("$c",index);
-        if (cmd.ExecuteScalar() is not byte[] blob) return;
-        try
-        {
-            (page.Voxels??=new SurveyVoxels?[WorldSurvey.Count])[index]=blob.Length==0 ? null : SurveyVoxels.DecodeColumn(blob,step);
-        }
-        catch (Exception e) when (e is InvalidDataException or EndOfStreamException) { }
-        Measure(page);
+        return cmd.ExecuteScalar() as byte[];
+    }
+    private bool ReplaceColumn(Page page,HorizonTile tile,int step,int index,SurveyVoxels? next)
+    {
+        var old=page.Voxels?[index];
+        bool same=next!=null ? next.SameAs(old) : old==null;
+        if (!page.Loaded.Contains(index) && page.HasColumns && ReadColumnBlob(tile,step,index) is {} blob)
+            same=blob.Length==0 ? next==null : next!=null && SurveyVoxels.MatchesColumn(blob,next);
+        SetColumn(page,index,next);
+        page.Loaded.Add(index);
+        return !same;
     }
     public SurveyVoxels? ReadVoxel(ColumnPos p,int step)
     {
@@ -226,8 +279,28 @@ internal sealed class SurveyCache(SqliteConnection db,SurfaceStore store,bool[]?
         LoadColumn(page,tile,step,index);
         return page.Voxels?[index];
     }
-    public SurveyVoxels? ReadMeasured(ColumnPos p)=>store.GetFar(p) is {AllProfilesMeasured:true} surface
-        ? SurveyVoxels.FromMeasured(surface,priorities) : null;
+    public SurveyVoxels? ReadMeasured(ColumnPos p)
+    {
+        if (store.GetFar(p) is not {AllProfilesMeasured:true} surface) return null;
+        // SurfaceStore replaces this immutable object when a column changes.
+        // Reuse its conversion across neighboring patches and LOD rebuilds.
+        if (measured.TryGetValue(surface,out var column)) return column;
+        column=SurveyVoxels.FromMeasured(surface,priorities);
+        long bytes=surface.Bytes+column.ResidentBytes;
+        while (measuredOrder.Count>0 && (measuredOrder.Count>=128 || measuredBytes+bytes>(8L<<20)))
+        {
+            var oldest=measuredOrder.Dequeue();
+            measuredBytes-=oldest.Bytes+measured[oldest].ResidentBytes;
+            measured.Remove(oldest);
+        }
+        if (bytes<=(8L<<20))
+        {
+            measuredOrder.Enqueue(surface);
+            measured.Add(surface,column);
+            measuredBytes+=bytes;
+        }
+        return column;
+    }
     public SurveyVoxels?[]? ReadVoxels(HorizonTile tile,int step=16)
     {
         var page=Get(tile,step);
@@ -279,7 +352,7 @@ internal sealed class SurveyCache(SqliteConnection db,SurfaceStore store,bool[]?
             int at=WorldSurvey.Index(p);
             if (voxel!=null ? !voxel.SameAs(page.Voxels?[at]) : page.Voxels?[at]!=null)
             {
-                (page.Voxels??=new SurveyVoxels?[WorldSurvey.Count])[at]=voxel;
+                SetColumn(page,at,voxel);
                 page.Changed.Add(at);
                 changed=true;
             }
@@ -306,10 +379,11 @@ internal sealed class SurveyCache(SqliteConnection db,SurfaceStore store,bool[]?
         for (int i=0;i<WorldSurvey.Count;i++)
         {
             if (!WorldSurvey.Has(reply.Checked!,i)) continue;
-            LoadColumn(page,t,step,i);
             var p=new ColumnPos(t.X/32+i%WorldSurvey.Columns,t.Z/32+i/WorldSurvey.Columns);
+            bool liveColumn=store.IsLive(p);
+            if (incoming==null || liveColumn) LoadColumn(page,t,step,i);
             void Changed() { changed=true; edits?.Add(p); }
-            if (store.IsLive(p))
+            if (liveColumn)
             {
                 if (store.Get(p,true) is {} live)
                 {
@@ -323,7 +397,7 @@ internal sealed class SurveyCache(SqliteConnection db,SurfaceStore store,bool[]?
                     var voxel=SurveyVoxels.FromSurface(live,step,priorities);
                     if (voxel!=null && !voxel.SameAs(page.Voxels?[i]))
                     {
-                        (page.Voxels??=new SurveyVoxels?[WorldSurvey.Count])[i]=voxel;
+                        SetColumn(page,i,voxel);
                         page.Changed.Add(i);
                         Changed();
                     }
@@ -332,19 +406,15 @@ internal sealed class SurveyCache(SqliteConnection db,SurfaceStore store,bool[]?
             }
             if (incoming!=null)
             {
-                var oldVoxel=page.Voxels?[i];
-                var next=incoming[i];
-                if (next!=null ? !next.SameAs(oldVoxel) : oldVoxel!=null)
+                if (ReplaceColumn(page,t,step,i,incoming[i]))
                 {
-                    (page.Voxels??=new SurveyVoxels?[WorldSurvey.Count])[i]=next;
-                    page.Loaded.Add(i);
                     page.Changed.Add(i);
                     Changed();
                 }
             }
             else if (reply.Voxels==null && reply.Samples==null && page.Voxels?[i]!=null)
             {
-                page.Voxels[i]=null;
+                SetColumn(page,i,null);
                 page.Changed.Add(i);
                 Changed();
             }
@@ -354,7 +424,7 @@ internal sealed class SurveyCache(SqliteConnection db,SurfaceStore store,bool[]?
             if (sample.SequenceEqual(old)) continue;
             sample.CopyTo(old); Changed();
         }
-        if (changed) Mark((t,step),page);
+        if (changed) Mark((t,step),page); else Measure(page);
         return changed;
     }
 

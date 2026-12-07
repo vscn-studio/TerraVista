@@ -555,28 +555,54 @@ internal static class HorizonChecks
             return builder.Finish();
         }
         var bridge=Column(4,(x,y,z)=>y<32?1:y>=64 && y<68 && z>=8 && z<24?1:0);
-        Require(bridge.Rays[3*8+3].Length==2 && bridge.Rays[3*8+3][0].Top==32 &&
-            bridge.Rays[3*8+3][1].Bottom==64,"bridge opening was filled by a height column");
+        Require(bridge.Ray(3*8+3).Length==2 && bridge.Ray(3*8+3)[0].Top==32 &&
+            bridge.Ray(3*8+3)[1].Bottom==64,"bridge opening was filled by a height column");
         var coarseBridge=bridge.Coarsen(8,priority);
-        Require(coarseBridge.Rays[1*4+1].Length==2 && coarseBridge.Rays[1*4+1][1].Bottom==64,
+        Require(coarseBridge.Ray(1*4+1).Length==2 && coarseBridge.Ray(1*4+1)[1].Bottom==64,
             "voxel pyramid filled a visible air interval");
         var branch=Column(2,(x,y,z)=>y<32?1:y>=64 && y<66 && x>=8 && x<10 && z>=8 && z<24?3:0);
-        Require(branch.Rays[4*16+4].Length==2 && branch.Rays[4*16+4][^1] is {Bottom:64,Top:66} &&
-            branch.Rays[4*16+5].Length==1,"two-block foliage expanded over its adjacent air gap");
+        Require(branch.Ray(4*16+4).Length==2 && branch.Ray(4*16+4)[^1] is {Bottom:64,Top:66} &&
+            branch.Ray(4*16+5).Length==1,"two-block foliage expanded over its adjacent air gap");
         var fineColumns=new SurveyVoxels?[WorldSurvey.Count]; fineColumns[0]=branch;
         Require(branch.SameAs(SurveyVoxels.Decode(SurveyVoxels.Encode(fineColumns,2),2)[0]),
             "two-block voxel detail was lost in transit");
         Require(branch.SameAs(SurveyVoxels.DecodeColumn(SurveyVoxels.EncodeColumn(branch),2)),
             "column cache changed voxel detail");
         var plane=Column(1,(x,y,z)=>y<64 ? 1 : 0);
+        Require(plane.ResidentBytes<16384,
+            "equal captured profiles retained repeated intervals");
+        var decodedPlane=SurveyVoxels.DecodeColumn(SurveyVoxels.EncodeColumn(plane),1);
+        Require(plane.SameAs(decodedPlane) && decodedPlane.ResidentBytes<16384,
+            "equal decoded profiles allocated repeated intervals");
         Require(SurveyVoxels.EncodeColumn(plane).Length<512,
             "repeated flat profiles were written as separate Brotli blocks");
+        var persistedPlane=SurveyVoxels.EncodeColumn(plane);
+        Require(SurveyVoxels.MatchesColumn(persistedPlane,plane),"flat cached voxel column failed comparison");
+        long beforeRepeatedMatch=GC.GetAllocatedBytesForCurrentThread();
+        Require(SurveyVoxels.MatchesColumn(persistedPlane,plane) &&
+            GC.GetAllocatedBytesForCurrentThread()-beforeRepeatedMatch<4096,
+            "comparing a cached voxel column allocated another read buffer");
         var clippedBuilder=new SurveyVoxels.Builder(16);
         clippedBuilder.Add(1,Enumerable.Repeat(1,8).ToArray());
-        Require(clippedBuilder.Finish(33,47).Rays.All(r=>r is [{Bottom:33,Top:47}]),
+        var clipped=clippedBuilder.Finish(33,47);
+        Require(Enumerable.Range(0,clipped.RayCount).All(i=>clipped.Ray(i) is [{Bottom:33,Top:47}]),
             "partial-height voxel capture exceeded the world or captured floor");
-        Require(clippedBuilder.Finish(33,47).Coarsen(32,priority).Rays.All(r=>r.Length>0),
+        var clippedCoarse=clipped.Coarsen(32,priority);
+        Require(Enumerable.Range(0,clippedCoarse.RayCount).All(i=>clippedCoarse.Ray(i).Length>0),
             "coarsening discarded a partially occupied top voxel");
+        var captured=clippedBuilder.Finish();
+        Require(captured.SameAs(clippedBuilder.Finish()) && Enumerable.Range(0,captured.RayCount)
+            .All(i=>captured.Ray(i) is [{Bottom:32,Top:64}]),
+            "finishing a clipped capture mutated the builder's original intervals");
+        clippedBuilder.Reset();
+        var reset=clippedBuilder.Finish();
+        Require(Enumerable.Range(0,reset.RayCount).All(i=>reset.Ray(i).Length==0),
+            "reset retained the previous column's intervals");
+        clippedBuilder.Add(0,Enumerable.Repeat(2,8).ToArray());
+        var reused=clippedBuilder.Finish();
+        Require(reused.Floor==0 && Enumerable.Range(0,reused.RayCount).All(i=>reused.Ray(i) is [{Bottom:0,Top:32,Material:2}]) &&
+            Enumerable.Range(0,captured.RayCount).All(i=>captured.Ray(i) is [{Bottom:32,Top:64,Material:1}]),
+            "reusing a capture builder changed a completed column or kept its floor");
         var columns=new SurveyVoxels?[WorldSurvey.Count]; columns[0]=bridge;
         var tile=new HorizonTile(0,0,1024);
         SurveyReply Reply(SurveyVoxels?[] value,int step=4)
@@ -587,9 +613,9 @@ internal static class HorizonChecks
             {
                 if (value[i] is not {} column) continue;
                 WorldSurvey.Mark(mask,i);
-                for (int r=0;r<column.Rays.Length;r++)
-                    if (column.Rays[r].Length>0) WorldSurvey.Write(top,i*column.Rays.Length+r,
-                        column.Rays[r][^1].Top,column.Rays[r][^1].Material);
+                for (int r=0;r<column.RayCount;r++)
+                    if (column.Ray(r).Length>0) WorldSurvey.Write(top,i*column.RayCount+r,
+                        column.Ray(r)[^1].Top,column.Ray(r)[^1].Material);
             }
             return new(){Samples=top,Checked=mask,Step=step,Voxels=SurveyVoxels.Encode(value,step)};
         }
@@ -612,7 +638,14 @@ internal static class HorizonChecks
                 detail.xyz[q*12+1]==65),"single-block foliage lost its air gap or underside");
             Require(!Enumerable.Range(0,detail.VerticesCount/4).Any(q=>detail.Uv[q*8+1]==2 &&
                 detail.xyz[q*12]==256 && detail.xyz[q*12+1]<32),"adjacent render patches retained internal faces");
-            CheckPacking(patch,SurveyMesher.Build(exactStore.Survey,new(0,0,256),2048,2048,models,true,1,1).Packed!);
+            var scratch=new MeshData(128,192,withUv:true,withRgba:true,withFlags:true);
+            var packedPatch=SurveyMesher.Build(exactStore.Survey,new(0,0,256),2048,2048,models,true,1,1,buffer:scratch);
+            var records=packedPatch.Packed!.Geometry.ToArray();
+            CheckPacking(patch,packedPatch.Packed);
+            var emptyPatch=SurveyMesher.Build(exactStore.Survey,new(1024,1024,256),2048,2048,models,true,1,1,buffer:scratch);
+            Require(packedPatch.SourceMesh==null && emptyPatch.SourceMesh==null && emptyPatch.SurfaceTriangles==0 &&
+                records.AsSpan().SequenceEqual(packedPatch.Packed.Geometry),
+                "reusing a survey buffer retained mutable mesh data or changed completed GPU records");
             var patchMask=new byte[64]; patchMask[63]=1;
             Require(HorizonOwnership.CanHandOff(new(224,224,32),null,null,patchMask,null) &&
                 !HorizonOwnership.CanHandOff(new(192,224,32),null,null,patchMask,null),
@@ -698,7 +731,7 @@ internal static class HorizonChecks
                 int height=64+((x/4+z/4)%5)*4;
                 rays[r]=[new(0,height,1)];
             }
-            columns[c]=new(4,0,rays);
+            columns[c]=SurveyVoxels.FromProfiles(4,0,rays);
         }
         store.Survey.Merge(Reply(columns));
         HorizonView Camera(int x,int z,int projection,int height=160)=>
@@ -730,6 +763,79 @@ internal static class HorizonChecks
             Require(restored.Survey.ReadVoxels(tile,4)![0]!.MaxY==32,"saved voxel reply overwrote a live edit");
         }
         finally { File.Delete(path); }
+
+        // Read the stored level whose projected voxels are sufficient. A far
+        // patch must not decode the dense native column before coarsening it.
+        try
+        {
+            var native=Column(1,(x,y,z)=>y<32 && (y&1)==0 ? ((x+z)&1)==0 ? 1 : 3 : 0);
+            var persisted=SurveyVoxels.EncodeColumn(native);
+            Require(SurveyVoxels.MatchesColumn(persisted,native),"stored voxel stream differed from the matching reply");
+            long beforeMatch=GC.GetAllocatedBytesForCurrentThread();
+            Require(SurveyVoxels.MatchesColumn(persisted,native) &&
+                GC.GetAllocatedBytesForCurrentThread()-beforeMatch<native.ResidentBytes/2,
+                "unchanged voxel reply allocated a second decoded column");
+            Require(!SurveyVoxels.MatchesColumn(persisted,native.Coarsen(16,priority)) &&
+                !SurveyVoxels.MatchesColumn(persisted[..(persisted.Length/2)],native),
+                "stored voxel comparison accepted a different level or truncated data");
+            using (var saved=new SurfaceStore(path,voxelPriorities:priority))
+            {
+                foreach (int step in new[]{1,16})
+                {
+                    var values=new SurveyVoxels?[WorldSurvey.Count];
+                    values[0]=native.Coarsen(step,priority);
+                    var cached=Reply(values,step); cached.Samples=null;
+                    saved.Survey.Merge(cached);
+                }
+                saved.Survey.Trim(16*1024);
+                Require(saved.Survey.ResidentBytes<=16*1024 && native.SameAs(saved.Survey.ReadVoxel(new(0,0),1)),
+                    "trimming a growing voxel page exceeded its limit or lost a pending column override");
+            }
+            using (var matching=new SurfaceStore(path,voxelPriorities:priority))
+            {
+                var values=new SurveyVoxels?[WorldSurvey.Count]; values[0]=native;
+                var identical=Reply(values,1); identical.Samples=null;
+                var edits=new HashSet<ColumnPos>();
+                long beforeMerge=GC.GetAllocatedBytesForCurrentThread();
+                bool changed=matching.Survey.Merge(identical,edits);
+                long allocated=GC.GetAllocatedBytesForCurrentThread()-beforeMerge;
+                Require(!changed && edits.Count==0 && native.SameAs(matching.Survey.ReadVoxel(new(0,0),1)),
+                    "identical persisted reply lost voxels or triggered a mesh rebuild");
+                Require(allocated<native.ResidentBytes*2,
+                    "merging a persisted reply decoded both the old and incoming column");
+            }
+            using var restored=new SurfaceStore(path,voxelPriorities:priority);
+            var far=SurveyMesher.Build(restored.Survey,new(0,0,32),32,32,models,false,
+                view:Camera(14000,14000,1536));
+            Require(far.SurfaceTriangles>0 && restored.Survey.ResidentBytes<native.ResidentBytes/4,
+                "distant LOD decoded the dense native column instead of the cached coarse level");
+            var close=SurveyMesher.Build(restored.Survey,new(0,0,32),32,32,models,false,
+                view:Camera(16,16,1536,16));
+            Require(close.SurfaceTriangles>far.SurfaceTriangles && native.SameAs(restored.Survey.ReadVoxel(new(0,0),1)),
+                "screen-space refinement failed to restore the exact saved voxels");
+        }
+        finally { File.Delete(path); }
+
+        using (var measured=new SurfaceStore(null,voxelPriorities:priority))
+        {
+            SurfaceColumn Measured(int height)
+            {
+                var col=Flat(SurfaceSource.Observed,height,1);
+                col.Volume=new(0,[VoxelVolume.Section.Pack(Enumerable.Repeat(1,32768).ToArray())]);
+                return col;
+            }
+            measured.Put(new(0,0),Measured(32));
+            var original=measured.Survey.ReadMeasured(new(0,0));
+            Require(original!=null && ReferenceEquals(original,measured.Survey.ReadMeasured(new(0,0))),
+                "unchanged measured terrain repeated its voxel conversion");
+            var changed=Measured(16);
+            var empty=new int[32768]; Array.Fill(empty,1,0,16*1024);
+            changed.Volume=new(0,[VoxelVolume.Section.Pack(empty)]);
+            measured.Put(new(0,0),changed);
+            var updated=measured.Survey.ReadMeasured(new(0,0));
+            Require(updated is {MaxY:16} && !ReferenceEquals(original,updated) && original!.MaxY==32,
+                "measured voxel cache kept a stale column after a live edit");
+        }
 
         // A column override, including an explicit empty value, supersedes a
         // legacy page while the remaining columns migrate in the same flush.
@@ -772,7 +878,7 @@ internal static class HorizonChecks
                 var rays=new FarSurface.Run[256][];
                 for (int r=0;r<rays.Length;r++)
                     rays[r]=Enumerable.Range(0,96).Select(y=>new FarSurface.Run(y*2,y*2+2,randomCache.Next(1,8388608))).ToArray();
-                dense[c]=new(2,0,rays);
+                dense[c]=SurveyVoxels.FromProfiles(2,0,rays);
             }
             using (var saved=new SurfaceStore(path))
             {
@@ -1064,6 +1170,8 @@ internal static class HorizonChecks
         var packed=GpuGeometry.Pack(first,models);
         var direct=SurfaceMesher.Build(store,tile,tile.X+32,32,View(960),models,buffer,packFar:true);
         var actual=direct.Packed!;
+        Require(actual.Clusters.Any(c=>c.FirstRecord>=0) && actual.Clusters.Any(c=>c.FirstRecord<0),
+            "mixed packing fixture did not exercise both rectangle and native-model records");
         var expectedFaces=Unpack(packed);
         var actualFaces=Unpack(actual);
         Require(direct.SourceMesh==null && direct.SurfaceTriangles==first.SurfaceTriangles &&

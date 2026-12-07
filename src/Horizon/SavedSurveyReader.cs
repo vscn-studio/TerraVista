@@ -41,6 +41,7 @@ internal sealed class SavedSurveyReader : IDisposable
         using var db=new SqliteConnection(new SqliteConnectionStringBuilder {DataSource=path,Mode=SqliteOpenMode.ReadOnly,
             Pooling=false,DefaultTimeout=1}.ToString());
         var pool=new ChunkDataPool(32,world){CacheSize=64};
+        var builders=Enumerable.Range(0,5).Select(_=>new SurveyVoxels.Builder?[WorldSurvey.Columns]).ToArray();
         bool reported=false;
         try
         {
@@ -54,7 +55,8 @@ internal sealed class SavedSurveyReader : IDisposable
                     if (db.State!=System.Data.ConnectionState.Open) db.Open();
                     using var tx=db.BeginTransaction(deferred:true);
                     byte[] absent=(byte[])job.Allowed.Clone();
-                    reply.Samples=ReadPage(db,tx,pool,r.X/32,r.Z/32,job.Allowed,absent,r.Step,r.IncludeVoxels,out var voxels);
+                    reply.Samples=ReadPage(db,tx,pool,r.X/32,r.Z/32,job.Allowed,absent,r.Step,r.IncludeVoxels,
+                        builders[BitOperations.Log2((uint)r.Step)],out var voxels);
                     reply.Voxels=voxels;
                     reply.Checked=job.Allowed;
                     if (absent.AsSpan().ContainsAnyExcept((byte)0)) reply.Missing=absent;
@@ -71,14 +73,14 @@ internal sealed class SavedSurveyReader : IDisposable
     }
 
     private byte[]? ReadPage(SqliteConnection db,SqliteTransaction tx,ChunkDataPool pool,int cx,int cz,byte[] allowed,byte[] absent,int step,
-        bool includeVoxels,out byte[]? voxels)
+        bool includeVoxels,SurveyVoxels.Builder?[] rowBuilders,out byte[]? voxels)
     {
         using var maps=Range("SELECT position FROM mapchunk WHERE position BETWEEN $a AND $b");
         using var sections=Range("SELECT position,data FROM chunk WHERE position BETWEEN $a AND $b");
         byte[]? samples=null;
         voxels=null;
         var columns=includeVoxels ? new SurveyVoxels?[WorldSurvey.Count] : null;
-        var builders=includeVoxels ? new SurveyVoxels.Builder?[WorldSurvey.Columns] : null;
+        var builders=includeVoxels ? rowBuilders : null;
         var rays=new ulong[WorldSurvey.Columns];
         int columnBytes=WorldSurvey.ColumnSize(step), rayCount=WorldSurvey.Rays(step);
         for (int z=0;z<WorldSurvey.Columns && !jobs.IsAddingCompleted;z++)
@@ -95,10 +97,15 @@ internal sealed class SavedSurveyReader : IDisposable
                     if (WorldSurvey.Has(allowed,row+x))
                     {
                         remaining|=1u<<x; rays[x]=rayCount>=64 ? ulong.MaxValue : (1UL<<rayCount)-1;
-                        if (builders!=null) builders[x]=new(step);
+                        if (builders!=null)
+                        {
+                            if (builders[x]?.Step!=step) builders[x]=new(step);
+                            else builders[x]!.Reset();
+                        }
                     }
                 }
             if (remaining==0) continue;
+            uint present=remaining;
             if (!includeVoxels) samples??=new byte[WorldSurvey.PageSize(step)];
             for (int cy=(height-1)/32;cy>=0 && remaining!=0;cy--)
             {
@@ -128,11 +135,10 @@ internal sealed class SavedSurveyReader : IDisposable
             if (columns!=null)
                 for (int x=0;x<WorldSurvey.Columns;x++)
                 {
-                    if (WorldSurvey.Has(allowed,row+x) && builders![x]!=null)
+                    if ((present&(1u<<x))!=0 && WorldSurvey.Has(allowed,row+x) && builders![x]!=null)
                     {
                         columns[row+x]=builders[x]!.Finish(maximum:height);
                     }
-                    builders![x]=null;
                 }
         }
         if (columns!=null && Array.Exists(columns,c=>c!=null)) voxels=SurveyVoxels.Encode(columns,step);

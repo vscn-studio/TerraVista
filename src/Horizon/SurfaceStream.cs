@@ -496,18 +496,25 @@ internal sealed class SurfaceStream : IDisposable
             }
             for (int scan=0;scan<24 && meshes.Count<2;scan++)
             {
-                var nextQueue=(surveyUpdateTurn && surveyUpdates.Count>0 || surveyQueue.Count==0) ? surveyUpdates : surveyQueue;
+                bool canRefine=!UnderFramePressure || now>=nextRefinement;
+                var nextQueue=canRefine && (surveyUpdateTurn && surveyUpdates.Count>0 || surveyQueue.Count==0) ? surveyUpdates : surveyQueue;
                 if (!nextQueue.TryDequeue(out var pageTile,out _)) break;
                 surveyUpdateTurn=nextQueue==surveyQueue;
                 surveyDirty.Remove(pageTile);
                 if (view==null || view.Overview || !view.Resident.Contains(pageTile) || view.SurveyTile(ColumnPos.At(pageTile.X,pageTile.Z))!=pageTile) continue;
                 if (!store.Survey.HasPage(WorldSurvey.Tile(ColumnPos.At(pageTile.X,pageTile.Z))) && !surveyDrawn.Contains(pageTile)) continue;
-                var mesh=SurveyMesher.Build(store.Survey,pageTile,mapX,mapZ,models,PackGpuMeshes,view.SurveyStride(pageTile),view.SurveyResolution(pageTile),view);
+                // Share the refinement allowance with detailed meshes while the
+                // render thread is under pressure. First coverage still proceeds.
+                if (surveyDrawn.Contains(pageTile)) nextRefinement=now+250;
+                bool pack=PackGpuMeshes;
+                var buffer=pack ? buildBuffer??=new MeshData(128,192,withUv:true,withRgba:true,withFlags:true) : null;
+                var mesh=SurveyMesher.Build(store.Survey,pageTile,mapX,mapZ,models,pack,view.SurveyStride(pageTile),view.SurveyResolution(pageTile),view,buffer);
+                if (buffer?.SizeInBytes()>(64<<20)) buildBuffer=null;
                 if (mesh.SurfaceTriangles>0)
                 {
                     surveyDrawn.Add(pageTile);
                     surveyQuality[pageTile]=(view.ProjectedPixels(1,view.SurfaceDistance(pageTile.X,pageTile.Z,pageTile.Size,mesh.MinY,mesh.MaxY)),mesh.MinY,mesh.MaxY);
-                    if (!PackGpuMeshes) mesh=mesh with {DrawData=TileDrawData.Prepare(mesh.Mesh,models)};
+                    if (!pack) mesh=mesh with {DrawData=TileDrawData.Prepare(mesh.Mesh,models)};
                 }
                 else
                 {
@@ -560,6 +567,7 @@ internal sealed class SurfaceStream : IDisposable
                 }
             }
             if (Map.ProcessNext(store)) worked = true;
+            store.Survey.Trim();
             Volatile.Write(ref restored, store.Restored); Volatile.Write(ref writes, store.Writes);
             Interlocked.Exchange(ref cacheBytes,store.CachedBytes+store.Survey.ResidentBytes);
             if (!worked) wake.WaitOne(12);

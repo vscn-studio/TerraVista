@@ -146,7 +146,7 @@ internal static class NativeSaveChecks
                         }
                         for (int rz=0;rz<n;rz++) for (int rx=0;rx<n;rx++)
                         {
-                            var ray=volume.Rays[rz*n+rx];
+                            var ray=volume.Ray(rz*n+rx);
                             int at=0;
                             for (int ry=0;ry<n;ry++)
                             {
