@@ -90,6 +90,9 @@ internal static class SurveyMesher
                     while (target < 32 && view.ProjectedPixels(target * 2, distance) <= VoxelPixels) target *= 2;
                 }
                 else target = Math.Max(target, Math.Min(32, Math.Max(WorldSurvey.MinStep, stride / 2)));
+                // Distant projection may accept fewer samples, but it must not
+                // replace measured block contours with cubes wider than 16 blocks.
+                target = Math.Min(target, 16);
                 source = source.Coarsen(target, priorities);
             }
             columns.Add(p, source);

@@ -447,11 +447,26 @@ internal static class HorizonChecks
     {
         var view=new HorizonView(16,16,36864,128,0,1,25000,25000,true,36864,surveyAssistance:true);
         var turn=new HorizonView(16,16,36864,128,1,0,25000,25000,true,36864,previous:view,surveyAssistance:true);
-        Require(view.SurveyPages==turn.SurveyPages && view.BuildOrder==turn.BuildOrder && view.SurveyPages.Length==625 &&
-            view.SurveyPages.Contains(WorldSurvey.Tile(new(780,780))) && view.BuildOrder.All(view.Refines),
-            "rotation dropped an edge page or restarted whole-world refinement");
+        Require(view.SurveyPages==turn.SurveyPages && view.Selected==turn.Selected && view.BuildOrder!=turn.BuildOrder &&
+            view.SurveyPages.Length==625 && view.SurveyPages.Contains(WorldSurvey.Tile(new(780,780))) &&
+            view.BuildOrder.All(view.Refines) && turn.BuildOrder.All(turn.Refines),
+            "rotation dropped an edge page or failed to reprioritize whole-world refinement");
         Require(new HorizonView(16,16,256,128,0,1,25000,25000,true,256,surveyAssistance:true).SurveyPages.Length==1 &&
             !WorldSurvey.InRange(20,0,16,16,256),"explicit range did not bound the survey");
+
+        var fullWorldConfig=new TerraVistaConfig { HorizonDistanceBlocks=256,FullWorldLoad=true };
+        int edgeRadius=fullWorldConfig.RenderRadius(16,16,25000,25000);
+        int centerRadius=fullWorldConfig.RenderRadius(12500,12500,25000,25000);
+        var fullWorld=new HorizonView(16,16,edgeRadius,128,0,1,25000,25000,true,36864,surveyAssistance:true,fullWorldLoad:true);
+        var overview=new HorizonView(16,16,edgeRadius,128,0,1,25000,25000,true,36864,overview:true,
+            surveyAssistance:true,fullWorldLoad:true);
+        Require(edgeRadius>centerRadius && fullWorld.SurveyPages.Length==625 &&
+            fullWorld.Resident.Contains(WorldSurvey.Tile(new(779,779))) && overview.SurveyAssistance &&
+            overview.SurveyPages.Length==625 && fullWorld.RequestRadius>=edgeRadius,
+            "full-world survey did not cover map corners in normal and overview views");
+        Require(new TerraVistaConfig { HorizonDistanceBlocks=256 }.RenderRadius(16,16,25000,25000)==256,
+            "full-world radius changed while the option was disabled");
+
         var models=new VoxelModels([new(true,false,false,false,false,0),new(false,false,true,false,false,0x775533),
             new(false,false,false,false,false,0x416e88,LiquidInset:0.125f,Water:true)],[]);
         using var store=new SurfaceStore(null);
@@ -560,6 +575,16 @@ internal static class HorizonChecks
         var coarseBridge=bridge.Coarsen(8,priority);
         Require(coarseBridge.Ray(1*4+1).Length==2 && coarseBridge.Ray(1*4+1)[1].Bottom==64,
             "voxel pyramid filled a visible air interval");
+
+        var narrowRidge=Column(1,(x,y,z)=>y<32 || y==32 && x==8 && z==8 ? 1 : 0);
+        using (var ridgeStore=new SurfaceStore(null,voxelPriorities:priority))
+        {
+            var ridgeColumns=new SurveyVoxels?[WorldSurvey.Count]; ridgeColumns[0]=narrowRidge;
+            ridgeStore.Survey.Merge(Reply(ridgeColumns,1));
+            var coarseRidge=SurveyMesher.Build(ridgeStore.Survey,new(0,0,32),32,32,models,false,128,16);
+            Require(coarseRidge.MaxY==48,
+                "distant meshing merged a sampled ridge beyond its requested 16-block silhouette level");
+        }
         var branch=Column(2,(x,y,z)=>y<32?1:y>=64 && y<66 && x>=8 && x<10 && z>=8 && z<24?3:0);
         Require(branch.Ray(4*16+4).Length==2 && branch.Ray(4*16+4)[^1] is {Bottom:64,Top:66} &&
             branch.Ray(4*16+5).Length==1,"two-block foliage expanded over its adjacent air gap");
@@ -740,7 +765,7 @@ internal static class HorizonChecks
         var distant=Build(view:Camera(14000,14000,1536));
         var zoomed=Build(view:Camera(14000,14000,6144));
         Require(near.SurfaceTriangles>distant.SurfaceTriangles && zoomed.SurfaceTriangles>distant.SurfaceTriangles,
-            "voxel LOD ignored distance or projected screen size");
+            $"voxel LOD ignored distance or projected screen size ({near.SurfaceTriangles}, {distant.SurfaceTriangles}, {zoomed.SurfaceTriangles})");
         Require(Build(view:Camera(512,512,1536,20000)).SurfaceTriangles<near.SurfaceTriangles,
             "voxel LOD ignored vertical distance");
         CheckPacking(distant,Build(true,Camera(14000,14000,1536)).Packed!);
@@ -948,8 +973,8 @@ internal static class HorizonChecks
         Require(!broad.Refines(tile) && zoom.Refines(tile) && zoom.NeedsVolume(ColumnPos.At(tile.X,tile.Z)),
             "projected block size failed to extend detailed models beyond the native view boundary");
         Require(broad.Selected!=zoom.Selected && broad.SurveyPages!=zoom.SurveyPages &&
-            zoom.Selected==turn.Selected && zoom.BuildOrder==turn.BuildOrder,
-            "zoom reused an obsolete LOD selection or rotation rebuilt terrain");
+            zoom.Selected==turn.Selected && zoom.BuildOrder!=turn.BuildOrder,
+            "zoom reused an obsolete LOD selection or rotation failed to reprioritize terrain");
         int nearbyStep=zoom.StepAt(4608,4096,64),farStep=zoom.StepAt(8192,4096,64);
         Require(nearbyStep<farStep && nearbyStep<=broad.StepAt(4608,4096,64),
             "terrain tiles failed to follow screen-space cell size");

@@ -109,6 +109,7 @@ public sealed class SettingsProbe : ModSystem
         Tab(0);
         string initial = File.ReadAllText(Config("terravista")), initialServer = File.ReadAllText(Config("terravista-server"));
         Check(Window.GetSlider("distance").GetValue() == 511 && Window.GetSlider("preload").GetValue() == 127, "Legacy distances");
+        Check(Window.GetSwitch("full-world").On == false, "Full-world loading default");
         Press("distance", GlKeys.Right);
         Tab(1);
         Check(Window.GetSwitch("texture-enabled").On && Window.GetSwitch("texture-cache").On &&
@@ -132,7 +133,7 @@ public sealed class SettingsProbe : ModSystem
         Check(initial == File.ReadAllText(Config("terravista")) && initialServer == File.ReadAllText(Config("terravista-server")), "Cancel wrote settings");
         Log("Cross-tab drafts, legacy values, disabled assistance and Cancel passed.");
 
-        V(); Press("distance", GlKeys.Right); Press("preload", GlKeys.Right); Tab(1);
+        V(); Press("distance", GlKeys.Right); Press("preload", GlKeys.Right); Press("full-world"); Tab(1);
         for (int i=0;i<5;i++) Press("texture-max", GlKeys.Down);
         Press("texture-min", GlKeys.Down);
         Press("texture-distance"); Press("texture-mipmaps");
@@ -152,6 +153,7 @@ public sealed class SettingsProbe : ModSystem
         var client = Json("terravista");
         var texture = client["TextureOptimization"]!;
         Check((int)client["HorizonDistanceBlocks"]! == 512 && (int)client["PreloadDistanceBlocks"]! == 128 &&
+            (bool)client["FullWorldLoad"]! &&
             (bool)texture["Enabled"]! && (bool)texture["CacheProcessedTextures"]! && !(bool)texture["GenerateMipmaps"]! &&
             !(bool)texture["DistanceBasedScaling"]! && (int)texture["MaxTextureResolution"]! == 16 && (int)texture["MinTextureResolution"]! == 2, "Client JSON");
         while (!(bool)Json("terravista-server")["EnableWorldgenAssistance"]!) yield return 0;

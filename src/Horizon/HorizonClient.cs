@@ -25,6 +25,7 @@ internal sealed class HorizonClient : IDisposable
     private HorizonTile[] surveyDetails=[];
     private int detailSurveyCursor;
     private int surveyCursor,surveyRadius,surveyX,surveyZ;
+    private int surveyHeading=int.MinValue,surveyPitch=int.MinValue;
     private long nextSurveyRefresh;
     private long detailAfter;
     private long nextBackground;
@@ -64,7 +65,7 @@ internal sealed class HorizonClient : IDisposable
         api.Event.ReloadTextures += AtlasChanged;
         api.Event.ChunkDirty += ChunkDirty;
         api.Event.BlockChanged += BlockChanged;
-        tick = api.Event.RegisterGameTickListener(Tick, 80);
+        tick = api.Event.RegisterGameTickListener(Tick, 33);
         captureTick=api.Event.RegisterGameTickListener(Capture,16);
     }
 
@@ -267,21 +268,33 @@ internal sealed class HorizonClient : IDisposable
             surveyed.Clear(); surveyPartial.Clear(); surveyAttempted.Clear(); surveyDetailDone.Clear();
             surveyCursor=detailSurveyCursor=0; nextSurveyRefresh=now+120000;
         }
-        if (surveyPlan!=plan.SurveyPages || surveyRadius!=radius)
+        bool changedPlan=surveyPlan!=plan.SurveyPages || surveyRadius!=radius || surveyX!=plan.CenterX || surveyZ!=plan.CenterZ;
+        bool changedDirection=surveyHeading!=plan.Heading || surveyPitch!=plan.Pitch;
+        if (changedPlan)
         {
             if (surveyRadius!=radius || surveyX!=plan.CenterX || surveyZ!=plan.CenterZ) surveyPartial.Clear();
             surveyPlan=plan.SurveyPages; surveyCursor=0; surveyRadius=radius; surveyX=plan.CenterX; surveyZ=plan.CenterZ;
-            surveyDetails=surveyPlan.Where(t=>plan.SurveyResolution(t)<16).OrderBy(t=>t.DistanceSquared(plan.CenterX,plan.CenterZ)).ToArray();
+            surveyDetails=surveyPlan.Where(t=>plan.SurveyResolution(t)<16)
+                .OrderBy(t=>plan.Priority(t.X+t.Size/2,t.Z+t.Size/2)).ToArray();
             detailSurveyCursor=0; surveyDetailDone.Clear();
         }
+        else if (changedDirection)
+        {
+            surveyDetails=surveyPlan!.Where(t=>plan.SurveyResolution(t)<16)
+                .OrderBy(t=>plan.Priority(t.X+t.Size/2,t.Z+t.Size/2)).ToArray();
+            detailSurveyCursor=0;
+        }
+        surveyHeading=plan.Heading;
+        surveyPitch=plan.Pitch;
+        var pages=surveyPlan!;
         foreach (var (t,job) in surveyPending)
             if (now-job.Sent>30000) { surveyPending.Remove(t); surveyCursor=0; }
         // Broad coverage and fine column batches share four bounded server slots.
         // Finish nearby pages before spending fine reads on smaller projections.
         int slots=2;
-        for (int scan=0;scan<48 && surveyPending.Count(j=>j.Key.Step==16)<slots && surveyCursor<surveyPlan.Length;scan++)
+        for (int scan=0;scan<48 && surveyPending.Count(j=>j.Key.Step==16)<slots && surveyCursor<pages.Length;scan++)
         {
-            var t=surveyPlan[surveyCursor++];
+            var t=pages[surveyCursor++];
             var key=(t,16);
             if (surveyed.Contains(key) || surveyPartial.Contains(key) || surveyPending.ContainsKey(key) ||
                 t.DistanceSquared(plan.CenterX,plan.CenterZ,16)>(double)radius*radius) continue;
@@ -324,7 +337,7 @@ internal sealed class HorizonClient : IDisposable
         int native = Math.Max(32, w.LastApprovedViewDistance > 0 ? Math.Min(w.DesiredViewDistance, w.LastApprovedViewDistance) : w.DesiredViewDistance);
         renderer.Native = native; renderer.Distance = config.HorizonDistanceBlocks;
         bool assist = config.UseServerAssistance && channel?.Connected == true;
-        bool surveyAssist=assist && surveyChannel?.Connected==true && !overview;
+        bool surveyAssist=assist && surveyChannel?.Connected==true && (!overview || config.FullWorldLoad);
         var cam = player.CameraPos;
         var b = api.World.BlockAccessor;
         var cameraColumn=b.GetMapChunk((int)cam.X>>5,(int)cam.Z>>5);
@@ -336,17 +349,14 @@ internal sealed class HorizonClient : IDisposable
         int heading=forwardX*forwardX+forwardZ*forwardZ < 0.001 ? previous?.Heading ?? 0 :
             ((int)Math.Round(Math.Atan2(forwardX,forwardZ)*16/Math.PI)+32)%32;
         int pitch=(int)Math.Round(Math.Asin(Math.Clamp(-cameraMatrix[6],-1,1))*32/Math.PI);
-        // The entire local refinement band already runs in every direction.
-        // Retain its initial gaze until movement or a range change requires a new plan.
         int cx=((int)cam.X & -32)+16,cz=((int)cam.Z & -32)+16;
-        if (surveyAssist && config.HorizonDistanceBlocks>=HorizonView.RefinementRange(native) &&
-            previous is {SurveyAssistance:true} old && old.X==cx && old.Z==cz && old.Radius==config.HorizonDistanceBlocks)
-        { heading=old.Heading; pitch=old.Pitch; }
+        int renderRadius=config.RenderRadius(cx,cz,b.MapSizeX,b.MapSizeZ);
+        renderer.Distance=renderRadius;
         var view = new ViewRequest(cx,cz,
-            config.HorizonDistanceBlocks, native, heading, assist, serverLimit,MathF.Sqrt(game.frustumCuller.lod0BiasSq),
+            renderRadius, native, heading, assist, serverLimit,MathF.Sqrt(game.frustumCuller.lod0BiasSq),
             Math.Max(0,((int)cam.Y-b.MapSizeY)&-128),overview,pitch,Math.Max(0,((int)cam.Y-ground)&-32),
             config.PreloadDistanceBlocks,(float)Math.Sqrt(game.frustumCuller.lod2BiasSq),renderer.ProjectionScale,
-            surveyAssist,((int)cam.Y & -32)+16);
+            surveyAssist,((int)cam.Y & -32)+16,config.FullWorldLoad);
         if (view != previous)
         {
             if (surveyAssist && (previous is not {} oldView || Math.Abs((long)oldView.X-cx)>native+128 ||
@@ -356,16 +366,17 @@ internal sealed class HorizonClient : IDisposable
         }
         if (!assist || channel == null) return;
         long now = Environment.TickCount64;
-        int requestRadius=Math.Min(serverLimit,overview ? (int)Math.Ceiling(view.Radius*Math.Sqrt(2)) : view.Radius+view.Preload);
-        double radius=requestRadius+32;
+        int requestRadius=Math.Min(serverLimit,overview && !config.FullWorldLoad
+            ? (int)Math.Ceiling(view.Radius*Math.Sqrt(2)) : view.Radius+view.Preload);
+        double requestRange=requestRadius+32;
         foreach (var pair in awaiting)
         {
             double dx=cam.X-(pair.Key.X*32+16),dz=cam.Z-(pair.Key.Z*32+16);
-            if (now-pair.Value>HorizonView.ColumnTimeout || dx*dx+dz*dz>radius*radius) awaiting.Remove(pair.Key);
+            if (now-pair.Value>HorizonView.ColumnTimeout || dx*dx+dz*dz>requestRange*requestRange) awaiting.Remove(pair.Key);
         }
         foreach (var pair in awaitingPatches)
             if (now-pair.Value.Sent>HorizonView.PatchTimeout || new HorizonTile(pair.Key.X*32,pair.Key.Z*32,HorizonView.PatchWidth*32)
-                .Distance(cam.X,cam.Z)>radius+32) awaitingPatches.Remove(pair.Key);
+                .Distance(cam.X,cam.Z)>requestRange+32) awaitingPatches.Remove(pair.Key);
         if (stream.View is not {} plan || plan.CenterX!=view.X || plan.CenterZ!=view.Z ||
             plan.RequestRadius!=requestRadius || plan.Overview!=overview) return;
         if (plan.SurveyAssistance)
@@ -392,7 +403,7 @@ internal sealed class HorizonClient : IDisposable
         for (int i=0;i<6 && awaiting.Count<slots && stream.TryRequest(out var p);i++)
         {
             double dx = cam.X - (p.X*32+16), dz = cam.Z - (p.Z*32+16);
-            if (dx*dx + dz*dz > radius*radius || !awaiting.TryAdd(p, now)) continue;
+            if (dx*dx + dz*dz > requestRange*requestRange || !awaiting.TryAdd(p, now)) continue;
             channel.SendPacket(new SurfaceRequest { X = p.X, Z = p.Z,
                 Detailed=plan.NeedsVolume(p),RayVersion=FarSurface.Version });
         }
@@ -504,6 +515,7 @@ internal sealed class HorizonClient : IDisposable
         surveyPending.Clear(); surveyed.Clear(); surveyPartial.Clear(); surveyAttempted.Clear(); surveyDetailDone.Clear();
         missingPages.Clear(); surveyPlan=null; nextSurveyRefresh=nextBackground=0;
         surveyDetails=[]; surveyCursor=detailSurveyCursor=surveyRadius=0;
+        surveyHeading=surveyPitch=int.MinValue;
         observed = saved = 0; serverLimit = TerraVistaConfig.MaxRadius; overview=false;
         background=null; extended=0; generatesMissing=false;
     }

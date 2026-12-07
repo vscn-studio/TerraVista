@@ -12,13 +12,15 @@ Place `terravista_1.0.0-rc.1.zip` in `Mods/` under your game data directory, rep
 
 The default 36,864-block radius reaches across the diagonal of a 25,000 × 25,000 world. On entry, TerraVista streams generated terrain and refines ridges, canopies and overhangs according to their projected size. Servers with missing-column generation enabled can extend the map one column at a time while idle.
 
+Enable **Load distant terrain across the full map** under **V → Terrain** to calculate coverage from the player's position to the map boundaries and survey existing terrain in batches. This option requires TerraVista, terrain assistance, and a sufficient request radius on the server. Missing columns follow the server's generation setting.
+
 ## V key settings
 
 Press **V** in a world. You can switch tabs while editing. Select **Apply** to save all edits. Selecting **Cancel** or closing the window discards them.
 
 | Tab | Settings | Takes effect |
 | --- | --- | --- |
-| Terrain | Render radius (256–36,864 blocks), preload distance (0–4,096 blocks), requests to the server | In the current world |
+| Terrain | Render radius (256–36,864 blocks), preload distance (0–4,096 blocks), server requests, full-map loading | In the current world |
 | Textures | Distant texture optimization, caching, maximum and minimum resolution, screen-space scaling, mipmap filtering | In the current world |
 | Server | Terrain assistance, missing column generation, maximum request distance, concurrent column requests | After restarting the server or reopening a singleplayer world |
 

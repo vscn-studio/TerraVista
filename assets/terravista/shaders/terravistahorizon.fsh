@@ -426,8 +426,9 @@ void main() {
     // Derivatives require a complete fragment quad. Defer atlas fetches until
     // ownership and native depth have eliminated the occluded fragments.
     bool model=(modelFlags & (1<<28))!=0;
-    vec2 uv=model ? modelUv : abs(faceNormal.y)>0.5 ? vec2(-localPos.x,-faceNormal.y*localPos.z) :
-        (abs(faceNormal.x)>abs(faceNormal.z) ? vec2(-faceNormal.x*localPos.z,-localPos.y) : vec2(faceNormal.z*localPos.x,-localPos.y));
+    vec3 worldPos=relativePos+playerpos;
+    vec2 uv=model ? modelUv : abs(faceNormal.y)>0.5 ? vec2(-worldPos.x,-faceNormal.y*worldPos.z) :
+        (abs(faceNormal.x)>abs(faceNormal.z) ? vec2(-faceNormal.x*worldPos.z,-worldPos.y) : vec2(faceNormal.z*worldPos.x,-worldPos.y));
     vec2 dx=dFdx(uv),dy=dFdy(uv);
     // The short-range native projection can quantize a far cave floor,
     // ceiling and ground to the same depth. Compare their actual distances.

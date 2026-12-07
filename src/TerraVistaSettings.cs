@@ -9,6 +9,7 @@ public sealed record TerraVistaConfig
     // Covers the diagonal of a 25,000 x 25,000 world from an edge spawn.
     internal const int MaxRadius=36864;
     public int HorizonDistanceBlocks { get; set; } = MaxRadius;
+    public bool FullWorldLoad { get; set; }
     public bool UseServerAssistance { get; set; } = true;
     public int PreloadDistanceBlocks { get; set; } = 512;
     public TextureOptimizationSettings TextureOptimization { get; set; } = new();
@@ -19,6 +20,15 @@ public sealed record TerraVistaConfig
         PreloadDistanceBlocks = Math.Clamp(PreloadDistanceBlocks, 0, 4096),
         TextureOptimization = (TextureOptimization ?? new()).Normalized()
     };
+
+    internal int RenderRadius(int x,int z,int mapX,int mapZ)
+    {
+        if (!FullWorldLoad || mapX<=0 || mapZ<=0) return HorizonDistanceBlocks;
+        double dx=Math.Max(Math.Abs((double)x),Math.Abs((double)mapX-x));
+        double dz=Math.Max(Math.Abs((double)z),Math.Abs((double)mapZ-z));
+        int required=(int)Math.Ceiling(Math.Sqrt(dx*dx+dz*dz)/32)*32;
+        return Math.Max(HorizonDistanceBlocks,required);
+    }
 }
 
 public sealed record TextureOptimizationSettings

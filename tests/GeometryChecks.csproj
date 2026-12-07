@@ -17,6 +17,7 @@
     <Compile Include="../src/Horizon/ModelSpriteIndex.cs" />
     <Compile Include="../src/Horizon/SurfaceMap.cs" />
     <Compile Include="../src/Horizon/IncompleteColumns.cs" />
+    <Compile Include="../src/TerraVistaSettings.cs" />
     <Compile Include="../src/Horizon/VoxelVolume.cs;../src/Horizon/VoxelMesher.cs;../src/Horizon/VoxelModels.cs;../src/Horizon/SurfaceCapture.cs" />
     <Reference Include="VintagestoryLib" HintPath="$(GamePath)/VintagestoryLib.dll" />
     <Compile Include="../src/TerrainBuffers.cs;../src/TerrainFace.cs;../src/TerrainMesher.cs" />

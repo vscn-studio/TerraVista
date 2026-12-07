@@ -37,8 +37,8 @@ internal sealed class HorizonView
     public readonly bool SurveyAssistance;
     public readonly HashSet<HorizonTile> Resident;
     public readonly ColumnPos[] Requests;
-    public readonly int CenterX, CenterZ, Native, MapX, MapZ, Altitude, CullRadius;
-    public readonly bool Overview;
+    public readonly int CenterX, CenterZ, Native, MapX, MapZ, Altitude, CullRadius, Heading, Pitch;
+    public readonly bool Overview, FullWorldLoad;
     public readonly float FineModelDistance;
     public readonly float FarModelDistance;
     internal readonly int ProjectionScale;
@@ -205,10 +205,14 @@ internal sealed class HorizonView
     public HorizonView(int x, int z, int radius, int native, double forwardX, double forwardZ,
         int mapX, int mapZ, bool assistance, int serverLimit = 32768, float fineModelDistance = 0, int altitude=0,
         bool overview=false, double pitch=0, int heightAboveGround=0, int preloadBlocks=0,HorizonView? previous=null,
-        float farModelDistance=float.PositiveInfinity,int projectionScale=0,bool surveyAssistance=false,int cameraHeight=int.MinValue)
+        float farModelDistance=float.PositiveInfinity,int projectionScale=0,bool surveyAssistance=false,int cameraHeight=int.MinValue,
+        bool fullWorldLoad=false)
     {
         CenterX=x; CenterZ=z; Native=native;
         MapX=mapX=mapX/32*32; MapZ=mapZ=mapZ/32*32; Altitude=altitude; Overview=overview; halfWidth=radius;
+        Heading=((int)Math.Round(Math.Atan2(forwardX,forwardZ)*16/Math.PI)+32)%32;
+        Pitch=(int)Math.Round(pitch*32/Math.PI);
+        FullWorldLoad=fullWorldLoad;
         CullRadius=overview ? (int)Math.Ceiling(radius*Math.Sqrt(2))+64 : radius;
         FineModelDistance=fineModelDistance;
         FarModelDistance=farModelDistance;
@@ -217,7 +221,7 @@ internal sealed class HorizonView
         // Native models retain fine shape around the handoff. The voxel pyramid
         // supplies finer-than-tile geometry beyond this bounded model band.
         DetailRadius=Math.Max(native+128,projectionScale>0 ? (Math.Clamp(projectionScale/4,128,512)+63)&-64 : 0);
-        SurveyAssistance=surveyAssistance && !overview && assistance;
+        SurveyAssistance=surveyAssistance && assistance && (!overview || fullWorldLoad);
         this.forwardX=forwardX;
         this.forwardZ=forwardZ;
         double horizontal=Math.Max(0,Math.Cos(pitch));
@@ -258,10 +262,14 @@ internal sealed class HorizonView
         if (previous!=null && previous.CenterX==x && previous.CenterZ==z && previous.halfWidth==radius &&
             previous.Native==native && previous.Altitude==altitude && previous.Overview==overview &&
             previous.MapX==mapX && previous.MapZ==mapZ && previous.SurveyAssistance==SurveyAssistance &&
+            previous.FullWorldLoad==FullWorldLoad &&
             previous.ProjectionScale==projectionScale)
         {
             Tiles=previous.Tiles; Selected=previous.Selected; Resident=previous.Resident; Bounds=previous.Bounds;
-            BuildOrder=previous.BuildOrder; SurveyPages=previous.SurveyPages; SurveyTiles=previous.SurveyTiles;
+            BuildOrder=previous.Heading==Heading && previous.Pitch==Pitch ? previous.BuildOrder :
+                Tiles.Where(t=>(overview || t.Size!=WorldSurvey.Size) && Refines(t))
+                    .OrderBy(t=>Priority(t.X+t.Size/2,t.Z+t.Size/2)).ToArray();
+            SurveyPages=previous.SurveyPages; SurveyTiles=previous.SurveyTiles;
         }
         else
         {
@@ -283,7 +291,7 @@ internal sealed class HorizonView
                 var p=t;
                 while (p.Size<HorizonTile.MaxSize) { p=p.Parent; Resident.Add(p); }
             }
-            SurveyPages=overview ? [] : Resident.Where(t=>t.Size==WorldSurvey.Size).ToArray();
+            SurveyPages=overview && !fullWorldLoad ? [] : Resident.Where(t=>t.Size==WorldSurvey.Size).ToArray();
             Array.Sort(SurveyPages,(a,b)=>WorldSurvey.PageOrder(a,b,x,z));
             var surveyTiles=new List<HorizonTile>();
             if (SurveyAssistance)
@@ -308,7 +316,7 @@ internal sealed class HorizonView
                 .OrderBy(t=>Priority(t.X+t.Size/2,t.Z+t.Size/2)).ToArray();
         }
         // Dedicated voxel reads and the broad, saved-world survey have independent ranges.
-        RequestRadius=Math.Min(overview ? (int)Math.Ceiling(radius*Math.Sqrt(2)) : radius+preloadBlocks,serverLimit);
+        RequestRadius=Math.Min(overview && !fullWorldLoad ? (int)Math.Ceiling(radius*Math.Sqrt(2)) : radius+preloadBlocks,serverLimit);
         if (!assistance) { Requests=[]; Patches=[]; AheadPatches=[]; return; }
         // The large, view-independent survey reads saved surfaces. Reserve
         // expensive voxel and generation requests for the local refinement band.

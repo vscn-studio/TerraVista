@@ -95,6 +95,8 @@ internal sealed class TerraVistaSettingsDialog(ICoreClientAPI api, HorizonClient
                 AddSlider(composer, "preload", "preload", 137, client.PreloadDistanceBlocks, 0, 4096,
                     v => client.PreloadDistanceBlocks = v);
                 AddSwitch(composer, "assist", 206, client.UseServerAssistance, v => client.UseServerAssistance = v);
+                AddSwitch(composer, "full-world", 243, client.FullWorldLoad, v => client.FullWorldLoad = v);
+                AddNote(composer, T("full-world-hint"), 281);
                 break;
             case Page.Textures:
                 AddTextures(composer, client.TextureOptimization);

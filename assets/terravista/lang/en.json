@@ -6,6 +6,8 @@
   "radius": "Terrain render distance",
   "preload": "Preload beyond the horizon (0 = off)",
   "assist": "Request terrain from the server",
+  "full-world": "Load distant terrain across the full map",
+  "full-world-hint": "Requires server terrain assistance. Coverage expands to the map boundaries.",
   "blocks": " blocks",
   "apply": "Apply",
   "texture-enabled": "Optimize distant textures",
