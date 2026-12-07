@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Buffers;
 using System.IO.Compression;
 using System.Numerics;
 
@@ -8,29 +9,51 @@ namespace TerraVista;
 // A uniform section occupies one palette entry and no voxel words.
 internal sealed class VoxelVolume(int firstSection, VoxelVolume.Section[] sections)
 {
+    public const int MaxSections=16;
     internal sealed record Section(int[] Palette, ulong[] Words, int Bits)
     {
+        private readonly int perWord=Bits==0 ? 1 : 64/Bits, mask=(1<<Bits)-1;
         public byte[]? Sky { get; set; }
         public int Get(int i)
         {
             if (Bits == 0) return Palette[0];
-            int perWord = 64 / Bits;
-            return Palette[(int)(Words[i / perWord] >> (i % perWord * Bits)) & ((1 << Bits) - 1)];
+            return Palette[(int)(Words[i / perWord] >> (i % perWord * Bits)) & mask];
         }
 
         public static Section Pack(ReadOnlySpan<int> ids)
         {
-            var palette = new Dictionary<int,int>();
-            foreach (int id in ids) palette.TryAdd(id, palette.Count);
-            int bits = (int)BitOperations.Log2(BitOperations.RoundUpToPowerOf2((uint)palette.Count));
-            var keys = new int[palette.Count];
-            foreach (var (id, index) in palette) keys[index] = id;
-            if (bits == 0) return new(keys, [], 0);
-            int perWord = 64 / bits;
-            var words = new ulong[(32768 + perWord - 1) / perWord];
-            for (int i = 0; i < ids.Length; i++)
-                words[i / perWord] |= (ulong)palette[ids[i]] << (i % perWord * bits);
-            return new(keys, words, bits);
+            int previous=ids[0];
+            if (ids.IndexOfAnyExcept(previous)<0) return new([previous],[],0);
+            var palette=new Dictionary<int,int> { [previous]=0 };
+            var indices=ArrayPool<ushort>.Shared.Rent(ids.Length);
+            try
+            {
+                int index=0;
+                for (int i=0;i<ids.Length;i++)
+                {
+                    int id=ids[i];
+                    if (id!=previous)
+                    {
+                        previous=id;
+                        if (!palette.TryGetValue(id,out index)) palette.Add(id,index=palette.Count);
+                    }
+                    indices[i]=(ushort)index;
+                }
+                var keys=new int[palette.Count];
+                foreach (var pair in palette) keys[pair.Value]=pair.Key;
+                int bits=BitOperations.Log2(BitOperations.RoundUpToPowerOf2((uint)keys.Length));
+                int perWord=64/bits;
+                var words=new ulong[(ids.Length+perWord-1)/perWord];
+                for (int i=0,w=0;i<ids.Length;w++)
+                {
+                    int end=Math.Min(ids.Length,i+perWord);
+                    ulong packed=0;
+                    for (int shift=0;i<end;shift+=bits) packed|=(ulong)indices[i++]<<shift;
+                    words[w]=packed;
+                }
+                return new(keys,words,bits);
+            }
+            finally { ArrayPool<ushort>.Shared.Return(indices); }
         }
     }
 
@@ -110,7 +133,7 @@ internal sealed class VoxelVolume(int firstSection, VoxelVolume.Section[] sectio
     {
         if (data.Length < 8) throw new InvalidDataException("Missing voxel section header.");
         int first = BinaryPrimitives.ReadInt32LittleEndian(data), count = BinaryPrimitives.ReadInt32LittleEndian(data[4..]);
-        if (first < 0 || first > 2047 || count is < 1 or > 16 || first + count > 2048)
+        if (first < 0 || first > 2047 || count is < 1 or > MaxSections || first + count > 2048)
             throw new InvalidDataException("Invalid voxel section range.");
         data = data[8..];
         var sections = new Section[count];

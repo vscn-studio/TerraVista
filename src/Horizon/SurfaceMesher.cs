@@ -4,7 +4,7 @@ namespace TerraVista;
 
 internal sealed record TileGeometry(HorizonTile Tile, MeshData? SourceMesh, int MinY, int MaxY,
     int SurfaceTriangles, ColumnPos Witness, int WitnessY, bool Complete = true, bool Volumetric = false,
-    byte[]? ColumnCoverage = null, int[]? Revisions = null,bool Lightweight=false,GpuGeometry? Packed=null)
+    byte[]? ColumnCoverage = null, int[]? Revisions = null,bool Lightweight=false,GpuGeometry? Packed=null,TileDrawData? DrawData=null)
 {
     public MeshData Mesh=>SourceMesh??throw new InvalidOperationException("Tile already packed for the GPU.");
 }

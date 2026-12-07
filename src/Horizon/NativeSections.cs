@@ -26,6 +26,7 @@ internal sealed class NativeSections : IDisposable
     public int X { get; private set; }
     public int Z { get; private set; }
     public int Count { get; private set; }
+    public int Revision { get; private set; }
     public int Texture { get; }=GL.GenTexture();
 
     public bool Owns(HorizonTile tile,int low,int high)
@@ -97,7 +98,9 @@ internal sealed class NativeSections : IDisposable
             previous=new byte[pixels.Length];
         }
         else Array.Clear(pixels);
-        X=((int)Math.Floor(x)>>5)-half; Z=((int)Math.Floor(z)>>5)-half;
+        int nextX=((int)Math.Floor(x)>>5)-half, nextZ=((int)Math.Floor(z)>>5)-half;
+        if (nextX!=X || nextZ!=Z) Revision++;
+        X=nextX; Z=nextZ;
         Count=0;
         foreach (var (key,chunk) in uploaded)
         {
@@ -118,6 +121,7 @@ internal sealed class NativeSections : IDisposable
             Count++;
         }
         if (!resized && pixels.AsSpan().SequenceEqual(previous)) return;
+        Revision++;
         int old=GL.GetInteger(GetPName.TextureBinding2D);
         GL.BindTexture(TextureTarget.Texture2D,Texture);
         if (resized)

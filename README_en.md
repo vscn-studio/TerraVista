@@ -4,11 +4,11 @@
 
 High-performance voxel terrain LOD rendering for Vintage Story. TerraVista draws hills, shorelines and vegetation beyond the game's view distance using chunk data from their actual world coordinates. You can adjust the terrain radius independently. The game handles collisions, entities and block interaction within its normal chunk range.
 
-**Game** Vintage Story 1.22.7 · **Version** 1.0.1 · **Author** HansJack · **Mod ID** `terravista`
+**Game** Vintage Story 1.22.7 · **Version** 1.1.0 · **Author** HansJack · **Mod ID** `terravista`
 
 ## Install and play
 
-1. The release package is `terravista_1.0.1.zip`. Get it from this repository's **Releases** when published, or build it from source below. Place the ZIP in `Mods/` under your **game data directory**, replacing any older TerraVista package. Keep the file zipped.
+1. The release package is `terravista_1.1.0.zip`. Get it from this repository's **Releases** when published, or build it from source below. Place the ZIP in `Mods/` under your **game data directory**, replacing any older TerraVista package. Keep the file zipped.
 2. Enter a world and press **V** to open **TerraVista settings**. Adjust the render radius and preload distance, then select **Apply**. You can rebind the key in the game's controls.
 3. In singleplayer, the integrated server supplies unexplored terrain by default. In multiplayer, install TerraVista and enable terrain assistance on both the client and server to see places you have yet to visit. A client-only installation draws from chunks the game has sent to that client and its local cache.
 
@@ -43,6 +43,40 @@ Settings live in `ModConfig/` under the game data directory. Distances are in bl
 
 Each world has its own cache at `Cache/TerraVista/<world-id-hash>/surface-v1.sqlite`. On a first visit, terrain fills in as the server reads or generates columns. With `GenerateMissingColumns` disabled, areas absent from both the save and the cache stay empty. The server radius also limits preload and overview requests. Reaching all four corners from the center of a 25,000-block square world requires a server radius of at least 17,678 blocks.
 
+### Distant texture resolution
+
+Add or edit the following object in the client's `ModConfig/terravista.json` and restart the client. Set `Enabled` to `true` to opt in. The defaults are shown below.
+
+```json
+{
+  "TextureOptimization": {
+    "Enabled": false,
+    "MaxTextureResolution": 32,
+    "MinTextureResolution": 4,
+    "DistanceBasedScaling": true,
+    "GenerateMipmaps": true,
+    "CacheProcessedTextures": true
+  }
+}
+```
+
+TerraVista copies eligible opaque block-face textures into a separate GPU atlas, up to two sprites per frame. Once a sprite is ready, all horizon meshes using it share the same copy. The default resolution caps are 32×32 texels below 512 blocks of horizontal distance, 16×16 at 512–2,047, 8×8 at 2,048–8,191 and 4×4 from 8,192 onward. Smaller source textures start at their original resolution. With mip filtering enabled, faces that occupy fewer screen pixels can use coarser levels.
+
+- `MaxTextureResolution` accepts 4–64 and `MinTextureResolution` accepts 1 up to that maximum. Both round down to a power of two. Setting `DistanceBasedScaling` to `false` removes the distance bands. Setting `GenerateMipmaps` to `false` disables screen-footprint filtering while retaining the selected distance levels. Setting `CacheProcessedTextures` to `false` disables the texture cache.
+- Nearby terrain, baked model UVs, foliage cutouts, animated liquids and grass overlays on topsoil use the game's atlas. The cache holds up to 256 square sprites. If all eight atlas samplers are in use, TerraVista samples the original sprites.
+- The cache allocates additional GPU memory alongside the game's atlas. The `texture cache` entry in `.terravista` reports the sprite count and allocated KiB.
+
+## 1.1.0 release notes
+
+- Distant lake ice and water use the game's transparency pass so submerged blocks show through. Foliage uses the local climate, season and skylight. Enclosed foliage can be culled in distant canopies.
+- The client captures chunks in slices and builds profiles for tall terrain on the cache worker. Opaque and transparent geometry have separate draw ranges. GPU culling results are reused while the camera and native chunk visibility stay the same.
+- Added optional distance-based texture resolution for horizon meshes. It is off by default. The `.terravista` command reports the number of cached sprites and allocated texture memory.
+- Includes the 1.0.1 dedicated-server loading fix. The server can discover the terrain assistance system without `OpenTK.Graphics`.
+
+An offline Vintage Story 1.22.7 scene used an RTX 4070 Laptop GPU at 1280×720, a vanilla distance of 128 blocks and a horizon radius of 1,024. The camera faced the same trees, lake ice and shallow water from 208 blocks away. The vanilla reference used a 512-block view distance. GPU draw submissions at that camera position fell from 36 to 18. Across two 12-second steady-state samples per setting, P95 frame times were 1.55–2.30 ms in 1.0.1, 1.64–2.08 ms with 1.1.0 defaults and 2.09–2.17 ms with the texture cache enabled. The cache held 39 sprites and allocated an additional 1,365 KiB. First visits and teleports still produced occasional frame times above one second.
+
+A separate measurement captured nine loaded chunk columns eight times each after warm-up. P95 for the longest uninterrupted main-thread slice per column fell from 3.206 ms to 0.943 ms. P95 total capture time per column fell from 3.206 ms to 1.088 ms.
+
 ## 1.0.0 test coverage
 
 An offline singleplayer run used a vanilla view distance of 128 blocks. After a 180° turn in place, a column 288 blocks ahead was drawn and terrain 576 blocks ahead was written to cache. Looking straight down from 2,560 blocks gave coverage of all 241 columns intersecting a horizontal radius of 256 blocks.
@@ -51,7 +85,7 @@ A separate run used a natural 25,000 × 25,000-block world, an 8 GB GPU and a re
 
 ## Build and contribute
 
-Use the .NET 10 SDK or later. Set `VINTAGE_STORY` to your Vintage Story 1.22.7 **installation directory** and run the following PowerShell commands from the repository root. The build writes `artifacts/terravista_1.0.1.zip`.
+Use the .NET 10 SDK or later. Set `VINTAGE_STORY` to your Vintage Story 1.22.7 **installation directory** and run the following PowerShell commands from the repository root. The build writes `artifacts/terravista_1.1.0.zip`.
 
 ```powershell
 $env:VINTAGE_STORY = 'D:\Vintagestory'

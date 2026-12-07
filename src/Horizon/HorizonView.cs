@@ -36,6 +36,7 @@ internal sealed class HorizonView
     public readonly int CenterX, CenterZ, Native, MapX, MapZ, Altitude, CullRadius;
     public readonly bool Overview;
     public readonly float FineModelDistance;
+    public readonly float FarModelDistance;
     private readonly double forwardX, forwardZ;
     private readonly double focusDistance, horizontalWeight;
     private readonly bool elevated;
@@ -44,6 +45,10 @@ internal sealed class HorizonView
     // and protruding branches. The shader fades only the extra native LOD0 mesh.
     public bool NeedsFineModels(HorizonTile tile) => Altitude<FineModelDistance && FineModelDistance>0 &&
         tile.Distance(CenterX,CenterZ)<=FineModelDistance*0.8+32;
+    // The native far pool omits the interior of collapse-material foliage.
+    // Use the nearest edge and account for snapping the camera to a column.
+    public bool UsesFarModels(HorizonTile tile) =>
+        tile.DistanceSquared(CenterX,CenterZ,CameraMargin)>(double)FarModelDistance*FarModelDistance;
 
     public double Priority(int px, int pz)
     {
@@ -90,12 +95,14 @@ internal sealed class HorizonView
 
     public HorizonView(int x, int z, int radius, int native, double forwardX, double forwardZ,
         int mapX, int mapZ, bool assistance, int serverLimit = 32768, float fineModelDistance = 0, int altitude=0,
-        bool overview=false, double pitch=0, int heightAboveGround=0, int preloadBlocks=0,HorizonView? previous=null)
+        bool overview=false, double pitch=0, int heightAboveGround=0, int preloadBlocks=0,HorizonView? previous=null,
+        float farModelDistance=float.PositiveInfinity)
     {
         CenterX=x; CenterZ=z; Native=native;
         MapX=mapX=mapX/32*32; MapZ=mapZ=mapZ/32*32; Altitude=altitude; Overview=overview; halfWidth=radius;
         CullRadius=overview ? (int)Math.Ceiling(radius*Math.Sqrt(2))+64 : radius;
         FineModelDistance=fineModelDistance;
+        FarModelDistance=farModelDistance;
         this.forwardX=forwardX;
         this.forwardZ=forwardZ;
         double horizontal=Math.Max(0,Math.Cos(pitch));

@@ -12,6 +12,7 @@ uniform vec3 origin;
 uniform vec2 frameSize;
 uniform vec4 worldBounds;
 uniform int pooled;
+uniform int depthPass;
 uniform ivec2 cameraBlock;
 uniform vec3 cameraOffset;
 uniform float nativeRadius;
@@ -21,6 +22,8 @@ uniform vec2 terrainLight;
 uniform float outdoorLight;
 #include vertexflagbits.ash
 #include vertexwarp.vsh
+#include colormap.vsh
+#include terravistaclimate.ash
 #include shadowcoords.vsh
 #if SHADOWQUALITY > 0
 out float blockBrightness;
@@ -104,14 +107,9 @@ void main() {
         modelOwner=vec2(0.0);
         modelOwnerY=0.0;
     }
-    eyeNormal = mat3(view) * faceNormal;
-    modelLight=max(max(terrainLight.x,0.5+0.5*dot(faceNormal,sun)),faceNormal.y*0.95);
     vec4 truePos=vec4(relativePos,1.0);
     vec4 drawnPos=model && (attributes&15)!=0 ? applyVertexWarping((attributes&127)<<25,truePos) : truePos;
-    calcShadowMapCoords(view,drawnPos);
-#if SHADOWQUALITY > 0
-    blockBrightness=0.0;
-#endif
+    vec4 shadowPos=drawnPos;
     // Greedy faces meet at T-junctions at every tile size. Cover subpixel rounding
     // while sampling UVs, ownership and lighting at the original position.
     if (!model) {
@@ -147,7 +145,21 @@ void main() {
         if ((flags & (1<<28))!=0 && gl_Position.z>-1.0)
             gl_Position.w+=float((flags>>15)&7)*0.00025/((gl_Position.z+3.0)*0.05);
     }
+    if (depthPass==1) return;
+    eyeNormal = mat3(view) * faceNormal;
+    modelLight=max(max(terrainLight.x,0.5+0.5*dot(faceNormal,sun)),faceNormal.y*0.95);
+    calcShadowMapCoords(view,shadowPos);
+#if SHADOWQUALITY > 0
+    blockBrightness=0.0;
+#endif
     bool texturedModel=model && ((flags>>12)&7)!=7;
     albedo=texturedModel ? vec3(color.r) : color.rgb;
     faceMaps=model ? (texturedModel ? int(round(color.g*255.0))|(int(round(color.b*255.0))<<8) : 0) : flags&65535;
+    if (model && faceMaps!=0) {
+        // Native seasonal noise and frost use the game's floating shader origin.
+        calcColorMapUvs(horizonClimate(faceMaps,relativePos.xz,position.y),truePos+vec4(playerpos,1.0),albedo.r,(attributes&15)!=0);
+    } else {
+        climateColorMapUv=seasonColorMapUv=vec2(-1.0);
+        frostAlpha=seasonWeight=heretemp=0.0;
+    }
 }

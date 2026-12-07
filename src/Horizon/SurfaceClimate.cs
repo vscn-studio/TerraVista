@@ -23,7 +23,8 @@ internal static class SurfaceClimate
             if (rx!=previousX || rz!=previousZ)
             {
                 map=getRegion(rx,rz);
-                if (map?.InnerSize is not >0 || map.Size<2 || map.Data?.Length!=map.Size*map.Size) return null;
+                // Network packets can use a power-of-two backing array with spare capacity.
+                if (map?.InnerSize is not >0 || map.Size<2 || map.Data==null || map.Data.Length<(long)map.Size*map.Size) return null;
                 previousX=rx; previousZ=rz;
             }
             float scale=(float)map!.InnerSize/regionSize;

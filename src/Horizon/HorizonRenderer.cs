@@ -1,13 +1,14 @@
 using System.Diagnostics;
 using Vintagestory.API.Client;
 using Vintagestory.API.MathTools;
+using Vintagestory.Client;
 using Vintagestory.Client.NoObf;
 
 namespace TerraVista;
 
 internal sealed class HorizonRenderer : IRenderer
 {
-    private sealed record GpuTile(MeshRef? Ref, HorizonBatch.Slot? Slot, int MinY, int MaxY, ColumnPos Witness, int Y, bool Volume,int Bytes,bool Lightweight,bool Water);
+    private sealed record GpuTile(MeshRef? Ref, HorizonBatch.Slot? Slot, int MinY, int MaxY, ColumnPos Witness, int Y, bool Volume,int Bytes,bool Lightweight,bool Water,bool Transparent,int OpaqueIndices,int TransparentIndices);
     private readonly ICoreClientAPI api;
     private readonly SurfaceStream stream;
     private readonly Dictionary<HorizonTile, GpuTile> uploaded = [];
@@ -16,6 +17,8 @@ internal sealed class HorizonRenderer : IRenderer
     private readonly Dictionary<HorizonTile,int[]> versions = [];
     private readonly float[] viewProjection = new float[16], horizonProjection=new float[16];
     private readonly Vec3f origin = new();
+    // The platform's multi-draw API reads one pointer-sized byte offset.
+    private readonly int[] indexOffset=new int[IntPtr.Size/sizeof(int)],indexCount=new int[1];
     private readonly List<HorizonTile> drop = [];
     private IShaderProgram? shader;
     private readonly HorizonBatch? batch;
@@ -27,6 +30,7 @@ internal sealed class HorizonRenderer : IRenderer
     private bool compiled, disposed;
     private HorizonView? previousView;
     private bool coverageChanged;
+    private bool hasTransparent;
     private readonly HashSet<ColumnPos> changedRegions=[];
     private readonly HashSet<HorizonTile> waitingForSpace=[];
     private bool spaceFreed;
@@ -45,12 +49,12 @@ internal sealed class HorizonRenderer : IRenderer
     private ColumnPos? witness;
     private int witnessY;
 
-    public HorizonRenderer(ICoreClientAPI api, SurfaceStream stream, int distance,VoxelModels models)
+    public HorizonRenderer(ICoreClientAPI api, SurfaceStream stream, int distance,VoxelModels models,TextureOptimizationSettings textures)
     {
         this.api = api; this.stream = stream; Distance = distance; this.models=models;
         api.Event.ReloadShader += LoadShader;
         LoadShader();
-        materials = new HorizonMaterials(api,models);
+        materials = new HorizonMaterials(api,textures);
         nativeSections=new((ClientMain)api.World);
         geometryBudget=HorizonBatch.GeometryBudget();
         batch = HorizonBatch.TryCreate(api,geometryBudget);
@@ -59,12 +63,14 @@ internal sealed class HorizonRenderer : IRenderer
         api.Event.RegisterRenderer(projectionPass, EnumRenderStage.Before, "terravista-projection");
         api.Logger.Notification("TerraVista horizon renderer: {0}.", batch != null ? "GPU culling and multi-draw indirect" : "OpenGL tile draws");
         api.Event.RegisterRenderer(this, EnumRenderStage.Opaque, "terravista-horizon");
+        api.Event.RegisterRenderer(this, EnumRenderStage.OIT, "terravista-transparent");
     }
     public double RenderOrder => 0.38;
     public int RenderRange => 100000;
 
     private bool LoadShader()
     {
+        rendered=false;
         shader?.Dispose();
         shader = api.Shader.NewShaderProgram();
         shader.AssetDomain = "terravista";
@@ -74,6 +80,11 @@ internal sealed class HorizonRenderer : IRenderer
         compiled = shader.Compile();
         if (compiled)
         {
+            // Use() binds both shadow maps before our other texture bindings.
+            // Keep those automatic bindings on the units we save and restore.
+            var units=((ShaderProgramBase)shader).textureLocations;
+            units["shadowMapFar"]=0;
+            units["shadowMapNear"]=1;
             cameraBlockLocation = OpenTK.Graphics.OpenGL.GL.GetUniformLocation(shader.ProgramId,"cameraBlock");
             geometryPageLocation = OpenTK.Graphics.OpenGL.GL.GetUniformLocation(shader.ProgramId,"geometryPage");
         }
@@ -91,10 +102,19 @@ internal sealed class HorizonRenderer : IRenderer
     public void OnRenderFrame(float dt, EnumRenderStage stage)
     {
         if (disposed || !compiled || shader == null || api.World.Player?.Entity is not {} player) return;
-        drawn = beyond = farthest = submissions = 0; witness = null; rendered = false;
-        if (player.Pos.Dimension != 0 || stream.View is not {} view) return;
-        var r = api.Render;
+        bool transparent=stage==EnumRenderStage.OIT;
+        if (!transparent) { drawn = beyond = farthest = submissions = 0; witness = null; rendered = false; }
+        else if (!rendered || !hasTransparent) return;
+        if (player.Pos.Dimension != 0 || (transparent ? previousView : stream.View) is not {} view) return;
         var camera = player.CameraPos;
+        if (!transparent) PrepareTiles(view);
+        if (drawList.Count==0) return;
+        Render(view,camera,transparent);
+    }
+
+    private void PrepareTiles(HorizonView view)
+    {
+        var r=api.Render;
         long start = Stopwatch.GetTimestamp();
         bool resolved=false;
         for (int i=0;i<6 && models.ResolveNext();i++)
@@ -119,9 +139,11 @@ internal sealed class HorizonRenderer : IRenderer
                     stream.Reduce(t);
                     continue;
                 }
-                bool water;
-                if (packed!=null) { materials.Include(packed.Materials); water=packed.Water; }
-                else water=materials.Include(g.Mesh);
+                var draws=g.DrawData;
+                if (packed==null && draws==null) draws=TileDrawData.Prepare(g.Mesh,models);
+                materials.Include(packed?.Materials??draws!.Materials);
+                bool water=packed?.Water??draws!.Water;
+                bool transparent=packed!=null ? packed.Clusters.Any(c=>c.Direction>=8) : draws!.TransparentIndices>0;
                 var slot=batch?.Upload(packed!,old?.Slot);
                 if (batch!=null ? slot==null : tileBytes-(old?.Bytes??0)+bytes>geometryBudget)
                 {
@@ -132,7 +154,8 @@ internal sealed class HorizonRenderer : IRenderer
                     continue;
                 }
                 uploaded[t] = new(batch == null ? r.UploadMesh(g.Mesh) : null, slot,
-                    g.MinY, g.MaxY, g.Witness, g.WitnessY,g.Volumetric,bytes,g.Lightweight,water);
+                    g.MinY, g.MaxY, g.Witness, g.WitnessY,g.Volumetric,bytes,g.Lightweight,water,transparent,
+                    draws?.OpaqueIndices??0,draws?.TransparentIndices??0);
                 if (old!=null && (old.Bytes>bytes || old.Slot!=slot)) spaceFreed=true;
                 tileBytes+=bytes;
             }
@@ -169,9 +192,86 @@ internal sealed class HorizonRenderer : IRenderer
             waitingForSpace.Clear();
         }
         spaceFreed=false;
-        if (drawList.Count == 0) return;
+        materials.Cache.Prepare();
+    }
+
+    private void Render(HorizonView view,Vec3d camera,bool transparent)
+    {
+        var r=api.Render;
+        var shader=this.shader!;
         var primary = r.FrameBuffers[(int)EnumFrameBuffer.Primary];
         if (primary.Width <= 0 || primary.Height <= 0) return;
+        var active = r.CurrentActiveShader;
+        materials.SaveBindings();
+        active?.Stop();
+        shader.Use();
+        bool oldDepthWrite=OpenTK.Graphics.OpenGL.GL.GetBoolean(OpenTK.Graphics.OpenGL.GetPName.DepthWritemask);
+        bool oldCull=OpenTK.Graphics.OpenGL.GL.IsEnabled(OpenTK.Graphics.OpenGL.EnableCap.CullFace);
+        try
+        {
+            r.GLEnableDepthTest(); r.GLDepthMask(!transparent); r.GlDisableCullFace();
+            if (!transparent) SetFrameUniforms(view,camera,shader,primary);
+            materials.Bind(shader);
+            shader.BindTexture2D("coverageMap",coverage.Texture,13);
+            shader.BindTexture2D("liquidDepth",r.FrameBuffers[(int)EnumFrameBuffer.LiquidDepth].DepthTextureId,14);
+            shader.BindTexture2D("nativeSections",nativeSections.Texture,15);
+            if (!transparent)
+            {
+                shader.BindTexture2D("horizonDepth",coverage.Texture,3);
+                depth.Begin(primary.Width,primary.Height);
+                try { shader.Uniform("depthPass",1); Draw(false); }
+                finally { depth.End(); }
+            }
+            shader.BindTexture2D("horizonDepth",depth.Texture,3);
+            shader.Uniform("depthPass",transparent?3:2);
+            Draw(true);
+            rendered=true;
+
+            void Draw(bool color)
+            {
+                if (batch!=null)
+                {
+                    batch.Draw(shader.ProgramId,cameraBlockLocation,viewProjection,camera,view.CullRadius,nativeSections,!color,transparent);
+                    submissions+=batch.Submissions;
+                    return;
+                }
+                foreach (var t in drawList)
+                {
+                    var g=uploaded[t];
+                    int indices=transparent ? g.TransparentIndices : g.OpaqueIndices;
+                    if (indices==0) continue;
+                    double near=t.Distance(camera.X,camera.Z);
+                    if (near>=view.CullRadius) continue;
+                    origin.Set((float)(t.X-camera.X),(float)-camera.Y,(float)(t.Z-camera.Z));
+                    if (!InFrustum(origin.X,origin.Y+g.MinY,origin.Z,t.Size,g.MaxY-g.MinY)) continue;
+                    if (!g.Water && nativeSections.Owns(t,g.MinY,g.MaxY)) continue;
+                    shader.Uniform("origin",origin); shader.Uniform("tileStep",t.Step);
+                    if (g.OpaqueIndices==0 || g.TransparentIndices==0) r.RenderMesh(g.Ref!);
+                    else
+                    {
+                        indexOffset[0]=transparent ? g.OpaqueIndices*sizeof(int) : 0;
+                        indexCount[0]=indices;
+                        // A compute-program failure can select tile draws even on
+                        // SSBO hardware. Draw from this mesh's own index buffer.
+                        ScreenManager.Platform.RenderMesh(g.Ref!,indexOffset,indexCount,1);
+                    }
+                    submissions++;
+                    if (color && (!transparent || g.OpaqueIndices==0)) CountTile(g,near);
+                }
+            }
+        }
+        finally
+        {
+            shader.Stop(); materials.Unbind(); r.GLDepthMask(oldDepthWrite);
+            if (oldCull) r.GlEnableCullFace();
+            active?.Use();
+        }
+    }
+
+    // Program uniforms persist between the opaque and OIT draws of this frame.
+    private void SetFrameUniforms(HorizonView view,Vec3d camera,IShaderProgram shader,FrameBufferRef primary)
+    {
+        var r=api.Render;
         // Preserve the game's near/far planes and depth buffer. Extending the native
         // projection changes water foam and murkiness, whose shaders normalize depth by zFar.
         var projection=r.CurrentProjectionMatrix;
@@ -185,94 +285,46 @@ internal sealed class HorizonRenderer : IRenderer
         var rotation=r.CameraMatrixOriginf;
         Mat4f.Multiply(viewProjection,horizonProjection,rotation);
         nativeSections.Update(camera.X,camera.Y,camera.Z,Math.Min(Native,Distance),nativeFar);
-        var active = r.CurrentActiveShader;
-        materials.SaveBindings();
-        active?.Stop();
-        shader.Use();
-        try
-        {
-            r.GLEnableDepthTest(); r.GLDepthMask(true); r.GlDisableCullFace();
-            shader.UniformMatrix("view", rotation); shader.UniformMatrix("projection", horizonProjection);
-            shader.Uniform("nativePlanes",nearPlane,nativeFar);
-            shader.Uniform("underwater",r.ShaderUniforms.CameraUnderwater);
-            shader.Uniform("fogColor", api.Ambient.BlendedFogColor);
-            shader.Uniform("fogMin", view.Overview ? 0f : api.Ambient.BlendedFogMin);
-            shader.Uniform("fogDensity", view.Overview ? 0f : api.Ambient.BlendedFogDensity);
-            shader.Uniform("fogLayer", view.Overview ? 0f : r.ShaderUniforms.FlagFogDensity, r.ShaderUniforms.FlatFogStartYPos - (float)camera.Y);
-            shader.Uniform("ambientLight",api.Ambient.BlendedAmbientColor[0],api.Ambient.BlendedAmbientColor[1],api.Ambient.BlendedAmbientColor[2]);
-            shader.Uniform("outdoorLight",models.OpenSky/255f);
-            shader.Uniform("sun", r.ShaderUniforms.LightPosition3D);
-            float shadow=r.ShaderUniforms.DropShadowIntensity;
-            shader.Uniform("terrainLight",api.Settings.Int["shadowMapQuality"]>0 ? 0.34f+(1-shadow)/8 : 0.45f,
-                1+Math.Max(0,2*shadow-1.66f)/1.5f);
-            shader.Uniform("radius", (float)Distance);
-            shader.Uniform("overview",view.Overview?1:0);
-            shader.Uniform("worldBounds",new Vec4f(-(float)camera.X,-(float)camera.Z,(float)(view.MapX-camera.X),(float)(view.MapZ-camera.Z)));
-            shader.Uniform("fineModelDistance",view.FineModelDistance);
-            int localClimate=((ClientMain)api.World).WorldMap.GetClimate((int)camera.X,(int)camera.Z);
-            shader.Uniform("fallbackClimate",(float)((localClimate>>16)&255),(float)((localClimate>>8)&255));
-            shader.Uniform("waterPhase",r.ShaderUniforms.WaterStillCounter,r.ShaderUniforms.WaterFlowCounter,r.ShaderUniforms.WaterWaveCounter);
-            shader.Uniform("rainIntensity",TerraVistaSystem.RainIntensity);
-            shader.Uniform("waterWind",r.ShaderUniforms.WindWaveCounter,
-                api.Settings.Bool["wavingStuff"] ? r.ShaderUniforms.WaterWaveIntensity : 0f);
-            shader.Uniform("sunPosition",r.ShaderUniforms.SunPosition3D);
-            shader.Uniform("reflectColor",api.World.Calendar.ReflectColor);
-            shader.Uniform("sunSpecular",r.ShaderUniforms.SunSpecularIntensity);
-            var murk=r.ShaderUniforms.WaterMurkColor;
-            shader.Uniform("murkColor",murk.X,murk.Y,murk.Z);
-            shader.Uniform("windSpeed",r.ShaderUniforms.WindSpeed);
-            shader.Uniform("foamOrigin",r.ShaderUniforms.PlayerPosForFoam);
-            shader.Uniform("pooled", batch != null ? 1 : 0);
-            OpenTK.Graphics.OpenGL.GL.Uniform1(geometryPageLocation,HorizonBatch.GeometryUnit);
-            materials.Bind(shader);
-            int shadows=api.Settings.Int["shadowMapQuality"];
-            if (shadows>0)
-            {
-                shader.BindTexture2D("shadowMapFar",r.FrameBuffers[(int)EnumFrameBuffer.ShadowmapFar].DepthTextureId,0);
-                if (shadows>1) shader.BindTexture2D("shadowMapNear",r.FrameBuffers[(int)EnumFrameBuffer.ShadowmapNear].DepthTextureId,1);
-            }
-            shader.BindTexture2D("coverageMap",coverage.Texture,13);
-            shader.BindTexture2D("liquidDepth",r.FrameBuffers[(int)EnumFrameBuffer.LiquidDepth].DepthTextureId,14);
-            shader.BindTexture2D("nativeSections",nativeSections.Texture,15);
-            shader.Uniform("nativeCamera",(float)(camera.X-nativeSections.X*32),(float)(camera.Z-nativeSections.Z*32));
-            shader.Uniform("depthProjection",projection[10],projection[14]);
-            shader.Uniform("frameSize",(float)primary.Width,(float)primary.Height);
-            shader.Uniform("nativeRadius",(float)Native);
-            shader.Uniform("coverageCamera",(float)(camera.X-ownership.X),(float)(camera.Z-ownership.Z));
-            shader.BindTexture2D("horizonDepth",coverage.Texture,3);
-            if (batch!=null)
-                shader.Uniform("cameraOffset",(float)(camera.X-Math.Floor(camera.X)),(float)camera.Y,(float)(camera.Z-Math.Floor(camera.Z)));
-            depth.Begin(primary.Width,primary.Height);
-            try { shader.Uniform("depthPass",1); Draw(false); }
-            finally { depth.End(); }
-            shader.BindTexture2D("horizonDepth",depth.Texture,3);
-            shader.Uniform("depthPass",2);
-            Draw(true);
 
-            void Draw(bool color)
-            {
-                if (batch!=null)
-                {
-                    batch.Draw(shader.ProgramId,cameraBlockLocation,viewProjection,camera,view.CullRadius,nativeSections,!color);
-                    submissions+=batch.Submissions; rendered=color;
-                    return;
-                }
-                foreach (var t in drawList)
-                {
-                    var g=uploaded[t];
-                    double near=t.Distance(camera.X,camera.Z);
-                    if (near>=view.CullRadius) continue;
-                    origin.Set((float)(t.X-camera.X),(float)-camera.Y,(float)(t.Z-camera.Z));
-                    if (!InFrustum(origin.X,origin.Y+g.MinY,origin.Z,t.Size,g.MaxY-g.MinY)) continue;
-                    if (!g.Water && nativeSections.Owns(t,g.MinY,g.MaxY)) continue;
-                    shader.Uniform("origin",origin); shader.Uniform("tileStep",t.Step);
-                    r.RenderMesh(g.Ref!);
-                    submissions++;
-                    if (color) CountTile(g,near);
-                }
-            }
-        }
-        finally { shader.Stop(); materials.Unbind(); r.GlEnableCullFace(); active?.Use(); }
+        shader.UniformMatrix("view", rotation); shader.UniformMatrix("projection", horizonProjection);
+        shader.Uniform("nativePlanes",nearPlane,nativeFar);
+        shader.Uniform("underwater",r.ShaderUniforms.CameraUnderwater);
+        shader.Uniform("fogColor", api.Ambient.BlendedFogColor);
+        shader.Uniform("fogMin", view.Overview ? 0f : api.Ambient.BlendedFogMin);
+        shader.Uniform("fogDensity", view.Overview ? 0f : api.Ambient.BlendedFogDensity);
+        shader.Uniform("fogLayer", view.Overview ? 0f : r.ShaderUniforms.FlagFogDensity, r.ShaderUniforms.FlatFogStartYPos - (float)camera.Y);
+        shader.Uniform("ambientLight",api.Ambient.BlendedAmbientColor[0],api.Ambient.BlendedAmbientColor[1],api.Ambient.BlendedAmbientColor[2]);
+        shader.Uniform("outdoorLight",models.OpenSky/255f);
+        shader.Uniform("sun", r.ShaderUniforms.LightPosition3D);
+        float shadow=r.ShaderUniforms.DropShadowIntensity;
+        shader.Uniform("terrainLight",api.Settings.Int["shadowMapQuality"]>0 ? 0.34f+(1-shadow)/8 : 0.45f,
+            1+Math.Max(0,2*shadow-1.66f)/1.5f);
+        shader.Uniform("radius", (float)Distance);
+        shader.Uniform("overview",view.Overview?1:0);
+        shader.Uniform("worldBounds",new Vec4f(-(float)camera.X,-(float)camera.Z,(float)(view.MapX-camera.X),(float)(view.MapZ-camera.Z)));
+        shader.Uniform("fineModelDistance",view.FineModelDistance);
+        int localClimate=((ClientMain)api.World).WorldMap.GetClimate((int)camera.X,(int)camera.Z);
+        shader.Uniform("fallbackClimate",(float)((localClimate>>16)&255),(float)((localClimate>>8)&255));
+        shader.Uniform("waterPhase",r.ShaderUniforms.WaterStillCounter,r.ShaderUniforms.WaterFlowCounter,r.ShaderUniforms.WaterWaveCounter);
+        shader.Uniform("rainIntensity",TerraVistaSystem.RainIntensity);
+        shader.Uniform("waterWind",r.ShaderUniforms.WindWaveCounter,
+            api.Settings.Bool["wavingStuff"] ? r.ShaderUniforms.WaterWaveIntensity : 0f);
+        shader.Uniform("sunPosition",r.ShaderUniforms.SunPosition3D);
+        shader.Uniform("reflectColor",api.World.Calendar.ReflectColor);
+        shader.Uniform("sunSpecular",r.ShaderUniforms.SunSpecularIntensity);
+        var murk=r.ShaderUniforms.WaterMurkColor;
+        shader.Uniform("murkColor",murk.X,murk.Y,murk.Z);
+        shader.Uniform("windSpeed",r.ShaderUniforms.WindSpeed);
+        shader.Uniform("foamOrigin",r.ShaderUniforms.PlayerPosForFoam);
+        shader.Uniform("pooled", batch != null ? 1 : 0);
+        OpenTK.Graphics.OpenGL.GL.Uniform1(geometryPageLocation,HorizonBatch.GeometryUnit);
+        shader.Uniform("nativeCamera",(float)(camera.X-nativeSections.X*32),(float)(camera.Z-nativeSections.Z*32));
+        shader.Uniform("depthProjection",projection[10],projection[14]);
+        shader.Uniform("frameSize",(float)primary.Width,(float)primary.Height);
+        shader.Uniform("nativeRadius",(float)Native);
+        shader.Uniform("coverageCamera",(float)(camera.X-ownership.X),(float)(camera.Z-ownership.Z));
+        if (batch!=null)
+            shader.Uniform("cameraOffset",(float)(camera.X-Math.Floor(camera.X)),(float)camera.Y,(float)(camera.Z-Math.Floor(camera.Z)));
     }
 
     private void CountTile(GpuTile tile, double near)
@@ -293,6 +345,7 @@ internal sealed class HorizonRenderer : IRenderer
         drawList.Clear();
         foreach (var tile in ownership.Owners)
             if (uploaded.ContainsKey(tile)) drawList.Add(tile);
+        hasTransparent=drawList.Any(t=>uploaded[t].Transparent);
         drop.Clear();
         foreach (var t in ready.Keys)
             if (!ownership.Owners.Contains(t) && (!view.Resident.Contains(t) ||
@@ -349,7 +402,7 @@ internal sealed class HorizonRenderer : IRenderer
                 foreach (var cluster in slot.Clusters)
                     if (cluster.FirstRecord<0) modelFaces+=cluster.Count/6; else rectangles+=cluster.Count/6;
         return $"native={Native}, horizon={Distance} blocks | drawn={drawn}, wholly beyond={beyond}, " +
-            $"farthest near edge={farthest} blocks, surface chunk={evidence}, " +
+            $"farthest near edge={farthest} blocks, surface chunk={evidence}, texture cache={materials.Cache.Statistics}, " +
             $"mode={(batch != null ? "GPU indirect" : "tile draws")}, submissions={submissions}, textured materials={materials.Count}, voxel tiles={drawList.Count(t=>uploaded[t].Volume)}, baked models={models.Count}, substituted faces={models.MissingFaces}, mixed LOD={drawList.Count(t=>uploaded[t].Volume && t.Step>1)}, native sections={nativeSections.Count}, climate patches={coverage.ClimateCount}, owned columns={ownership.OwnedColumns}, GPU terrain={ReservedBytes>>20} MiB, resident mesh={tileBytes>>20} MiB, cube quads={rectangles}, model quads={modelFaces}, decoded={stream.CacheBytes>>20} MiB, pending GPU={waitingForSpace.Count}, overview={previousView?.Overview}";
     }
 
@@ -360,6 +413,7 @@ internal sealed class HorizonRenderer : IRenderer
         NativeFadeDistance = 0;
         api.Event.UnregisterRenderer(projectionPass, EnumRenderStage.Before);
         api.Event.UnregisterRenderer(this, EnumRenderStage.Opaque);
+        api.Event.UnregisterRenderer(this, EnumRenderStage.OIT);
         foreach (var mesh in uploaded.Values) mesh.Ref?.Dispose();
         uploaded.Clear(); batch?.Dispose(); nativeSections.Dispose(); coverage.Dispose(); depth.Dispose(); materials.Dispose(); shader?.Dispose();
     }

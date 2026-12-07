@@ -51,6 +51,41 @@ internal static class SurfaceCapture
     private static bool AirPalette(IChunkBlocks blocks) => blocks is ChunkData data &&
         (data.blocksLayer?.paletteCount ?? 0)<=1 && (data.fluidsLayer?.paletteCount ?? 0)<=1;
 
+    // Called while the chunk's solid and fluid layers are read-locked.
+    private static void CopyBlocks(IChunkBlocks data,Span<int> ids)
+    {
+        if (data is ChunkData native)
+        {
+            var solid=native.blocksLayer;
+            var fluid=native.fluidsLayer;
+            var single=(solid?.paletteCount??0)<=1 ? fluid : (fluid?.paletteCount??0)<=1 ? solid : null;
+            if (single?.palette!=null)
+            {
+                for (int i=0;i<ids.Length;i++) ids[i]=single.GetUnsafe(i);
+                return;
+            }
+            for (int i=0;i<ids.Length;i++) ids[i]=native.GetBlockIdUnsafe(i,BlockLayersAccess.Default);
+        }
+        else for (int i=0;i<ids.Length;i++) ids[i]=data[i];
+    }
+
+    private static byte[] ReadSunlight(IChunkLight light)
+    {
+        var sky=new byte[32768];
+        if (light is ChunkData {lightLayer:{} layer})
+        {
+            layer.readWriteLock.AcquireReadLock();
+            try
+            {
+                if (layer.palette!=null)
+                    for (int i=0;i<sky.Length;i++) sky[i]=(byte)(layer.GetUnsafe(i)&31);
+            }
+            finally { layer.readWriteLock.ReleaseReadLock(); }
+        }
+        else for (int i=0;i<sky.Length;i++) sky[i]=(byte)light.GetSunlight(i);
+        return sky;
+    }
+
     // Use a finished terrain pass's water voxels only in a wholly submerged
     // column. The height maps alone cannot distinguish a shoreline from a lake.
     internal static bool IsDeepSeaLevel(ushort[]? rain,ushort[]? terrain,int maxY,int seaLevel)
@@ -104,8 +139,14 @@ internal static class SurfaceCapture
 
     internal static SurfaceColumn? Read(int mapHeight, IList<Block> blocks, ColumnPos pos, IMapChunk? map,
         System.Func<int, IWorldChunk?> getChunk, SurfaceSource source, ICoreClientAPI? client = null, bool includeVolume=true,bool privateChunks=false)
+        => ReadSteps(mapHeight,blocks,pos,map,getChunk,source,client,includeVolume,privateChunks,false).FirstOrDefault();
+
+    // The client may pause between sections or rows. Only complete columns
+    // are published, and every chunk read lock is released before yielding.
+    internal static IEnumerable<SurfaceColumn?> ReadSteps(int mapHeight,IList<Block> blocks,ColumnPos pos,IMapChunk? map,
+        System.Func<int,IWorldChunk?> getChunk,SurfaceSource source,ICoreClientAPI? client,bool includeVolume=true,bool privateChunks=false,bool sliced=true)
     {
-        if (map?.RainHeightMap is not { Length: 1024 } rain) return null;
+        if (map?.RainHeightMap is not { Length: 1024 } rain) yield break;
         var column = new SurfaceColumn(source);
         var chunks = new IWorldChunk?[(mapHeight + 31) / 32];
         var blockPos = new BlockPos(0);
@@ -115,8 +156,11 @@ internal static class SurfaceCapture
         int first = Math.Max(0,(minY - 24) >> 5);
         IWorldChunk? Layer(int cy) => chunks[cy] ??= getChunk(cy);
         int last = HighestSection(mapHeight,Math.Max((int)map.YMax,rain.Max()),Layer);
-        if (last<0) return null;
-        if (last >= first && last-first < 16 && includeVolume)
+        if (last<0) yield break;
+        // The wire format holds sixteen sections. On the client a taller band
+        // is a temporary snapshot for the cache worker, never a live chunk.
+        bool tall=last-first>=VoxelVolume.MaxSections;
+        if (last>=first && includeVolume && (!tall || sliced))
         {
             var sections = new VoxelVolume.Section[last-first+1];
             int[] ids = System.Buffers.ArrayPool<int>.Shared.Rent(32768);
@@ -124,10 +168,15 @@ internal static class SurfaceCapture
             {
                 for (int cy = first; cy <= last; cy++)
                 {
+                    if (sliced) yield return null;
                     var c = Layer(cy);
-                    if (c == null || c.Disposed || c is IClientChunk { LoadedFromServer: false }) break;
+                    if (!Available(c))
+                    {
+                        if (sliced && source==SurfaceSource.Observed) yield break;
+                        break;
+                    }
                     VoxelVolume.Section section;
-                    c.AcquireBlockReadLock();
+                    c!.AcquireBlockReadLock();
                     try
                     {
                         var data = c.Data;
@@ -136,19 +185,14 @@ internal static class SurfaceCapture
                             sections[cy-first]=new([0],[],0);
                             continue;
                         }
-                        if (data is ChunkData native)
-                            for (int j=0;j<32768;j++) ids[j]=native.GetBlockIdUnsafe(j,BlockLayersAccess.Default);
-                        else
-                            for (int j=0;j<32768;j++) ids[j]=data[j];
+                        CopyBlocks(data,ids.AsSpan(0,32768));
+                        // Outside the map a partial top section represents air.
+                        if (tall && mapHeight-cy*32<32) Array.Clear(ids,(mapHeight-cy*32)*1024,((cy+1)*32-mapHeight)*1024);
                         section=VoxelVolume.Section.Pack(ids.AsSpan(0,32768));
-                        if (section.Palette.Any(id=>(uint)id<blocks.Count &&
+                        if (!tall && section.Palette.Any(id=>(uint)id<blocks.Count &&
                             blocks[id].BlockMaterial is EnumBlockMaterial.Leaves or EnumBlockMaterial.Plant) &&
                             c.Lighting is {IsNull:false} light)
-                        {
-                            var sky=new byte[32768];
-                            for (int j=0;j<sky.Length;j++) sky[j]=(byte)light.GetSunlight(j);
-                            section.Sky=sky;
-                        }
+                            section.Sky=ReadSunlight(light);
                     }
                     finally { c.ReleaseBlockReadLock(); }
                     sections[cy-first] = section;
@@ -180,12 +224,13 @@ internal static class SurfaceCapture
                 ? MaterialColor(block) : ColorUtil.ReverseColorBytes(block.GetColor(client,blockPos));
             return palette[id]=rgb;
         }
-        Span<int> tops = stackalloc int[1024];
-        tops.Fill(-1);
+        int[] tops = new int[1024];
+        Array.Fill(tops,-1);
         bool survey=source==SurfaceSource.TerrainSnapshot;
         int remaining = tops.Length;
         for (int cy = last; cy >= 0 && remaining > 0; cy--)
         {
+            if (sliced) yield return null;
             int high = Math.Min(31, mapHeight-1 - cy * 32);
             if (column.Volume is {} volume && cy >= volume.First && cy < volume.First + volume.Sections.Length)
             {
@@ -198,7 +243,7 @@ internal static class SurfaceCapture
             if (chunk == null || chunk.Disposed || chunk is IClientChunk { LoadedFromServer: false })
             {
                 if (survey) break;
-                return null;
+                yield break;
             }
             chunk.AcquireBlockReadLock();
             try
@@ -216,13 +261,14 @@ internal static class SurfaceCapture
         for (int z = 0; z < 32; z += SurfaceColumn.Step)
         for (int x = 0; x < 32; x += SurfaceColumn.Step, i++)
         {
+            if (sliced && (i&127)==0) yield return null;
             int y = tops[i];
             if (y < 0) continue;
             int id = ReadId(x,y,z);
             if (id <= 0 || id >= blocks.Count)
             {
                 if (survey) continue;
-                return null;
+                yield break;
             }
             if (Cover(blocks[id]))
             {
@@ -235,7 +281,7 @@ internal static class SurfaceCapture
                     int next=ReadId(x,below,z);
                     if (next<0)
                     {
-                        if (!survey) return null;
+                        if (!survey) yield break;
                         break;
                     }
                     if (next>0 && next<blocks.Count)
@@ -265,7 +311,7 @@ internal static class SurfaceCapture
         {
             bool available=true;
             for (int cy=first;cy<=last;cy++) available &= Available(Layer(cy));
-            if (available && last-first<16)
+            if (available && last-first<VoxelVolume.MaxSections)
             {
                 // Copy native layers in their contiguous order under one read
                 // lock per section. Sampling every X/Z must not relock the
@@ -282,10 +328,7 @@ internal static class SurfaceCapture
                             var data=chunk.Data;
                             int start=(cy-first)*32768;
                             if (AirPalette(data)) Array.Clear(ids,start,32768);
-                            else if (data is ChunkData native)
-                                for (int j=0;j<32768;j++) ids[start+j]=native.GetBlockIdUnsafe(j,BlockLayersAccess.Default);
-                            else
-                                for (int j=0;j<32768;j++) ids[start+j]=data[j];
+                            else CopyBlocks(data,ids.AsSpan(start,32768));
                         }
                         finally { chunk.ReleaseBlockReadLock(); }
                     }
@@ -297,7 +340,7 @@ internal static class SurfaceCapture
             }
             else if (available) column.FarVoxels=FarSurface.Capture(column,first*32,Math.Min(mapHeight,(last+1)*32),ReadId);
         }
-        return column;
+        yield return column;
     }
 
     internal static int FindTops(Span<int> tops, int sectionY, int highest, System.Func<int,int> blockAt)

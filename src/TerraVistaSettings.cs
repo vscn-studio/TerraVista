@@ -7,6 +7,17 @@ public sealed class TerraVistaConfig
     public int HorizonDistanceBlocks { get; set; } = 3072;
     public bool UseServerAssistance { get; set; } = true;
     public int PreloadDistanceBlocks { get; set; } = 512;
+    public TextureOptimizationSettings TextureOptimization { get; set; } = new();
+}
+
+public sealed class TextureOptimizationSettings
+{
+    public bool Enabled { get; set; }
+    public int MaxTextureResolution { get; set; } = 32;
+    public int MinTextureResolution { get; set; } = 4;
+    public bool DistanceBasedScaling { get; set; } = true;
+    public bool GenerateMipmaps { get; set; } = true;
+    public bool CacheProcessedTextures { get; set; } = true;
 }
 
 internal static class TerraVistaSettings

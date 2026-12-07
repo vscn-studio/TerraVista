@@ -26,13 +26,16 @@ internal sealed class HorizonBatch : IDisposable
     public long ReservedBytes=>pages.Sum(p=>(long)p.Capacity*GeometryTexel.Bytes);
     private readonly int pageLimit=GL.GetInteger(GetPName.MaxTextureBufferSize);
     private readonly List<Page> pages = [];
-    private readonly List<(Page Page, int First, int Count)> ranges = [];
+    private readonly List<(Page Page, int First, int Count,bool Transparent)> ranges = [];
     private readonly int program, metadata, commands, quadIndices;
     private readonly int tileCount, viewProjection, cameraBlock, cameraOffset, radius, nativeOrigin;
     private GpuCluster[] bounds = [];
     private HorizonTile[] tiles = [];
     private uint[] diagnostics = [];
     private int count;
+    private readonly float[] lastMatrix=new float[16];
+    private (double X,double Y,double Z,float Distance,int Native) lastCull;
+    private bool cullValid;
     public int Submissions { get; private set; }
 
     internal sealed class Page : IDisposable
@@ -174,7 +177,10 @@ internal sealed class HorizonBatch : IDisposable
             if (slot==null)
             {
                 int available=(int)((budget-ReservedBytes)/GeometryTexel.Bytes);
-                int size=Math.Min(Math.Min(pageLimit,available),Math.Max(131072,capacity));
+                // Grow from 2 to 8 MiB pages as coverage fills, keeping sparse
+                // worlds cheap and reducing multi-draw submissions in dense ones.
+                int target=131072<<Math.Min(2,pages.Count);
+                int size=Math.Min(Math.Min(pageLimit,available),Math.Max(target,capacity));
                 if (size<capacity) return null;
                 var page=new Page(size,quadIndices,metadata);
                 pages.Add(page); slot=page.Allocate(capacity)!;
@@ -201,25 +207,31 @@ internal sealed class HorizonBatch : IDisposable
 
     public void SetSelection(IEnumerable<Item> selected)
     {
-        count = 0; ranges.Clear();
+        count = 0; ranges.Clear(); cullValid=false;
         int oldArray = GL.GetInteger(GetPName.ArrayBufferBinding);
         int oldCapacity = bounds.Length;
         foreach (var group in selected.GroupBy(item => item.Slot.Page))
         {
             var page = group.Key;
-            int first = count;
-            foreach (var item in group)
+            for (int pass=0;pass<2;pass++)
             {
-                var clusters=item.Slot.Clusters;
-                if (count+clusters.Length>bounds.Length)
+                int first=count;
+                foreach (var item in group)
                 {
-                    int capacity=Math.Max(count+clusters.Length,Math.Max(64,bounds.Length*2));
-                    Array.Resize(ref bounds, capacity); Array.Resize(ref tiles, capacity);
+                    foreach (var cluster in item.Slot.Clusters)
+                    {
+                        if ((cluster.Direction>=8)!=(pass==1)) continue;
+                        if (count==bounds.Length)
+                        {
+                            int capacity=Math.Max(64,count*2);
+                            Array.Resize(ref bounds,capacity); Array.Resize(ref tiles,capacity);
+                        }
+                        bounds[count]=cluster; tiles[count++]=item.Tile;
+                    }
                 }
-                Array.Fill(tiles,item.Tile,count,clusters.Length);
-                clusters.CopyTo(bounds,count); count+=clusters.Length;
+                if (count==first) continue;
+                ranges.Add((page,first,count-first,pass==1));
             }
-            ranges.Add((page, first, count - first));
         }
         if (count == 0) return;
         if (oldCapacity != bounds.Length)
@@ -251,17 +263,19 @@ internal sealed class HorizonBatch : IDisposable
         }
     }
 
-    public void Draw(int terrainProgram, int blockLocation, float[] matrix, Vec3d camera, float distance, NativeSections native,bool cull)
+    public void Draw(int terrainProgram, int blockLocation, float[] matrix, Vec3d camera, float distance, NativeSections native,bool cull,bool transparent)
     {
         Submissions = 0;
         if (count == 0) return;
+        var key=(camera.X,camera.Y,camera.Z,distance,native.Revision);
+        cull=cull && (!cullValid || key!=lastCull || !matrix.AsSpan().SequenceEqual(lastMatrix));
         int oldVao = GL.GetInteger(GetPName.VertexArrayBinding);
         int oldIndirect = GL.GetInteger(GetPName.DrawIndirectBufferBinding);
-        int oldStorage = GL.GetInteger(GetPName.ShaderStorageBufferBinding);
+        int oldStorage = cull ? GL.GetInteger(GetPName.ShaderStorageBufferBinding) : 0;
         int activeTexture=GL.GetInteger(GetPName.ActiveTexture);
         GL.ActiveTexture(TextureUnit.Texture0+GeometryUnit);
         int previousTexture=GL.GetInteger(GetPName.TextureBindingBuffer);
-        var binding6 = Binding.Get(6); var binding7 = Binding.Get(7);
+        var binding6 = cull ? Binding.Get(6) : default; var binding7 = cull ? Binding.Get(7) : default;
         int x = (int)Math.Floor(camera.X), z = (int)Math.Floor(camera.Z);
         try
         {
@@ -275,12 +289,14 @@ internal sealed class HorizonBatch : IDisposable
                 GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer,7,commands);
                 GL.DispatchCompute((count+63)/64,1,1);
                 GL.MemoryBarrier(MemoryBarrierFlags.CommandBarrierBit | MemoryBarrierFlags.BufferUpdateBarrierBit);
+                lastCull=key; matrix.CopyTo(lastMatrix,0); cullValid=true;
             }
             GL.UseProgram(terrainProgram);
             GL.Uniform2(blockLocation, x, z);
             GL.BindBuffer(BufferTarget.DrawIndirectBuffer, commands);
             foreach (var range in ranges)
             {
+                if (range.Transparent!=transparent) continue;
                 GL.BindTexture(TextureTarget.TextureBuffer,range.Page.Texture);
                 GL.BindVertexArray(range.Page.Vao);
                 GL.MultiDrawElementsIndirect(PrimitiveType.Triangles, DrawElementsType.UnsignedInt,
@@ -294,23 +310,26 @@ internal sealed class HorizonBatch : IDisposable
             GL.ActiveTexture((TextureUnit)activeTexture);
             GL.UseProgram(terrainProgram); GL.BindVertexArray(oldVao);
             GL.BindBuffer(BufferTarget.DrawIndirectBuffer, oldIndirect);
-            binding6.Restore(6); binding7.Restore(7);
-            GL.BindBuffer(BufferTarget.ShaderStorageBuffer, oldStorage);
+            if (cull)
+            {
+                binding6.Restore(6); binding7.Restore(7);
+                GL.BindBuffer(BufferTarget.ShaderStorageBuffer, oldStorage);
+            }
         }
     }
 
     // Read back the actual nonempty GPU commands only when the player requests diagnostics.
     public void Inspect(Action<HorizonTile> visible)
     {
-        if (count == 0 || Submissions == 0) return;
+        if (count == 0) return;
         if (diagnostics.Length < count * 5) diagnostics = new uint[bounds.Length * 5];
         int old = GL.GetInteger(GetPName.ArrayBufferBinding);
         GL.BindBuffer(BufferTarget.ArrayBuffer, commands);
         GL.GetBufferSubData(BufferTarget.ArrayBuffer, IntPtr.Zero, count * DrawBytes, diagnostics);
         GL.BindBuffer(BufferTarget.ArrayBuffer, old);
-        HorizonTile? previous=null;
+        var seen=new HashSet<HorizonTile>();
         for (int i=0;i<count;i++)
-            if (diagnostics[i*5]>0 && previous!=tiles[i]) { previous=tiles[i]; visible(tiles[i]); }
+            if (diagnostics[i*5]>0 && seen.Add(tiles[i])) visible(tiles[i]);
     }
 
     public void Dispose()

@@ -74,6 +74,7 @@ internal static class FarMesher
         for (int x=0;!any && x<width;x+=32) any=store.HasCoverage(new(witness.X+x/32,witness.Z+z/32));
         if (!any) return new(tile,new MeshData(4,6),0,0,0,witness,0,false,false,new byte[cols*cols],Lightweight:lightweight);
         bool fine=view.UsesDetailedMesh(tile);
+        bool farModels=view.UsesFarModels(tile);
         int unit=fine ? 1 : Unit;
         int spacing=Spacing(tile.Step,lightweight);
         int nx=(width+unit-1)/unit,nz=(depth+unit-1)/unit;
@@ -297,6 +298,7 @@ internal static class FarMesher
                 // distributed columns. Buildings and terrain retain all faces.
                 if (!fine && info.Cutout && modelVertices>=modelBudget) break;
                 int occupied=0,blockers=0;
+                bool enclosed=farModels && info.HideEnclosedFoliage;
                 for (int side=0;side<6;side++)
                 {
                     int id=side switch
@@ -306,9 +308,11 @@ internal static class FarMesher
                         3=>Occupant(At(x,z-1),y,models),_=>Occupant(At(x,z+1),y,models)
                     };
                     if (models.CullsFace(id,run.Material,side,false)) occupied|=1<<side;
-                    if (id<0 || models.Info(id) is {Occludes:true} or {Cutout:true}) blockers|=1<<side;
+                    var adjacent=models.Info(id);
+                    if (enclosed && side<5 && (id<=0 || !VoxelModels.CoversFoliage(info,adjacent,side))) enclosed=false;
+                    if (id<0 || adjacent.Occludes || adjacent.Cutout) blockers|=1<<side;
                 }
-                if (occupied==63) continue;
+                if (enclosed || occupied==63) continue;
                 int before=mesh.VerticesCount;
                 int shade=info.Cutout?VoxelModels.CanopyLight(run.Top-1-y,blockers):255;
                 models.Append(mesh,tile,run.Material,x,y,z,occupied,fineModels,shade,color,

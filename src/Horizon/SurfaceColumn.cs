@@ -39,6 +39,12 @@ internal sealed class SurfaceColumn(SurfaceSource source)
     public bool Legacy { get; private set; }
     public VoxelVolume? Volume { get; set; }
     public FarSurface? FarVoxels { get; set; }
+    internal void CompactTallVolume()
+    {
+        if (Volume is not {Sections.Length: > VoxelVolume.MaxSections} snapshot) return;
+        FarVoxels=FarSurface.Capture(this,snapshot.Bottom,snapshot.Top,snapshot.Get);
+        Volume=null;
+    }
     // Reserve space for the lazy surface and cover split tables as well.
     internal int ReservedBytes => 12288+(FarVoxels?.Bytes??0)+(layers?.Count(l=>l!=null)??0)*13312+
         (Volume?.Sections.Sum(s=>128+s.Palette.Length*4+s.Words.Length*8+(s.Sky?.Length??0))??0);

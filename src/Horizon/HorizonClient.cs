@@ -14,7 +14,10 @@ internal sealed class HorizonClient : IDisposable
     private readonly ClientMain game;
     private readonly ServerPacketHandler<Packet_Server> originalChannels;
     private IClientNetworkChannel? channel;
-    private readonly long tick;
+    private readonly long tick,captureTick;
+    private IEnumerator<SurfaceColumn?>? capture;
+    private SurfaceColumn? captured;
+    private ColumnPos activeColumn;
     private SurfaceStream? stream;
     internal SurfaceStream? Stream => stream;
     private HorizonRenderer? renderer;
@@ -45,6 +48,7 @@ internal sealed class HorizonClient : IDisposable
         api.Event.ChunkDirty += ChunkDirty;
         api.Event.BlockChanged += BlockChanged;
         tick = api.Event.RegisterGameTickListener(Tick, 80);
+        captureTick=api.Event.RegisterGameTickListener(Capture,16);
     }
 
     private void AtlasChanged()
@@ -80,7 +84,7 @@ internal sealed class HorizonClient : IDisposable
         string path = SurfaceStore.DatabasePath(Path.Combine(GamePaths.Cache, "TerraVista"), api.World.SavegameIdentifier);
         var models=new VoxelModels(api);
         stream = new(path, b.MapSizeX, b.MapSizeZ, api.Logger,models);
-        renderer = new(api, stream, config.HorizonDistanceBlocks,models);
+        renderer = new(api, stream, config.HorizonDistanceBlocks,models,config.TextureOptimization??new());
         api.Logger.Notification("TerraVista horizon ready (radius {0} blocks).", config.HorizonDistanceBlocks);
     }
 
@@ -151,35 +155,11 @@ internal sealed class HorizonClient : IDisposable
         var view = new ViewRequest(((int)cam.X & -32) + 16, ((int)cam.Z & -32) + 16,
             config.HorizonDistanceBlocks, native, heading, assist, serverLimit,MathF.Sqrt(game.frustumCuller.lod0BiasSq),
             Math.Max(0,((int)cam.Y-b.MapSizeY)&-128),overview,pitch,Math.Max(0,((int)cam.Y-ground)&-32),
-            config.PreloadDistanceBlocks);
+            config.PreloadDistanceBlocks,(float)Math.Sqrt(game.frustumCuller.lod2BiasSq));
         if (view != previous)
         {
             previous = view;
             stream.SetView(view);
-        }
-        long start = Stopwatch.GetTimestamp();
-        for (int i = 0; i < 8; i++)
-        {
-            ColumnPos key;
-            lock (captures)
-            {
-                if (!captures.TryDequeue(out key)) break;
-                captureKeys.Remove(key);
-            }
-            var map = b.GetMapChunk(key.X, key.Z);
-            var data = SurfaceCapture.Read(api.World, key, map, y => b.GetChunk(key.X, y, key.Z), SurfaceSource.Observed, api);
-            if (data != null)
-            {
-                var patch=SurfaceClimate.Origin(key);
-                if (!observedClimate.Contains(patch) &&
-                    SurfaceClimate.Sample(patch,b.RegionSize,(x,z)=>b.GetMapRegion(x,z)?.ClimateMap) is {} climate)
-                {
-                    stream.OfferClimate(patch,climate);
-                    observedClimate.Add(patch);
-                }
-                if (stream.Offer(key, data)) observed++; else QueueCapture(key);
-            }
-            if (Stopwatch.GetElapsedTime(start).TotalMilliseconds >= 1.5) break;
         }
         if (!assist || channel == null) return;
         long now = Environment.TickCount64;
@@ -214,6 +194,48 @@ internal sealed class HorizonClient : IDisposable
         }
     }
 
+    private void Capture(float dt)
+    {
+        if (disposed || stream==null || api.World.Player?.Entity?.Pos.Dimension!=0) return;
+        var b=api.World.BlockAccessor;
+        long start=Stopwatch.GetTimestamp();
+        do
+        {
+            if (capture==null && captured==null)
+            {
+                ColumnPos key;
+                lock (captures)
+                {
+                    if (!captures.TryDequeue(out key)) break;
+                    captureKeys.Remove(key);
+                }
+                activeColumn=key;
+                capture=SurfaceCapture.ReadSteps(b.MapSizeY,api.World.Blocks,key,b.GetMapChunk(key.X,key.Z),
+                    y=>b.GetChunk(key.X,y,key.Z),SurfaceSource.Observed,api).GetEnumerator();
+            }
+            if (capture!=null)
+            {
+                bool advanced=capture.MoveNext();
+                captured=advanced ? capture.Current : null;
+                if (advanced && captured==null) continue;
+                capture.Dispose(); capture=null;
+            }
+            if (captured==null) continue;
+            // A dirty event during a sliced read already queued a fresh sample.
+            lock (captures) if (captureKeys.Contains(activeColumn)) { captured=null; continue; }
+            // Keep a completed observation through worker backpressure.
+            if (!stream.Offer(activeColumn,captured)) break;
+            captured=null; observed++;
+            var patch=SurfaceClimate.Origin(activeColumn);
+            if (!observedClimate.Contains(patch) &&
+                SurfaceClimate.Sample(patch,b.RegionSize,(x,z)=>b.GetMapRegion(x,z)?.ClimateMap) is {} climate)
+            {
+                stream.OfferClimate(patch,climate);
+                observedClimate.Add(patch);
+            }
+        } while (Stopwatch.GetElapsedTime(start).TotalMilliseconds<0.8);
+    }
+
     public string SetOverview(bool enabled)
     {
         overview=enabled;
@@ -243,6 +265,7 @@ internal sealed class HorizonClient : IDisposable
 
     private void Close()
     {
+        capture?.Dispose(); capture=null; captured=null;
         renderer?.Dispose(); renderer = null;
         stream?.Dispose(); stream = null;
         lock (captures) { captures.Clear(); captureKeys.Clear(); }
@@ -259,6 +282,7 @@ internal sealed class HorizonClient : IDisposable
         api.Event.BlockTexturesLoaded -= AtlasChanged; api.Event.ReloadTextures -= AtlasChanged;
         api.Event.ChunkDirty -= ChunkDirty; api.Event.BlockChanged -= BlockChanged;
         api.Event.UnregisterGameTickListener(tick);
+        api.Event.UnregisterGameTickListener(captureTick);
         Close();
     }
 }

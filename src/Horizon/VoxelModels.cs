@@ -10,7 +10,8 @@ namespace TerraVista;
 internal sealed class VoxelModels
 {
     internal readonly record struct BlockInfo(bool Hidden, bool Model, bool Occludes, bool Cutout, bool TopSoil, int Color,int Maps=0,float LiquidInset=0,EnumBlockMaterial Collapse=default,
-        bool Rotate=false,float SizeAdjust=0,int DrawOffset=0,bool VaryY=false,bool Water=false,EnumFaceCullMode CullMode=EnumFaceCullMode.Default,byte OpaqueFaces=0);
+        bool Rotate=false,float SizeAdjust=0,int DrawOffset=0,bool VaryY=false,bool Water=false,EnumFaceCullMode CullMode=EnumFaceCullMode.Default,byte OpaqueFaces=0,bool Transparent=false,
+        bool HideEnclosedFoliage=false);
     internal static readonly BlockFacing[] NativeFaces=[BlockFacing.UP,BlockFacing.WEST,BlockFacing.EAST,BlockFacing.NORTH,BlockFacing.SOUTH,BlockFacing.DOWN];
     private static readonly int[] Opposite=[5,2,1,4,3,0];
     internal readonly record struct ModelVertex(Vector3 Position, Vector2 Uv,int Normal=-1,byte Wind=0);
@@ -20,6 +21,7 @@ internal sealed class VoxelModels
     internal const int DetailFlag = 1 << 21;
     private const int MissingTexture = 7 << 12;
     internal const int CutoutFlag = 1 << 22;
+    internal const int TransparentFlag = 1 << 23;
     private readonly BlockInfo[] blocks;
     private readonly byte[] sunLevels=Enumerable.Range(0,32).Select(i=>(byte)(255*i/31)).ToArray();
     public int OpenSkyLevel { get; }=31;
@@ -63,7 +65,9 @@ internal sealed class VoxelModels
                 cutout, b.DrawType == EnumDrawType.TopSoil, SurfaceCapture.MaterialColor(b),tint,inset,
                 b.FaceCullMode==EnumFaceCullMode.CollapseMaterial ? b.BlockMaterial : default,
                 b.RandomizeRotations,b.RandomSizeAdjust,b.RandomDrawOffset,b.RandomizeAxes==EnumRandomizeAxes.XYZ,
-                b.BlockMaterial==EnumBlockMaterial.Water && b.DrawType==EnumDrawType.Liquid,b.FaceCullMode,opaqueFaces);
+                b.BlockMaterial==EnumBlockMaterial.Water && b.DrawType==EnumDrawType.Liquid,b.FaceCullMode,opaqueFaces,
+                b.RenderPass==EnumChunkRenderPass.Transparent,cutout && b.Lod0Shape!=null &&
+                b.FaceCullMode==EnumFaceCullMode.CollapseMaterial && b.Lod2Shape==null);
         }
     }
 
@@ -80,9 +84,11 @@ internal sealed class VoxelModels
         bool bareSoil=info.TopSoil && axis>=5;
         bool oneSided=(info.TopSoil || info.Occludes) && info.CullMode!=EnumFaceCullMode.NeverCull;
         return (bareSoil ? 0 : info.Maps)|(info.Cutout?1<<16:0)|(info.Water?1<<17:0)|
-            (oneSided?1<<18:0)|(bareSoil?1<<19:0);
+            (oneSided?1<<18:0)|(bareSoil?1<<19:0)|(info.Transparent || info.Water ? TransparentFlag : 0);
     }
     public byte Sunlight(int level) => sunLevels[level];
+    public static bool CoversFoliage(BlockInfo self,BlockInfo other,int side) =>
+        self.Collapse==other.Collapse || (other.OpaqueFaces&(1<<Opposite[side]))!=0;
     public bool CullsFace(int adjacent,int id,int side,bool solid)
     {
         if (adjacent<=0) return adjacent==-1;
@@ -283,6 +289,7 @@ internal sealed class VoxelModels
             if (Info(b.Id).Cutout) flags|=CutoutFlag;
             int rawPass=face<mesh.RenderPassCount ? mesh.RenderPassesAndExtraBits[face] : -1;
             var pass=rawPass<0 ? b.RenderPass : (EnumChunkRenderPass)(rawPass&1023);
+            if (pass==EnumChunkRenderPass.Transparent) flags|=TransparentFlag;
             int nativeFlags=(mesh.Flags?[primitive.A]??0)|(b.VertexFlags?.All??0);
             int cut=pass switch
             {

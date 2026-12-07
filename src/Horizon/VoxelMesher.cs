@@ -15,6 +15,7 @@ internal static class VoxelMesher
         int cols=tile.Size/32;
         if (tile.Step>8) return null;
         bool fineModels=view?.NeedsFineModels(tile)??true;
+        bool farModels=view?.UsesFarModels(tile)??false;
         var mesh=new MeshData(256,384,withUv:true,withRgba:true,withFlags:true);
         var faces=new Face[6*1024];
         int min=int.MaxValue,max=0,witness=0,count=0;
@@ -74,20 +75,21 @@ internal static class VoxelMesher
                 if (y>=point.Height) return 0;
                 return point.Material<0 ? -point.Material : -1;
             }
-            void Model(int x,int y,int z,int id,int occ,int tint)
+            void Model(int x,int y,int z,int id,int occ,int tint,ReadOnlySpan<int> neighboursByFace)
             {
                 var info=models.Info(id);
                 bool detailed=tile.Step<=2 && info.Collapse==default;
+                bool enclosed=farModels && info.HideEnclosedFoliage;
                 int blockers=0;
                 for (int side=0;side<6;side++)
                 {
-                    var off=Offsets[side];
-                    int ax=x+off.X,az=z+off.Z,h=y+off.Y;
-                    int adjacent=(uint)ax<32 && (uint)az<32 ? vol.Get(ax,h,az) : At(ax,h,az,side);
+                    int adjacent=neighboursByFace[side];
                     var next=models.Info(adjacent);
+                    if (enclosed && side<5 && (adjacent<=0 || !VoxelModels.CoversFoliage(info,next,side))) enclosed=false;
                     if (adjacent==-1 || next.Occludes || next.Cutout) blockers|=1<<side;
                     if (side<5 && tile.Step<=2 && adjacent!=-1 && !next.Occludes && info.Collapse!=next.Collapse) detailed=true;
                 }
+                if (enclosed) return;
                 int shade=info.Cutout ? VoxelModels.CanopyLight((int)leaves[z*32+x].Height-y-1,blockers) : 255;
                 Span<byte> light=stackalloc byte[7];
                 int own=vol.SkyAt(x,y,z);
@@ -114,6 +116,7 @@ internal static class VoxelMesher
                 if (before==mesh.VerticesCount) return;
                 min=Math.Min(min,y-1); max=Math.Max(max,y+2); witness=Math.Max(witness,y+1);
             }
+            Span<int> neighboursByFace=stackalloc int[6];
             for (int sec=0;sec<vol.Sections.Length;sec++)
             {
                 var section=vol.Sections[sec];
@@ -135,11 +138,13 @@ internal static class VoxelMesher
                         if (info.Hidden) continue;
                         int occ=0;
                         int above=At(x,y+1,z,0);
+                        neighboursByFace[0]=above;
                         if (models.CullsFace(above,id,0,!info.Model)) occ=1;
                         for (int side=1;side<6;side++)
                         {
                             var off=Offsets[side];
                             int adjacent=At(x+off.X,y+off.Y,z+off.Z,side);
+                            neighboursByFace[side]=adjacent;
                             if (models.CullsFace(adjacent,id,side,!info.Model) || side==5 && y==vol.Bottom) occ|=1<<side;
                         }
                         if (occ==63) continue;
@@ -147,7 +152,7 @@ internal static class VoxelMesher
                             leaves[cell].Material==id ? leaves[cell].Rgb : info.Color;
                         int tint=Color(rgb);
                         min=Math.Min(min,y-1); max=Math.Max(max,y+2); witness=Math.Max(witness,y+1);
-                        if (info.Model) { Model(x,y,z,id,occ,tint); continue; }
+                        if (info.Model) { Model(x,y,z,id,occ,tint,neighboursByFace); continue; }
                         bool buried=info.TopSoil && ((occ&1)!=0 || y+1>=vol.Top && samples[cell].Height>y+1);
                         for (int side=0;side<6;side++)
                         {

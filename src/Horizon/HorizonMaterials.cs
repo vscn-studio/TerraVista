@@ -14,17 +14,20 @@ internal sealed class HorizonMaterials : IDisposable
     private const int Entries=16, OverlayFlag=1<<14;
     private readonly ICoreClientAPI api;
     private readonly bool[] resolved;
-    private readonly VoxelModels models;
+    public HorizonTextureCache Cache { get; }
     private readonly float[] table, row=new float[Width*4];
     private readonly HashSet<int> changed=[];
     private readonly int lookup;
     private readonly int[] previousTextures=new int[16];
+    private readonly int[] touched=new int[16];
+    private int touchedCount;
     private readonly int climateSampler=GL.GenSampler();
     private int previousUnit,previousClimateSampler;
     public int Count { get; private set; }
-    public HorizonMaterials(ICoreClientAPI api,VoxelModels models)
+    public HorizonMaterials(ICoreClientAPI api,TextureOptimizationSettings settings)
     {
-        this.api=api; this.models=models;
+        this.api=api;
+        Cache=new(api,settings,PublishSprite);
         resolved=new bool[api.World.Blocks.Count];
         int height=(resolved.Length*Entries+Width-1)/Width;
         table=new float[Width*height*4];
@@ -37,23 +40,6 @@ internal sealed class HorizonMaterials : IDisposable
         GL.BindTexture(TextureTarget.Texture2D,old);
         GL.SamplerParameter(climateSampler,SamplerParameterName.TextureMagFilter,(int)TextureMagFilter.Linear);
         GL.SamplerParameter(climateSampler,SamplerParameterName.TextureMinFilter,(int)TextureMinFilter.NearestMipmapLinear);
-    }
-    public bool Include(MeshData mesh)
-    {
-        // All four vertices of a voxel face carry its block ID.
-        mesh.Flags??=new int[mesh.VerticesCount];
-        bool waterSurface=false;
-        for (int i=0; i<mesh.VerticesCount; i+=4)
-        {
-            int id=(int)Math.Abs(mesh.Uv[2*i]);
-            if ((mesh.Flags[i] & VoxelModels.ModelFlag)!=0 || id<=0 || id>=resolved.Length) continue;
-            if (!resolved[id]) Resolve(id);
-            int axis=(int)mesh.Uv[2*i+1];
-            int flags=models.FaceFlags(id,axis);
-            waterSurface|=(flags&(1<<17))!=0 && axis==0;
-            Array.Fill(mesh.Flags,flags,i,4);
-        }
-        return waterSurface;
     }
     public void Include(int[] ids)
     {
@@ -91,7 +77,7 @@ internal sealed class HorizonMaterials : IDisposable
             int texel=id*Entries+face*2;
             int flags=(leaves?16:0) | (water?32:0);
             if (overlay>=0 && face!=5) flags |= OverlayFlag;
-            Define(texel*4,sub,flags);
+            Define(texel*4,sub,flags, !leaves && !water && b.RenderPass==EnumChunkRenderPass.Opaque && SurfaceCapture.UsesCubeFaces(b));
         }
         if (overlay>=0) Define((id*Entries+12)*4,overlay,0);
         if (water && b is IBlockFlowing liquid && liquid.FlowNormali is {} flow)
@@ -111,22 +97,32 @@ internal sealed class HorizonMaterials : IDisposable
         var u=atlas.UnknownTexturePosition;
         return u!=null && u.atlasNumber==p.atlasNumber && u.ContainsUV((p.x1+p.x2)*0.5f,(p.y1+p.y2)*0.5f) ? -1 : id;
     }
-    private void Define(int k,int sub,int flags)
+    private void Define(int k,int sub,int flags,bool cache=false)
     {
         var atlas=api.BlockTextureAtlas;
         if (sub<0 || sub>=atlas.Positions.Length || atlas.Positions[sub] is not {} p || p.atlasNumber>=8) return;
         table[k]=p.x1; table[k+1]=p.y1; table[k+2]=p.x2; table[k+3]=p.y2;
         int avg=atlas.GetAverageColor(sub);
         table[k+4]=(avg&255)/255f; table[k+5]=((avg>>8)&255)/255f; table[k+6]=((avg>>16)&255)/255f;
-        table[k+7]=p.atlasNumber+1+flags;
+        int cached=cache ? Cache.Register(sub,p,k+7) : 0;
+        table[k+7]=(p.atlasNumber+1)|flags|cached;
+    }
+    private void PublishSprite(int flagIndex,int flags)
+    {
+        table[flagIndex]=(int)table[flagIndex]|flags;
+        changed.Add(flagIndex/(Width*4));
     }
     private static readonly string[] Samplers=["atlas0","atlas1","atlas2","atlas3","atlas4","atlas5","atlas6","atlas7"];
     public void SaveBindings()
     {
         previousUnit=GL.GetInteger(GetPName.ActiveTexture);
+        touchedCount=0;
+        int pages=api.BlockTextureAtlas.AtlasTextures.Count;
         for (int i=0; i<previousTextures.Length; i++)
         {
+            if (i>=4+pages && i<=11 && !(i==11 && Cache.Texture!=0)) continue;
             GL.ActiveTexture(TextureUnit.Texture0+i);
+            touched[touchedCount++]=i;
             previousTextures[i]=GL.GetInteger(GetPName.TextureBinding2D);
             if (i==2) previousClimateSampler=GL.GetInteger(GetPName.SamplerBinding);
         }
@@ -149,17 +145,24 @@ internal sealed class HorizonMaterials : IDisposable
         if (atlas.Count==0) return;
         shader.BindTexture2D("colorAtlas",atlas[0].TextureId,2);
         GL.BindSampler(2,climateSampler);
-        for (int i=0;i<8;i++) shader.BindTexture2D(Samplers[i],atlas[Math.Min(i,atlas.Count-1)].TextureId,4+i);
+        Cache.Bind(shader);
+        for (int i=0;i<8;i++)
+        {
+            if (i<atlas.Count) shader.BindTexture2D(Samplers[i],atlas[i].TextureId,4+i);
+            else if (i==7 && Cache.Texture!=0) shader.BindTexture2D(Samplers[i],Cache.Texture,11);
+            else shader.Uniform(Samplers[i],4);
+        }
     }
     public void Unbind()
     {
-        for (int i=0; i<previousTextures.Length; i++)
+        for (int index=0; index<touchedCount; index++)
         {
+            int i=touched[index];
             GL.ActiveTexture(TextureUnit.Texture0+i);
             GL.BindTexture(TextureTarget.Texture2D,previousTextures[i]);
         }
         GL.BindSampler(2,previousClimateSampler);
         GL.ActiveTexture((TextureUnit)previousUnit);
     }
-    public void Dispose() { GL.DeleteSampler(climateSampler); GL.DeleteTexture(lookup); }
+    public void Dispose() { Cache.Dispose(); GL.DeleteSampler(climateSampler); GL.DeleteTexture(lookup); }
 }

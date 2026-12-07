@@ -1,0 +1,157 @@
+using System.Numerics;
+using OpenTK.Graphics.OpenGL;
+using Vintagestory.API.Client;
+
+namespace TerraVista;
+
+// A power-of-two cell stays in the same place at every mip level. Blit only
+// the requested sprite and build its levels before publishing its slot.
+internal sealed class HorizonTextureCache : IDisposable
+{
+    internal const int Grid=16;
+    private readonly ICoreClientAPI api;
+    private readonly TextureOptimizationSettings settings;
+    private sealed class Sprite(TextureAtlasPosition position,int firstLevel)
+    {
+        public readonly TextureAtlasPosition Position=position;
+        public readonly int FirstLevel=firstLevel;
+        public int Slot=-1;
+        public List<int>? Waiting=[];
+    }
+    private readonly Dictionary<int,Sprite> sprites=[];
+    private readonly Queue<Sprite> pending=[];
+    private readonly Action<int,int> publish;
+    private readonly int size, distanceLevels, lastLevel;
+    private int texture,readFbo,drawFbo;
+    private bool enabled;
+    public int Count { get; private set; }
+    public long Bytes { get; private set; }
+    public int Texture=>enabled ? texture : 0;
+    public string Statistics=>enabled ? $"{Count}/{Grid*Grid} sprites, {Bytes/1024} KiB allocated" : "off";
+
+    public HorizonTextureCache(ICoreClientAPI api,TextureOptimizationSettings settings,Action<int,int> publish)
+    {
+        this.api=api; this.settings=settings; this.publish=publish;
+        size=1<<BitOperations.Log2((uint)Math.Clamp(settings.MaxTextureResolution,4,64));
+        int min=1<<BitOperations.Log2((uint)Math.Clamp(settings.MinTextureResolution,1,size));
+        distanceLevels=settings.DistanceBasedScaling ? BitOperations.Log2((uint)(size/min)) : 0;
+        lastLevel=settings.GenerateMipmaps ? BitOperations.Log2((uint)size) : distanceLevels;
+        // Atlas page seven remains available to native model UVs on large modpacks.
+        enabled=settings.Enabled && settings.CacheProcessedTextures && api.BlockTextureAtlas.AtlasTextures.Count is >0 and <8;
+    }
+
+    // Bits 6..8 select the finest populated level, bits 15..23 the published
+    // atlas slot. The material table stores these integers exactly in a float.
+    private static int Flags(Sprite sprite) => ((sprite.Slot+1)<<15)|(sprite.FirstLevel<<6);
+
+    public int Register(int sub,TextureAtlasPosition pos,int flagIndex)
+    {
+        if (!enabled) return 0;
+        if (!sprites.TryGetValue(sub,out var sprite))
+        {
+            if (pending.Count+Count>=Grid*Grid) return 0;
+            var atlas=api.BlockTextureAtlas;
+            int w=(int)MathF.Round((pos.x2-pos.x1+2*atlas.SubPixelPaddingX)*atlas.Size.Width);
+            int h=(int)MathF.Round((pos.y2-pos.y1+2*atlas.SubPixelPaddingY)*atlas.Size.Height);
+            if (w!=h || w<1 || !BitOperations.IsPow2(w) || (uint)pos.atlasNumber>=atlas.AtlasTextures.Count) return 0;
+            int firstLevel=w<size ? BitOperations.Log2((uint)(size/w)) : 0;
+            if (firstLevel>lastLevel) return 0;
+            sprites.Add(sub,sprite=new(pos,firstLevel));
+            pending.Enqueue(sprite);
+        }
+        sprite.Waiting?.Add(flagIndex);
+        return sprite.Slot<0 ? 0 : Flags(sprite);
+    }
+
+    public void Prepare()
+    {
+        if (!enabled) return;
+        if (api.BlockTextureAtlas.AtlasTextures.Count>=8) { enabled=false; Dispose(); return; }
+        if (pending.Count==0) return;
+        int read=GL.GetInteger(GetPName.ReadFramebufferBinding),draw=GL.GetInteger(GetPName.DrawFramebufferBinding);
+        int bound=GL.GetInteger(GetPName.TextureBinding2D);
+        bool scissor=GL.IsEnabled(EnableCap.ScissorTest),srgb=GL.IsEnabled(EnableCap.FramebufferSrgb);
+        try
+        {
+            GL.Disable(EnableCap.ScissorTest); GL.Disable(EnableCap.FramebufferSrgb);
+            if (texture==0)
+            {
+                readFbo=GL.GenFramebuffer(); drawFbo=GL.GenFramebuffer();
+                texture=GL.GenTexture();
+                GL.BindTexture(TextureTarget.Texture2D,texture);
+                for (int level=0;level<=lastLevel;level++)
+                {
+                    int width=(Grid*size)>>level;
+                    GL.TexImage2D(TextureTarget.Texture2D,level,PixelInternalFormat.Rgba8,width,width,0,PixelFormat.Rgba,PixelType.UnsignedByte,IntPtr.Zero);
+                    Bytes+=(long)width*width*4;
+                }
+                GL.TexParameter(TextureTarget.Texture2D,TextureParameterName.TextureMaxLevel,lastLevel);
+                GL.TexParameter(TextureTarget.Texture2D,TextureParameterName.TextureMinFilter,(int)TextureMinFilter.LinearMipmapLinear);
+                GL.TexParameter(TextureTarget.Texture2D,TextureParameterName.TextureMagFilter,(int)TextureMagFilter.Nearest);
+            }
+            GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer,readFbo);
+            GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer,drawFbo);
+            GL.ReadBuffer(ReadBufferMode.ColorAttachment0); GL.DrawBuffer(DrawBufferMode.ColorAttachment0);
+            for (int n=0;n<2 && pending.TryDequeue(out var sprite);n++)
+            {
+                if (Copy(Count,sprite.Position,sprite.FirstLevel))
+                {
+                    sprite.Slot=Count++;
+                    foreach (int index in sprite.Waiting!) publish(index,Flags(sprite));
+                }
+                sprite.Waiting=null;
+            }
+        }
+        finally
+        {
+            GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer,read);
+            GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer,draw);
+            GL.BindTexture(TextureTarget.Texture2D,bound);
+            if (scissor) GL.Enable(EnableCap.ScissorTest);
+            if (srgb) GL.Enable(EnableCap.FramebufferSrgb);
+        }
+    }
+
+    private bool Copy(int slot,TextureAtlasPosition p,int firstLevel)
+    {
+        var atlas=api.BlockTextureAtlas;
+        int x=(int)MathF.Round((p.x1-atlas.SubPixelPaddingX)*atlas.Size.Width);
+        int y=(int)MathF.Round((p.y1-atlas.SubPixelPaddingY)*atlas.Size.Height);
+        int width=(int)MathF.Round((p.x2-p.x1+2*atlas.SubPixelPaddingX)*atlas.Size.Width);
+        int src=atlas.AtlasTextures[p.atlasNumber].TextureId;
+        GL.BindTexture(TextureTarget.Texture2D,src);
+        // When a pack supplies high-resolution textures, start with an aligned
+        // native mip so that a linear blit integrates the entire source area.
+        int mip=0;
+        while (width>2*size && ((x|y)&1)==0)
+        {
+            GL.GetTexLevelParameter(TextureTarget.Texture2D,mip+1,GetTextureParameter.TextureWidth,out int next);
+            if (next==0) return false;
+            x>>=1; y>>=1; width>>=1; mip++;
+        }
+        // Unaligned large source rectangles would require reading neighboring sprites.
+        if (width>2*size) return false;
+        for (int level=firstLevel;level<=lastLevel;level++)
+        {
+            int cell=size>>level,dx=slot%Grid*cell,dy=slot/Grid*cell;
+            GL.FramebufferTexture2D(FramebufferTarget.ReadFramebuffer,FramebufferAttachment.ColorAttachment0,TextureTarget.Texture2D,src,mip);
+            GL.FramebufferTexture2D(FramebufferTarget.DrawFramebuffer,FramebufferAttachment.ColorAttachment0,TextureTarget.Texture2D,texture,level);
+            if (GL.CheckFramebufferStatus(FramebufferTarget.ReadFramebuffer)!=FramebufferErrorCode.FramebufferComplete ||
+                GL.CheckFramebufferStatus(FramebufferTarget.DrawFramebuffer)!=FramebufferErrorCode.FramebufferComplete) return false;
+            GL.BlitFramebuffer(x,y,x+width,y+width,dx,dy,dx+cell,dy+cell,ClearBufferMask.ColorBufferBit,BlitFramebufferFilter.Linear);
+            src=texture; mip=level; x=dx; y=dy; width=cell;
+        }
+        return true;
+    }
+
+    public void Bind(IShaderProgram shader)
+    {
+        shader.Uniform("cacheSettings", enabled ? (float)Count : 0f,(float)distanceLevels,settings.GenerateMipmaps?1f:0f,(float)lastLevel);
+    }
+
+    public void Dispose()
+    {
+        GL.DeleteFramebuffer(readFbo); GL.DeleteFramebuffer(drawFbo); GL.DeleteTexture(texture);
+        readFbo=drawFbo=texture=0; Bytes=0; Count=0;
+    }
+}

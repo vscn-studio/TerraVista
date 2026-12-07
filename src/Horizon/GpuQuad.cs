@@ -24,6 +24,46 @@ internal readonly record struct GeometryTexel(int A,int B,int C,int D)
 internal readonly record struct GpuCluster(int X,int Z,int Size,int NativeSections,
     float MinX,float MinY,float MinZ,int Count,float MaxX,float MaxY,float MaxZ,int FirstRecord,int Direction);
 
+// Tile draws share one vertex buffer. Only the index order changes so both
+// the depth pass and the transparent pass can skip the other material group.
+internal sealed record TileDrawData(int OpaqueIndices,int TransparentIndices,bool Water,int[] Materials)
+{
+    public static TileDrawData Prepare(MeshData mesh,VoxelModels models)
+    {
+        mesh.Flags??=new int[mesh.VerticesCount];
+        var materials=new HashSet<int>();
+        bool water=false;
+        int opaque=0;
+        for (int i=0;i<mesh.VerticesCount;i+=4)
+        {
+            int flags=mesh.Flags[i];
+            if ((flags&VoxelModels.ModelFlag)==0)
+            {
+                int id=(int)Math.Abs(mesh.Uv[2*i]),side=(int)mesh.Uv[2*i+1];
+                flags=models.FaceFlags(id,side);
+                Array.Fill(mesh.Flags,flags,i,4);
+                if (id>0) materials.Add(id);
+                water|=(flags&(1<<17))!=0 && side==0;
+            }
+            if ((flags&VoxelModels.TransparentFlag)==0) opaque+=6;
+        }
+        int transparent=mesh.IndicesCount-opaque;
+        if (opaque>0 && transparent>0)
+        {
+            int nextOpaque=0,nextTransparent=opaque;
+            var indices=new int[mesh.IndicesCount];
+            for (int i=0,q=0;i<mesh.IndicesCount;i+=6,q+=4)
+            {
+                ref int next=ref ((mesh.Flags[q]&VoxelModels.TransparentFlag)==0 ? ref nextOpaque : ref nextTransparent);
+                Array.Copy(mesh.Indices,i,indices,next,6);
+                next+=6;
+            }
+            mesh.Indices=indices;
+        }
+        return new(opaque,transparent,water,materials.ToArray());
+    }
+}
+
 internal sealed class GpuGeometry
 {
     internal const int ClusterQuads=1024;
@@ -37,21 +77,27 @@ internal sealed class GpuGeometry
     public static GpuGeometry Pack(TileGeometry tile,VoxelModels models)
     {
         var mesh=tile.Mesh;
-        const int twoSided=6,modelGroup=7;
+        const int twoSided=6,modelGroup=7,transparentCube=8,transparentModel=9;
         var groups=new byte[mesh.VerticesCount/4];
-        var counts=new int[8];
+        var counts=new int[10];
         for (int q=0;q<groups.Length;q++)
         {
             int i=q*4,group=modelGroup;
             if (((mesh.Flags?[i]??0)&VoxelModels.ModelFlag)==0)
             {
                 int id=(int)Math.Abs(mesh.Uv[2*i]),side=(int)mesh.Uv[2*i+1];
-                group=(models.FaceFlags(id,side)&(1<<18))!=0 ? side%6 : twoSided;
+                int flags=models.FaceFlags(id,side);
+                group=(flags & VoxelModels.TransparentFlag)!=0 ? transparentCube : (flags&(1<<18))!=0 ? side%6 : twoSided;
             }
+            else if ((mesh.Flags![i]&VoxelModels.TransparentFlag)!=0) group=transparentModel;
             groups[q]=(byte)group;
             counts[group]++;
         }
-        var geometry=new GeometryTexel[groups.Length+counts[modelGroup]*3];
+        var geometry=new GeometryTexel[groups.Length+(counts[modelGroup]+counts[transparentModel])*3];
+        var order=new int[groups.Length];
+        var ends=new int[counts.Length];
+        for (int g=1;g<ends.Length;g++) ends[g]=ends[g-1]+counts[g-1];
+        for (int q=0;q<groups.Length;q++) order[ends[groups[q]]++]=q;
         var palette=new Dictionary<GeometryTexel,int>();
         var attributes=new List<GeometryTexel>();
         var materials=new HashSet<int>();
@@ -63,13 +109,12 @@ internal sealed class GpuGeometry
         for (int group=0;group<counts.Length;group++)
         {
             if (counts[group]==0) continue;
-            bool model=group==modelGroup,water=false;
+            bool model=group is modelGroup or transparentModel,water=false;
             int first=at,quads=0;
             Vector3 lo=new(float.MaxValue),hi=new(float.MinValue);
-            for (int q=0;q<groups.Length;q++)
+            for (int n=ends[group]-counts[group];n<ends[group];n++)
             {
-                if (groups[q]!=group) continue;
-                int i=q*4;
+                int i=order[n]*4;
                 if (!model)
                 {
                     int id=(int)Math.Abs(mesh.Uv[2*i]),side=(int)mesh.Uv[2*i+1];

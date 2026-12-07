@@ -21,6 +21,7 @@ internal static class HorizonChecks
     {
         CheckVisibleTops();
         CheckCaptureAboveRain();
+        CheckTallCapture();
         CheckHandoffOwnership();
         CheckLiquidTop();
         CheckSurfaceCaps();
@@ -31,6 +32,7 @@ internal static class HorizonChecks
         CheckOffGridDetail();
         CheckExactVolumeFaces();
         CheckDenseNativeModels();
+        CheckEnclosedFoliage();
         CheckNativeIndices();
         CheckPackedFaces();
         CheckMap();
@@ -281,18 +283,55 @@ internal static class HorizonChecks
             chunks[3].Data[(20<<10)+652]=2;
             chunks[5].Unpack();
             chunks[5].Data[3]=2;
+            chunks[5].Data.SetFluid(3,3);
             chunks[5].Data.SetFluid(1031,3);
+            for (int i=0;i<32768;i++) chunks[5].Lighting.SetSunlight(i,i&31);
             foreach (bool detail in new[]{false,true})
             {
                 var col=SurfaceCapture.Read(256,blocks,new(379,374),map,y=>chunks[y],SurfaceSource.Saved,includeVolume:detail);
                 Require(col!=null && col.CoverAt(12,20) is {Height:117,Material:2} && col.Sample(12,20).Height==116 &&
                     col.CoverAt(3,0) is {Height:161,Material:2} && col.Sample(7,0) is {Height:162,Material:-3} &&
                     (!detail || col.Volume?.Get(3,160,0)==2),"visible solid/fluid above native height hints was lost");
+                var steps=SurfaceCapture.ReadSteps(256,blocks,new(379,374),map,y=>chunks[y],SurfaceSource.Saved,null,detail).ToArray();
+                Require(steps.Length>2 && steps.Take(steps.Length-1).All(s=>s==null) && col!.SameAs(steps[^1]!),
+                    "sliced capture changed the column or published an incomplete result");
+                if (detail)
+                    for (int i=0;i<32768;i++)
+                        Require(col!.Volume!.SkyAt(i&31,160+(i>>10),(i>>5)&31)==chunks[5].Lighting.GetSunlight(i),
+                            "batch skylight diverged from the native light accessor");
             }
             Require(SurfaceCapture.Read(256,blocks,new(379,374),map,y=>y==6?null:chunks[y],SurfaceSource.Saved)==null,
                 "missing upper section treated as confirmed air");
         }
         finally { foreach (var c in chunks) c.Dispose(); pool.FreeAll(); }
+    }
+
+    private static void CheckTallCapture()
+    {
+        const int height=555;
+        var pool=new ChunkDataPool(32,null);
+        var map=new ServerMapChunk {RainHeightMap=Enumerable.Repeat((ushort)2,1024).ToArray(),YMax=554};
+        var chunks=Enumerable.Range(0,(height+31)/32).Select(_=>new TestSection(pool,map)).ToArray();
+        Block[] blocks=[new(),new(){BlockMaterial=EnumBlockMaterial.Stone,DrawType=EnumDrawType.Cube},
+            new(){BlockMaterial=EnumBlockMaterial.Water,DrawType=EnumDrawType.Liquid}];
+        try
+        {
+            chunks[0].Unpack();
+            for (int i=0;i<1024;i++) chunks[0].Data[2048+i]=1;
+            chunks[2].Unpack();
+            chunks[2].Data[44]=1;
+            chunks[^1].Unpack();
+            chunks[^1].Data.SetFluid(((height-1)&31)*1024+44,2);
+            chunks[^1].Data[31*1024+44]=1;
+            var column=SurfaceCapture.ReadSteps(height,blocks,new(0,0),map,y=>chunks[y],SurfaceSource.Observed,null).Last()!;
+            Require(column.Volume?.Get(12,64,1)==1 && column.Volume.Get(12,65,1)==0,"tall snapshot lost an overhang");
+            column.CompactTallVolume();
+            var reference=SurfaceCapture.Read(height,blocks,new(0,0),map,y=>chunks[y],SurfaceSource.Observed,privateChunks:true)!;
+            Require(column.Volume==null && column.FarVoxels is {Measured:true} && column.SameAs(reference) &&
+                column.SameAs(SurfaceColumn.Decode(SurfaceSource.Observed,column.Encode())),
+                "background compaction changed a tall column or its saved representation");
+        }
+        finally { foreach (var chunk in chunks) chunk.Dispose(); pool.FreeAll(); }
     }
 
     private static void CheckSurfaceCaps()
@@ -737,14 +776,19 @@ internal static class HorizonChecks
             SurfaceMesher.AddWall(mesh,side,2048,13,96,83,86,86,1,tint,true);
         int modelStart=mesh.VerticesCount;
         int modelFlags=VoxelModels.ModelFlag|unchecked((int)0xec000000)|2341;
-        for (int i=0;i<4;i++)
-            mesh.AddVertexWithFlags(2.345f+i,170.125f-i,99.9f+i,0.0625f*i,0.11f*i,tint-i,modelFlags+i);
-        mesh.AddQuadIndices(modelStart);
+        foreach (int pass in new[]{0,VoxelModels.TransparentFlag})
+        {
+            int first=mesh.VerticesCount;
+            for (int i=0;i<4;i++)
+                mesh.AddVertexWithFlags(2.345f+i,170.125f-i,99.9f+i,0.0625f*i,0.11f*i,tint-i,(modelFlags+i)|pass);
+            mesh.AddQuadIndices(first);
+        }
         var packed=GpuGeometry.Pack(new(new(0,0,2048),mesh,-3,8193,mesh.IndicesCount/3,new(0,0),84),models);
         var source=Enumerable.Range(0,mesh.VerticesCount/4).Select(q=>q*4).ToLookup(i=>
         {
-            if (i==modelStart) return 7;
+            if (i>=modelStart) return i==modelStart ? 7 : 9;
             int side=(int)mesh.Uv[2*i+1],id=(int)Math.Abs(mesh.Uv[2*i]);
+            if (id==2) return 8;
             return (models.FaceFlags(id,side)&(1<<18))!=0?side%6:6;
         });
         int faces=0;
@@ -784,11 +828,55 @@ internal static class HorizonChecks
                         attrs.C==BitConverter.ToInt32(mesh.Rgba,4*v) && (model?mesh.Flags[v]:models.FaceFlags((int)Math.Abs(mesh.Uv[2*v]),(int)mesh.Uv[2*v+1]))==flags,
                         "GPU record changed a corner, block face, UV, colour or owner");
                 }
-                if (first!=modelStart) at++;
+                if (cluster.FirstRecord>=0) at++;
             }
         }
         Require(faces==mesh.IndicesCount/6 && packed.Water && packed.Materials.ToHashSet().SetEquals([1,2]),
             "GPU geometry lost a face or material");
+        var original=mesh.Indices.AsSpan(0,mesh.IndicesCount).ToArray();
+        var draws=TileDrawData.Prepare(mesh,models);
+        Require(draws.TransparentIndices==12 && draws.OpaqueIndices+12==mesh.IndicesCount &&
+            draws.Water && draws.Materials.ToHashSet().SetEquals([1,2]),"tile draw ranges lost transparent faces");
+        int opaque=0,transparent=draws.OpaqueIndices;
+        for (int start=0;start<original.Length;start+=6)
+        {
+            bool glassOrWater=start==0 || start==original.Length-6;
+            int offset=glassOrWater ? transparent : opaque;
+            Require(mesh.Indices.AsSpan(offset,6).SequenceEqual(original.AsSpan(start,6)) &&
+                ((mesh.Flags[original[start]]&VoxelModels.TransparentFlag)!=0)==glassOrWater,
+                "tile draw changed index winding or assigned a face to the wrong pass");
+            if (glassOrWater) transparent+=6; else opaque+=6;
+        }
+    }
+
+    private static void CheckEnclosedFoliage()
+    {
+        using var store=new SurfaceStore(null);
+        var tile=new HorizonTile(64,64,32);
+        var face=new VoxelModels.Face([new(new(0,0.5f,0),default),new(new(0,0.5f,1),default),
+            new(new(1,0.5f,1),default),new(new(1,0.5f,0),default)],VoxelModels.ModelFlag,-1);
+        var models=new VoxelModels([new(true,false,false,false,false,0),
+            new(false,true,false,true,false,0,Collapse:EnumBlockMaterial.Leaves,HideEnclosedFoliage:true)],new(){[1]=[face]});
+        var ids=new int[32768];
+        // Two layers reach the unknown column west of the tile. The east side faces known air.
+        for (int y=8;y<=9;y++)
+        for (int z=4;z<=6;z++)
+        for (int x=0;x<=3;x++) ids[(y*32+z)*32+x]=1;
+        var column=Flat(SurfaceSource.Saved,0);
+        column.Volume=new(2,[VoxelVolume.Section.Pack(ids)]);
+        store.Put(ColumnPos.At(tile.X,tile.Z),column);
+        foreach (int camera in new[]{80,400})
+        {
+            var view=new HorizonView(camera,80,512,128,1,0,512,512,false,farModelDistance:64);
+            foreach (var mesh in new[]{SurfaceMesher.Build(store,tile,512,512,view,models).Mesh,
+                FarMesher.Build(store,tile,512,512,view,models).Mesh})
+            {
+                bool Has(int x,int y)=>Enumerable.Range(0,mesh.VerticesCount/4).Select(q=>4*q).Any(i=>
+                    (mesh.Flags[i]&VoxelModels.ModelFlag)!=0 && mesh.xyz[3*i]==x && mesh.xyz[3*i+1]==y+0.5f && mesh.xyz[3*i+2]==5);
+                Require(Has(1,72)==(camera==80) && Has(3,72) && Has(0,72) && Has(1,73),
+                    "far canopy lost a known or unknown edge, or retained enclosed foliage");
+            }
+        }
     }
 
     private static void CheckDenseNativeModels()
@@ -993,6 +1081,9 @@ internal static class HorizonChecks
             Data=Enumerable.Repeat(0x20dd00,36).ToArray()};
         var origin=new ColumnPos(0,0);
         var bytes=SurfaceClimate.Sample(origin,128,(x,z)=>x==0?first:second)!;
+        Array.Resize(ref first.Data,64);
+        Require(bytes.SequenceEqual(SurfaceClimate.Sample(origin,128,(x,z)=>x==0?first:second)!),
+            "network climate map with spare array capacity was discarded");
         int climate=first.GetColorLerpedCorrectly(1.5f,2.5f);
         int offset=2*(2*8+1);
         Require(bytes.Length==128 && bytes[offset]==((climate>>16)&255) && bytes[offset+1]==((climate>>8)&255) &&
