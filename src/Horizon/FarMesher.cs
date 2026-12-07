@@ -1,0 +1,321 @@
+using Vintagestory.API.Client;
+using static TerraVista.FarSurface;
+
+namespace TerraVista;
+
+internal static class FarMesher
+{
+    internal readonly record struct Ray(FarSurface? Source,Cell Cell,Run[]? Direct,int Floor,int X,int Z,int Size)
+    {
+        public bool Known=>Source!=null || Direct!=null;
+        public ReadOnlySpan<Run> Runs=>Source!=null ? Source.Runs(Cell) : Direct;
+        public SurfacePoint Ground=>Cell.Ground;
+    }
+    private readonly record struct Cap(int Material,int Color,float Y);
+    private static int Color(int rgb)=>unchecked((int)0xff000000)|(rgb&255)<<16|(rgb&0xff00)|rgb>>16;
+    internal static int Spacing(int tileStep,bool reduced=false)=>Math.Clamp(tileStep*(reduced?2:1)/2,Unit,32);
+
+    internal static Ray ReadRay(FarSurface? column,int x,int z,int step,VoxelModels? models)
+    {
+        if (column==null) return default;
+        Cell cell;
+        int size,sx,sz;
+        if (column.TryDetail(x,z,out cell,out int floor,out size))
+        { sx=(x & -Unit)+cell.X; sz=(z & -Unit)+cell.Z; }
+        else
+        { cell=column.Select(x,z,step,out size,out sx,out sz); floor=column.Floor; }
+        // Equal occupied profiles can share cube faces. Each native model
+        // still has its own origin, random transform and neighbouring blocks.
+        if (size>1 && models!=null)
+            foreach (var run in column.Runs(cell))
+                if (models.Info(run.Material).Model) { size=1; sx=x; sz=z; break; }
+        return new(column,cell,null,floor,sx,sz,size);
+    }
+
+    internal static int Occupant(Ray ray,int y,VoxelModels models)
+    {
+        if (!ray.Known || y<ray.Floor) return -1;
+        foreach (var run in ray.Runs)
+        {
+            if (run.Bottom>y) break;
+            if (run.Top>y) return run.Material;
+        }
+        return ray.Floor<0 && y<ray.Ground.Height ? -1 : 0;
+    }
+
+    private static Ray DetailedRay(SurfaceStore store,int x,int z,VoxelModels? models)
+    {
+        var key=ColumnPos.At(x,z);
+        return store.Get(key) is {Volume:{} volume} column ? VolumeRay(column,volume,x,z) :
+            ReadRay(store.GetFar(key),x,z,Unit,models);
+    }
+
+    private static Ray VolumeRay(SurfaceColumn column,VoxelVolume volume,int x,int z)
+    {
+        var runs=new List<Run>();
+        int first=volume.Bottom,id=0;
+        for (int y=first;y<volume.Top;y++)
+        {
+            int next=volume.Get(x,y,z);
+            if (next==id) continue;
+            if (id>0) runs.Add(new(first,y,id));
+            first=y; id=next;
+        }
+        if (id>0) runs.Add(new(first,volume.Top,id));
+        return new(null,new(column.Sample(x,z),0,0,0,runs.Count),runs.ToArray(),volume.Bottom,x,z,1);
+    }
+
+    public static TileGeometry Build(SurfaceStore store,HorizonTile tile,int mapX,int mapZ,HorizonView view,VoxelModels? models,bool lightweight=false)
+    {
+        int width=Math.Clamp(mapX-tile.X,0,tile.Size),depth=Math.Clamp(mapZ-tile.Z,0,tile.Size),cols=tile.Size/32;
+        var witness=ColumnPos.At(tile.X,tile.Z);
+        bool any=false;
+        for (int z=0;!any && z<depth;z+=32)
+        for (int x=0;!any && x<width;x+=32) any=store.HasCoverage(new(witness.X+x/32,witness.Z+z/32));
+        if (!any) return new(tile,new MeshData(4,6),0,0,0,witness,0,false,false,new byte[cols*cols],Lightweight:lightweight);
+        bool fine=view.UsesDetailedMesh(tile);
+        int unit=fine ? 1 : Unit;
+        int spacing=Spacing(tile.Step,lightweight);
+        int nx=(width+unit-1)/unit,nz=(depth+unit-1)/unit;
+        var rays=new Ray[nx*nz];
+        var caps=new Cap[rays.Length];
+        var borders=new Dictionary<(int X,int Z),Ray>();
+        var mesh=new MeshData(128,192,withUv:true,withRgba:true,withFlags:true);
+        byte[]? mask=null;
+        int low=int.MaxValue,high=0,modelVertices=0;
+        bool measured=false;
+        int witnessY=0;
+        void Quality(int x,int z,byte q)
+        {
+            mask??=Enumerable.Repeat((byte)2,cols*cols).ToArray();
+            int i=(z>>5)*cols+(x>>5);
+            mask[i]=Math.Min(mask[i],q);
+        }
+        // Consume a decoded cache page together before advancing across the tile.
+        const int page=SurfaceStore.FarPageSize*32;
+        for (int pz=0;pz<depth;pz+=page)
+        for (int px=0;px<width;px+=page)
+        for (int cz=pz;cz<Math.Min(depth,pz+page);cz+=32)
+        for (int cx=px;cx<Math.Min(width,px+page);cx+=32)
+        {
+            var key=ColumnPos.At(tile.X+cx,tile.Z+cz);
+            var detail=fine ? store.Get(key) : null;
+            var column=detail?.Volume==null ? store.GetFar(key) : null;
+            if (detail?.Volume==null && column==null) { Quality(cx,cz,0); continue; }
+            for (int z=cz;z<Math.Min(depth,cz+32);z+=unit)
+            for (int x=cx;x<Math.Min(width,cx+32);x+=unit)
+            {
+                int wx=tile.X+x,wz=tile.Z+z;
+                if (fine && rays[z*nx+x].Known) continue;
+                bool edge=cx==0 || cz==0 || cx+32>=width || cz+32>=depth;
+                var ray=detail?.Volume is {} volume ? VolumeRay(detail,volume,wx,wz) :
+                    ReadRay(column,wx,wz,fine?Unit:edge?Spacing(tile.Step):spacing,models);
+                if (!ray.Known) { Quality(x,z,0); continue; }
+                if (fine)
+                {
+                    for (int row=z;row<Math.Min(depth,z+ray.Size);row++)
+                        Array.Fill(rays,ray,row*nx+x,Math.Min(width-x,ray.Size));
+                }
+                else rays[(z/unit)*nx+x/unit]=ray;
+                measured|=ray.Floor>=0;
+                if (ray.Ground.Height!=0 && witnessY==0) { witness=key; witnessY=(int)ray.Ground.Height; }
+            }
+        }
+
+        Ray At(int x,int z)
+        {
+            int wx=tile.X+x,wz=tile.Z+z;
+            if ((uint)x<width && (uint)z<depth)
+            {
+                var ray=rays[(z/unit)*nx+x/unit];
+                return !fine && ray.Size<unit && ray.Source!=null ? ReadRay(ray.Source,wx,wz,unit,models) : ray;
+            }
+            if ((uint)wx>=mapX || (uint)wz>=mapZ) return default;
+            if (borders.TryGetValue((x,z),out var previous)) return previous;
+            int nominal=view.StepAt(wx,wz,tile.Step);
+            // Groups touch tile boundaries at the ordinary level even when
+            // memory pressure thins the interior, so independent tiles agree.
+            var next=view.DetailedAt(wx,wz,nominal) ? DetailedRay(store,wx,wz,models) :
+                ReadRay(store.GetFar(ColumnPos.At(wx,wz)),wx,wz,Spacing(nominal),models);
+            borders[(x,z)]=next;
+            return next;
+        }
+        bool fineModels=view.NeedsFineModels(tile) && tile.Step<=2;
+        int modelBudget=lightweight?8192:32768;
+        var patchCaps=new Cap[Unit*Unit];
+        int patchSize=Math.Min(32,tile.Size);
+        int patchesPerSide=tile.Size/patchSize,patchCount=patchesPerSide*patchesPerSide;
+        int cellsPerSide=patchSize/unit,cellCount=cellsPerSide*cellsPerSide;
+        for (int p=0;p<patchCount;p++)
+        {
+            int patchIndex=(int)((uint)p*0x9e3779b9u & (uint)(patchCount-1));
+            int ox=patchIndex%patchesPerSide*patchSize,oz=patchIndex/patchesPerSide*patchSize;
+            if (ox>=width || oz>=depth) continue;
+            for (int visit=0;visit<cellCount;visit++)
+            {
+                int cell=(int)((uint)visit*0x9e3779b9u & (uint)(cellCount-1));
+                int x=ox+cell%cellsPerSide*unit,z=oz+cell/cellsPerSide*unit;
+                if (x>=width || z>=depth) continue;
+                var ray=rays[(z/unit)*nx+x/unit];
+                if (!fine && ray.Size<unit && ray.Source!=null)
+                {
+                    for (int pz=z;pz<Math.Min(depth,z+unit);pz++)
+                    for (int px=x;px<Math.Min(width,x+unit);)
+                    {
+                        var sample=At(px,pz);
+                        Emit(px,pz,sample);
+                        px=(px & -sample.Size)+sample.Size;
+                    }
+                    MergeCaps(patchCaps,Unit,Math.Min(unit,width-x),Math.Min(unit,depth-z),1,x,z);
+                }
+                else Emit(x,z,ray);
+            }
+        }
+        void Emit(int x,int z,Ray ray)
+        {
+            if (!ray.Known || (x&(ray.Size-1))!=0 || (z&(ray.Size-1))!=0) return;
+            int ex=Math.Min(width,x+ray.Size),ez=Math.Min(depth,z+ray.Size);
+            var runs=ray.Runs;
+            for (int i=0;i<runs.Length;i++)
+            {
+                var run=runs[i];
+                var info=models?.Info(run.Material)??default;
+                if (info.Hidden) continue;
+                int rgb=Math.Abs(ray.Ground.Material)==run.Material ? ray.Ground.Rgb : info.Color;
+                int color=Color(rgb);
+                if (info.Model)
+                {
+                    AddInstance(ray,run,color,info);
+                    continue;
+                }
+                int upper=i+1<runs.Length && runs[i+1].Bottom==run.Top ? runs[i+1].Material:0;
+                int lower=i>0 && runs[i-1].Top==run.Bottom ? runs[i-1].Material:0;
+                bool open=upper==0 || !Culls(upper,run.Material,0);
+                float top=run.Top-(open?info.LiquidInset:0);
+                if (open)
+                {
+                    if (run.Top==ray.Ground.Height)
+                    {
+                        var cap=new Cap(run.Material,color,top);
+                        if (ray.Size<unit)
+                        {
+                            for (int row=z;row<ez;row++) Array.Fill(patchCaps,cap,(row&7)*Unit+(x&7),ex-x);
+                        }
+                        else
+                            for (int row=z/unit;row<(ez+unit-1)/unit;row++)
+                                Array.Fill(caps,cap,row*nx+x/unit,(ex+unit-1)/unit-x/unit);
+                    }
+                    else Horizontal(x,z,ex,ez,top,run.Material,color,false);
+                }
+                if (ray.Floor>=0 && run.Bottom>ray.Floor && (lower==0 || !Culls(lower,run.Material,5)))
+                    Horizontal(x,z,ex,ez,run.Bottom,run.Material,color,true);
+                for (int side=1;side<=4;side++)
+                {
+                    bool alongZ=side<=2;
+                    int plane=side switch {1=>x,2=>ex,3=>z,_=>ez};
+                    int normal=side is 1 or 3 ? plane-1:plane;
+                    int end=alongZ?ez:ex;
+                    for (int u=alongZ?z:x;u<end;)
+                    {
+                        int ax=alongZ?normal:u,az=alongZ?u:normal;
+                        var other=At(ax,az);
+                        int adjacentSize=other.Known?other.Size:unit;
+                        int next=Math.Min(end,(u & -adjacentSize)+adjacentSize);
+                        if (other.Known)
+                        {
+                            float bottom=run.Bottom;
+                            if (other.Floor>=0) bottom=Math.Max(bottom,other.Floor);
+                            else if (other.Ground.Height>0)
+                                bottom=Math.Max(bottom,other.Ground.Height-(models?.Info(Math.Abs(other.Ground.Material)).LiquidInset??0));
+                            foreach (var adjacent in other.Runs)
+                            {
+                                if (adjacent.Bottom>=top) break;
+                                if (adjacent.Top<=bottom || !Culls(adjacent.Material,run.Material,side)) continue;
+                                Wall(bottom,Math.Min(top,adjacent.Bottom));
+                                float inset=models?.Info(adjacent.Material).LiquidInset??0;
+                                bottom=Math.Max(bottom,adjacent.Top-inset);
+                            }
+                            Wall(bottom,top);
+                        }
+                        u=next;
+                        void Wall(float bottom,float height)
+                        {
+                            if (height<=bottom) return;
+                            SurfaceMesher.AddWall(mesh,side,plane,u,next,bottom,height,open?top:float.PositiveInfinity,
+                                run.Material,color,info.TopSoil);
+                            Bounds(bottom,height);
+                        }
+                    }
+                }
+            }
+        }
+        // Only exactly coincident block faces with the same atlas material and
+        // tint share a quad. A height change always ends the rectangle.
+        MergeCaps(caps,nx,nx,nz,unit,0,0);
+        return new(tile,mesh,low==int.MaxValue?0:low,high,mesh.IndicesCount/3,witness,witnessY,
+            mask==null || !mask.AsSpan().Contains((byte)0),measured,mask,Lightweight:lightweight);
+
+        void MergeCaps(Cap[] gridCaps,int stride,int countX,int countZ,int scale,int ox,int oz)
+        {
+            for (int z=0;z<countZ;z++)
+            for (int x=0;x<countX;x++)
+            {
+                var cap=gridCaps[z*stride+x];
+                if (cap.Material==0) continue;
+                int w=1,h=1;
+                while (x+w<countX && gridCaps[z*stride+x+w]==cap) w++;
+                while (z+h<countZ && gridCaps.AsSpan((z+h)*stride+x,w).IndexOfAnyExcept(cap)<0) h++;
+                for (int dz=0;dz<h;dz++) Array.Clear(gridCaps,(z+dz)*stride+x,w);
+                Horizontal(ox+x*scale,oz+z*scale,Math.Min(width,ox+(x+w)*scale),Math.Min(depth,oz+(z+h)*scale),cap.Y,cap.Material,cap.Color,false);
+            }
+        }
+
+        bool Culls(int adjacent,int id,int side)=>models?.CullsFace(adjacent,id,side,true)??adjacent>0;
+        void Bounds(float bottom,float top)
+        {
+            low=Math.Min(low,(int)Math.Floor(bottom));
+            high=Math.Max(high,(int)Math.Ceiling(top));
+        }
+        void Horizontal(int x,int z,int ex,int ez,float y,int id,int color,bool bottom)
+        {
+            int start=mesh.VerticesCount,side=bottom?5:0;
+            void V(int px,int pz)=>mesh.AddVertexWithFlags(px,y,pz,bottom?-id:id,side,color,0);
+            V(x,z);
+            if (bottom) { V(ex,z); V(ex,ez); V(x,ez); }
+            else { V(x,ez); V(ex,ez); V(ex,z); }
+            mesh.AddQuadIndices(start);
+            Bounds(y,y);
+        }
+        void AddInstance(Ray ray,Run run,int color,VoxelModels.BlockInfo info)
+        {
+            int x=ray.X-tile.X,z=ray.Z-tile.Z;
+            if ((uint)x>=width || (uint)z>=depth) return;
+            for (int y=run.Top-1;y>=run.Bottom;y--)
+            {
+                if (models!.Shape(run.Material,tile,ray.X,y,ray.Z)==null) { Quality(x,z,1); return; }
+                // The bounded far canopy is visited across spatially
+                // distributed columns. Buildings and terrain retain all faces.
+                if (!fine && info.Cutout && modelVertices>=modelBudget) break;
+                int occupied=0,blockers=0;
+                for (int side=0;side<6;side++)
+                {
+                    int id=side switch
+                    {
+                        0=>Occupant(ray,y+1,models),5=>Occupant(ray,y-1,models),
+                        1=>Occupant(At(x-1,z),y,models),2=>Occupant(At(x+1,z),y,models),
+                        3=>Occupant(At(x,z-1),y,models),_=>Occupant(At(x,z+1),y,models)
+                    };
+                    if (models.CullsFace(id,run.Material,side,false)) occupied|=1<<side;
+                    if (id<0 || models.Info(id) is {Occludes:true} or {Cutout:true}) blockers|=1<<side;
+                }
+                if (occupied==63) continue;
+                int before=mesh.VerticesCount;
+                int shade=info.Cutout?VoxelModels.CanopyLight(run.Top-1-y,blockers):255;
+                models.Append(mesh,tile,run.Material,x,y,z,occupied,fineModels,shade,color,
+                    blockers:info.Cutout?blockers:0,bounded:false);
+                if (info.Cutout) modelVertices+=mesh.VerticesCount-before;
+                Bounds(y-1,y+2);
+            }
+        }
+    }
+}

@@ -1,0 +1,165 @@
+using OpenTK.Graphics.OpenGL;
+using Vintagestory.API.Client;
+using Vintagestory.API.Common;
+using Vintagestory.API.MathTools;
+using Vintagestory.Client.NoObf;
+
+namespace TerraVista;
+
+// Six faces per block, with an atlas rectangle and filter color for each.
+// Atlas coordinates are resolved on this client, never persisted or sent by the server.
+internal sealed class HorizonMaterials : IDisposable
+{
+    private const int Width=256;
+    private const int Entries=16, OverlayFlag=1<<14;
+    private readonly ICoreClientAPI api;
+    private readonly bool[] resolved;
+    private readonly VoxelModels models;
+    private readonly float[] table, row=new float[Width*4];
+    private readonly HashSet<int> changed=[];
+    private readonly int lookup;
+    private readonly int[] previousTextures=new int[16];
+    private readonly int climateSampler=GL.GenSampler();
+    private int previousUnit,previousClimateSampler;
+    public int Count { get; private set; }
+    public HorizonMaterials(ICoreClientAPI api,VoxelModels models)
+    {
+        this.api=api; this.models=models;
+        resolved=new bool[api.World.Blocks.Count];
+        int height=(resolved.Length*Entries+Width-1)/Width;
+        table=new float[Width*height*4];
+        int old=GL.GetInteger(GetPName.TextureBinding2D);
+        lookup=GL.GenTexture();
+        GL.BindTexture(TextureTarget.Texture2D,lookup);
+        GL.TexImage2D(TextureTarget.Texture2D,0,PixelInternalFormat.Rgba32f,Width,height,0,PixelFormat.Rgba,PixelType.Float,table);
+        GL.TexParameter(TextureTarget.Texture2D,TextureParameterName.TextureMinFilter,(int)TextureMinFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D,TextureParameterName.TextureMagFilter,(int)TextureMagFilter.Nearest);
+        GL.BindTexture(TextureTarget.Texture2D,old);
+        GL.SamplerParameter(climateSampler,SamplerParameterName.TextureMagFilter,(int)TextureMagFilter.Linear);
+        GL.SamplerParameter(climateSampler,SamplerParameterName.TextureMinFilter,(int)TextureMinFilter.NearestMipmapLinear);
+    }
+    public bool Include(MeshData mesh)
+    {
+        // All four vertices of a voxel face carry its block ID.
+        mesh.Flags??=new int[mesh.VerticesCount];
+        bool waterSurface=false;
+        for (int i=0; i<mesh.VerticesCount; i+=4)
+        {
+            int id=(int)Math.Abs(mesh.Uv[2*i]);
+            if ((mesh.Flags[i] & VoxelModels.ModelFlag)!=0 || id<=0 || id>=resolved.Length) continue;
+            if (!resolved[id]) Resolve(id);
+            int axis=(int)mesh.Uv[2*i+1];
+            int flags=models.FaceFlags(id,axis);
+            waterSurface|=(flags&(1<<17))!=0 && axis==0;
+            Array.Fill(mesh.Flags,flags,i,4);
+        }
+        return waterSurface;
+    }
+    public void Include(int[] ids)
+    {
+        foreach (int id in ids)
+            if (id>0 && id<resolved.Length && !resolved[id]) Resolve(id);
+    }
+
+    private void Resolve(int id)
+    {
+        resolved[id]=true;
+        var b=api.World.Blocks[id];
+        if (b.IsMissing || b.Textures==null || b.Textures.Count==0) return;
+        int Sub(string key) => b.Textures.TryGetValue(key,out var tex) ? ValidSub(tex?.Baked?.TextureSubId ?? -1) : -1;
+        var native=((ClientMain)api.World).FastBlockTextureSubidsByBlockAndFace[id];
+        int overlay=-1;
+        if (b.DrawType==EnumDrawType.TopSoil)
+        {
+            if (native is {Length:>6}) overlay=ValidSub(native[6]);
+            if (overlay<0) overlay=Sub("specialSecondTexture");
+        }
+        bool water=b.BlockMaterial==EnumBlockMaterial.Water;
+        int first=b.Textures.Values.Select(t=>ValidSub(t?.Baked?.TextureSubId??-1)).FirstOrDefault(n=>n>=0,-1);
+        int all=Sub("all"), sides=Sub("sides");
+        if (sides<0) sides=Sub("side");
+        int top=Sub("up");
+        if (top<0) top=Sub("top");
+        if (top<0) top=all>=0?all:first;
+        bool leaves=b.BlockMaterial is EnumBlockMaterial.Leaves or EnumBlockMaterial.Plant;
+        for (int face=0;face<6;face++)
+        {
+            int sub=native is {Length:>=6} ? ValidSub(native[VoxelModels.NativeFaces[face].Index]) : -1;
+            if (sub<0) sub=face==0?top:Sub(FaceNames[face]);
+            if (sub<0 && face==5) sub=Sub("bottom");
+            if (sub<0) sub=sides>=0?sides:all>=0?all:top;
+            int texel=id*Entries+face*2;
+            int flags=(leaves?16:0) | (water?32:0);
+            if (overlay>=0 && face!=5) flags |= OverlayFlag;
+            Define(texel*4,sub,flags);
+        }
+        if (overlay>=0) Define((id*Entries+12)*4,overlay,0);
+        if (water && b is IBlockFlowing liquid && liquid.FlowNormali is {} flow)
+        {
+            float speed=b.PushSpeed/0.00075f;
+            int k=(id*Entries+14)*4;
+            table[k]=flow.X*speed*0.5f; table[k+1]=flow.Z*speed*0.5f;
+        }
+        changed.Add(id*Entries/Width);
+        Count++;
+    }
+    private static readonly string[] FaceNames=["up","west","east","north","south","down"];
+    private int ValidSub(int id)
+    {
+        var atlas=api.BlockTextureAtlas;
+        if (id<=0 || id>=atlas.Positions.Length || atlas.Positions[id] is not {} p || p.atlasNumber>=8) return -1;
+        var u=atlas.UnknownTexturePosition;
+        return u!=null && u.atlasNumber==p.atlasNumber && u.ContainsUV((p.x1+p.x2)*0.5f,(p.y1+p.y2)*0.5f) ? -1 : id;
+    }
+    private void Define(int k,int sub,int flags)
+    {
+        var atlas=api.BlockTextureAtlas;
+        if (sub<0 || sub>=atlas.Positions.Length || atlas.Positions[sub] is not {} p || p.atlasNumber>=8) return;
+        table[k]=p.x1; table[k+1]=p.y1; table[k+2]=p.x2; table[k+3]=p.y2;
+        int avg=atlas.GetAverageColor(sub);
+        table[k+4]=(avg&255)/255f; table[k+5]=((avg>>8)&255)/255f; table[k+6]=((avg>>16)&255)/255f;
+        table[k+7]=p.atlasNumber+1+flags;
+    }
+    private static readonly string[] Samplers=["atlas0","atlas1","atlas2","atlas3","atlas4","atlas5","atlas6","atlas7"];
+    public void SaveBindings()
+    {
+        previousUnit=GL.GetInteger(GetPName.ActiveTexture);
+        for (int i=0; i<previousTextures.Length; i++)
+        {
+            GL.ActiveTexture(TextureUnit.Texture0+i);
+            previousTextures[i]=GL.GetInteger(GetPName.TextureBinding2D);
+            if (i==2) previousClimateSampler=GL.GetInteger(GetPName.SamplerBinding);
+        }
+    }
+    public void Bind(IShaderProgram shader)
+    {
+        if (changed.Count>0)
+        {
+            int old=GL.GetInteger(GetPName.TextureBinding2D);
+            GL.BindTexture(TextureTarget.Texture2D,lookup);
+            foreach (int y in changed)
+            {
+                Array.Copy(table,y*Width*4,row,0,row.Length);
+                GL.TexSubImage2D(TextureTarget.Texture2D,0,0,y,Width,1,PixelFormat.Rgba,PixelType.Float,row);
+            }
+            GL.BindTexture(TextureTarget.Texture2D,old); changed.Clear();
+        }
+        shader.BindTexture2D("materialTable",lookup,12);
+        var atlas=api.BlockTextureAtlas.AtlasTextures;
+        if (atlas.Count==0) return;
+        shader.BindTexture2D("colorAtlas",atlas[0].TextureId,2);
+        GL.BindSampler(2,climateSampler);
+        for (int i=0;i<8;i++) shader.BindTexture2D(Samplers[i],atlas[Math.Min(i,atlas.Count-1)].TextureId,4+i);
+    }
+    public void Unbind()
+    {
+        for (int i=0; i<previousTextures.Length; i++)
+        {
+            GL.ActiveTexture(TextureUnit.Texture0+i);
+            GL.BindTexture(TextureTarget.Texture2D,previousTextures[i]);
+        }
+        GL.BindSampler(2,previousClimateSampler);
+        GL.ActiveTexture((TextureUnit)previousUnit);
+    }
+    public void Dispose() { GL.DeleteSampler(climateSampler); GL.DeleteTexture(lookup); }
+}

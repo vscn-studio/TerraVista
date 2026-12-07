@@ -1,0 +1,8 @@
+{
+  "settings-title": "TerraVista settings",
+  "radius": "Terrain render distance",
+  "preload": "Preload beyond the horizon (0 = off)",
+  "assist": "Request terrain from the server",
+  "blocks": " blocks",
+  "apply": "Apply"
+}

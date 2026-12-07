@@ -1,0 +1,14 @@
+{
+  "type": "code",
+  "modid": "terravista",
+  "name": "TerraVista",
+  "authors": ["HansJack"],
+  "description": "High-performance voxel terrain LOD rendering for Vintage Story.",
+  "version": "1.0.0",
+  "side": "Universal",
+  "requiredOnServer": false,
+  "requiredOnClient": false,
+  "dependencies": {
+    "game": "1.22.7"
+  }
+}

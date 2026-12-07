@@ -1,0 +1,55 @@
+# Build outputs, release packages and local project notes
+/artifacts/
+/dist/
+/docs/
+[Bb]in/
+[Oo]bj/
+*.zip
+*.dll
+*.exe
+*.pdb
+*.binlog
+
+# Test runs, game profiles and world data
+TestResults/
+TerraVistaOverview/
+/VintagestoryData/
+/TerraVistaTest/
+/TerraVistaSnapshots/
+**/Cache/TerraVista/
+*.vcdbs
+*.vcdbs-*
+surface-v1.sqlite
+surface-v1.sqlite-*
+*.trx
+*.log
+*.dmp
+*.tmp
+
+# Screenshots and comparison images stay local. Mod assets belong in assets/.
+[Ss]creenshots/
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.gif
+*.bmp
+!/assets/**/*.png
+!/assets/**/*.jpg
+!/assets/**/*.jpeg
+!/assets/**/*.webp
+!/assets/**/*.gif
+!/assets/**/*.bmp
+
+# Editor settings and OS metadata
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.rsuser
+*.sln.docstates
+*.DotSettings.user
+.DS_Store
+Thumbs.db
+Desktop.ini

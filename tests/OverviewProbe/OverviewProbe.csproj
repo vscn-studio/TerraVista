@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <GamePath Condition="'$(GamePath)' == ''">$(VINTAGE_STORY)</GamePath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../OverviewArea.cs" />
+    <Reference Include="VintagestoryAPI" HintPath="$(GamePath)/VintagestoryAPI.dll" Private="false" />
+    <Reference Include="VintagestoryLib" HintPath="$(GamePath)/VintagestoryLib.dll" Private="false" />
+    <Reference Include="OpenTK.Graphics" HintPath="$(GamePath)/Lib/OpenTK.Graphics.dll" Private="false" />
+    <Reference Include="Microsoft.Data.Sqlite" HintPath="$(GamePath)/Lib/Microsoft.Data.Sqlite.dll" Private="false" />
+    <None Update="modinfo.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

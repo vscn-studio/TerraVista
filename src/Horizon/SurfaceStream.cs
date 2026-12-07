@@ -1,0 +1,456 @@
+using System.Collections.Concurrent;
+using Vintagestory.API.Common;
+
+namespace TerraVista;
+
+internal readonly record struct ViewRequest(int X, int Z, int Radius, int Native, int Heading, bool Assist, int ServerLimit,
+    float FineModelDistance,int Altitude,bool Overview,int Pitch,int HeightAboveGround,int Preload);
+
+internal sealed class SurfaceStream : IDisposable
+{
+    private readonly ILogger log;
+    private readonly int mapX, mapZ;
+    private readonly string path;
+    private readonly VoxelModels models;
+    public volatile bool PackGpuMeshes;
+    private int modelsChanged;
+    public void ModelsChanged() { Interlocked.Exchange(ref modelsChanged,1); wake.Set(); }
+    private readonly Thread thread;
+    private readonly AutoResetEvent wake = new(false);
+    private readonly object gate = new();
+    private readonly Dictionary<ColumnPos, SurfaceColumn> pending = [];
+    private long pendingBytes,cacheBytes;
+    public long CacheBytes=>Interlocked.Read(ref cacheBytes);
+    private readonly Queue<ColumnPos> order = [];
+    private readonly ConcurrentQueue<TileGeometry> meshes = new();
+    private readonly ConcurrentQueue<HorizonTile> reduce=new(),retry=new();
+    public void Reduce(HorizonTile tile) { reduce.Enqueue(tile); wake.Set(); }
+    public void Retry(HorizonTile tile) { retry.Enqueue(tile); wake.Set(); }
+    private readonly record struct ColumnRequest(ColumnPos Pos,double Priority);
+    private readonly ConcurrentQueue<ColumnRequest> requests = new();
+    private readonly ConcurrentQueue<ColumnPos> patchRequests=new();
+    private readonly ConcurrentQueue<SurfacePatchReply> archives=new();
+    private readonly ConcurrentQueue<SurfaceReply> replies=new();
+    private readonly ConcurrentQueue<(ColumnPos Pos,byte[] Data)> localClimate=new(), climateUpdates=new();
+    public void OfferClimate(ColumnPos p,byte[] data) { localClimate.Enqueue((p,data)); wake.Set(); }
+    public bool TryClimate(out (ColumnPos Pos,byte[] Data) update)=>climateUpdates.TryDequeue(out update);
+    public bool TryRequestPatch(out ColumnPos pos)
+    {
+        pos=default;
+        return archives.Count<8 && patchRequests.TryDequeue(out pos);
+    }
+    // At most four requested patches are in flight. All parts precede the final
+    // survey mask, which is only meaningful once those parts have been imported.
+    public void Receive(SurfacePatchReply patch) { archives.Enqueue(patch); wake.Set(); }
+    public void Receive(SurfaceReply reply) { if (replies.Count<128) { replies.Enqueue(reply); wake.Set(); } }
+    private ViewRequest? nextView;
+    private volatile bool closing;
+    internal SurfaceMap Map { get; }
+    private HorizonView? view;
+    private int restored, writes;
+    public HorizonView? View => Volatile.Read(ref view);
+    public int Restored => Volatile.Read(ref restored);
+    public int Writes => Volatile.Read(ref writes);
+    public bool TryGetMesh(out TileGeometry mesh)
+    {
+        if (!meshes.TryDequeue(out mesh!)) return false;
+        wake.Set();
+        return true;
+    }
+    private readonly ConcurrentQueue<ColumnRequest> groundRequests=new();
+    private readonly ConcurrentQueue<ColumnRequest> gapRequests=new();
+    private readonly ConcurrentQueue<ColumnRequest> aheadRequests=new();
+    private int foregroundRequests;
+    public bool TryRequest(out ColumnPos pos)
+    {
+        if (foregroundRequests>=7 && aheadRequests.TryDequeue(out var ahead))
+        {
+            foregroundRequests=0; pos=ahead.Pos; return true;
+        }
+        ConcurrentQueue<ColumnRequest>? next=null;
+        double best=double.PositiveInfinity;
+        void Consider(ConcurrentQueue<ColumnRequest> queue)
+        {
+            if (queue.TryPeek(out var head) && head.Priority<best) { best=head.Priority; next=queue; }
+        }
+        Consider(gapRequests); Consider(groundRequests); Consider(requests);
+        if (next!=null && next.TryDequeue(out var chosen)) { foregroundRequests=Math.Min(7,foregroundRequests+1); pos=chosen.Pos; return true; }
+        if (aheadRequests.TryDequeue(out ahead)) { foregroundRequests=0; pos=ahead.Pos; return true; }
+        pos=default; return false;
+    }
+
+    public SurfaceStream(string path, int mapX, int mapZ, ILogger log, VoxelModels models)
+    {
+        this.path = path; this.mapX = mapX/32*32; this.mapZ = mapZ/32*32; this.log = log; this.models=models;
+        Map=new(this.mapX,this.mapZ);
+        thread = new Thread(Work) { Name = "TerraVista terrain cache and mesher", IsBackground = true };
+        thread.Start();
+    }
+
+    public void SetView(ViewRequest request)
+    {
+        lock (gate) nextView = request;
+        wake.Set();
+    }
+
+    public bool Offer(ColumnPos p, SurfaceColumn column)
+    {
+        lock (gate)
+        {
+            if (closing) return false;
+            if (pending.TryGetValue(p, out var previous))
+            {
+                column=SurfaceColumn.Prefer(previous,column);
+                pendingBytes-=previous.ReservedBytes;
+            }
+            else
+            {
+                if (pending.Count>=64 || pendingBytes+column.ReservedBytes>32L<<20) return false;
+                order.Enqueue(p);
+            }
+            pending[p] = column;
+            pendingBytes+=column.ReservedBytes;
+        }
+        wake.Set();
+        return true;
+    }
+
+    private void Work()
+    {
+        try
+        {
+            SurfaceStore store;
+            try { store = new(path); }
+            catch (Exception e)
+            {
+                log.Warning("TerraVista could not open its persistent cache ({0}). Using a session cache.", e.Message);
+                store = new(null);
+            }
+            using (store) Pump(store);
+        }
+        catch (Exception e) { log.Error("TerraVista surface stream stopped: {0}", e); }
+    }
+
+    private void Pump(SurfaceStore store)
+    {
+        var dirty = new HashSet<HorizonTile>();
+        var built = new HashSet<HorizonTile>();
+        var reduced=new HashSet<HorizonTile>();
+        var updates = new Queue<HorizonTile>();
+        var queued = new HashSet<HorizonTile>();
+        bool updateTurn = true;
+        var scheduled = new Dictionary<ColumnPos, long>();
+        var patchSent=new Dictionary<ColumnPos,long>();
+        var patchRead=new HashSet<ColumnPos>();
+        var refresh=new Queue<ColumnPos>();
+        var refreshKeys=new HashSet<ColumnPos>();
+        bool refreshTurn=false;
+        var unavailable=new Dictionary<ColumnPos,ulong>();
+        var gaps = new IncompleteColumns();
+        var climates=new Dictionary<ColumnPos,byte[]>();
+        foreach (var item in store.ReadClimates())
+        {
+            climates[item.Pos]=item.Data;
+            climateUpdates.Enqueue(item);
+        }
+        void Climate(ColumnPos p,byte[]? data)
+        {
+            if (data is not {Length:SurfaceClimate.Bytes} ||
+                climates.TryGetValue(p,out var old) && old.AsSpan().SequenceEqual(data)) return;
+            store.PutClimate(p,data);
+            climates[p]=data;
+            climateUpdates.Enqueue((p,data));
+        }
+        int cursor=0,patchCursor=0,aheadCursor=0,surveyCount=0,groundPatch=0,groundColumn=0,meshCursor=0;
+        long nextGroundPass=0;
+        void Invalidate(ColumnPos key)
+        {
+            Map.Invalidate(key);
+            if (closing || view==null) return;
+            void Touch(int cx,int cz)
+            {
+                int x=cx*32,z=cz*32,size=view.StepAt(x,z,0)*32;
+                if (size==0) return;
+                var t=new HorizonTile(x & -size,z & -size,size);
+                dirty.Add(t);
+                if (queued.Add(t)) updates.Enqueue(t);
+            }
+            // Adjacent meshes compare face occupancy across their shared border.
+            for (int z=key.Z-1;z<=key.Z+1;z++)
+                for (int x=key.X-1;x<=key.X+1;x++) Touch(x,z);
+        }
+        void Import(SurfaceReply reply,bool archive)
+        {
+            var key=new ColumnPos(reply.X,reply.Z);
+            Climate(SurfaceClimate.Origin(key),reply.Climate);
+            if (!archive && (reply.Samples==null || reply.Source!=(int)SurfaceSource.Saved))
+            {
+                if (scheduled.ContainsKey(key)) scheduled[key]=Environment.TickCount64-HorizonView.ColumnTimeout+3000;
+                return;
+            }
+            if (!archive) scheduled.Remove(key);
+            if (reply.Samples==null || reply.Source!=(int)SurfaceSource.Saved &&
+                !(archive && reply.Source==(int)SurfaceSource.TerrainSnapshot)) return;
+            try
+            {
+                var data=SurfaceColumn.Decode((SurfaceSource)reply.Source,reply.Samples);
+                bool hasLight=reply.Skylight is {Length:>0 and <=196608} && data.Volume!=null;
+                if (hasLight)
+                {
+                    using var bytes=new MemoryStream(reply.Skylight!,false);
+                    using var sky=new System.IO.Compression.BrotliStream(bytes,System.IO.Compression.CompressionMode.Decompress);
+                    data.Volume!.ReadSky(sky);
+                }
+                if (store.Put(key,data,hasLight?null:reply.Samples,archive)) Invalidate(key);
+                if (!data.Legacy && !data.HasUnknownTerrain) gaps.Complete(key);
+            }
+            catch (Exception e) when (e is IOException or InvalidOperationException or InvalidDataException)
+            {
+                if (!archive) gaps.Retry(key);
+                log.Warning("TerraVista received an unreadable surface at {0},{1}: {2}",key.X,key.Z,e.Message);
+            }
+        }
+        bool Request(ColumnPos p,long now,bool detailed,bool gap=false)
+        {
+            var origin=new ColumnPos(p.X & -8,p.Z & -8);
+            if (scheduled.ContainsKey(p) || !view!.CanRequest(p) ||
+                !patchRead.Contains(origin) || (unavailable.GetValueOrDefault(origin)&(1UL<<((p.Z&7)*8+(p.X&7))))!=0) return false;
+            if (view.IsAhead(p) && aheadRequests.Count>=2 || !gap && store.HasVerifiedWater(p)) return false;
+            if (detailed ? store.Get(p)?.Volume!=null : store.HasSurface(p)) return false;
+            // An upgrade to an already drawn surface can wait behind an empty
+            // column in the same part of the view.
+            double priority=view.RequestPriority(p)+(!gap && store.HasCoverage(p) ? 160 : 0);
+            scheduled[p]=now;
+            (view.IsAhead(p)?aheadRequests:gap?gapRequests:detailed?requests:groundRequests).Enqueue(new(p,priority));
+            return true;
+        }
+        long nextPass = 0, lastExpiry = 0;
+        while (true)
+        {
+            ViewRequest? next;
+            lock (gate) { next = nextView; nextView = null; }
+            if (!closing && next is {} v)
+            {
+                double angle = v.Heading * Math.PI / 16;
+                var plan = new HorizonView(v.X, v.Z, v.Radius, v.Native, Math.Sin(angle), Math.Cos(angle),
+                    mapX, mapZ, v.Assist, v.ServerLimit,v.FineModelDistance,v.Altitude,v.Overview,
+                    v.Pitch*Math.PI/32,v.HeightAboveGround,v.Preload,view);
+                built.IntersectWith(plan.Selected); dirty.IntersectWith(plan.Selected);
+                reduced.IntersectWith(plan.Selected);
+                updates.Clear(); queued.Clear();
+                foreach (var tile in plan.BuildOrder)
+                {
+                    if (!built.Contains(tile)) { dirty.Add(tile); continue; }
+                    if (view==null || view.Selected==plan.Selected && view.FineModelDistance==plan.FineModelDistance) continue;
+                    if (view.NeedsFineModels(tile)!=plan.NeedsFineModels(tile) ||
+                        view.UsesDetailedMesh(tile)!=plan.UsesDetailedMesh(tile)) { dirty.Add(tile); continue; }
+                    for (int side=0; side<4; side++)
+                        if (view.BorderStep(tile,side,0)!=plan.BorderStep(tile,side,0) ||
+                            view.BorderStep(tile,side,tile.Size/2)!=plan.BorderStep(tile,side,tile.Size/2))
+                        { dirty.Add(tile); break; }
+                }
+                foreach (var queue in new[]{requests,groundRequests,gapRequests,aheadRequests})
+                    while (queue.TryDequeue(out var obsolete)) { scheduled.Remove(obsolete.Pos); gaps.Retry(obsolete.Pos); }
+                Volatile.Write(ref view, plan);
+                gaps.SetView(plan);
+                while (patchRequests.TryDequeue(out var obsoletePatch)) patchSent.Remove(obsoletePatch);
+                refresh.Clear();
+                refreshKeys.Clear();
+                refreshTurn=false;
+                foreach (var p in patchSent.Keys.ToArray())
+                    if (!plan.Patches.Contains(p)) patchSent.Remove(p);
+                cursor=meshCursor=patchCursor=aheadCursor=surveyCount=groundPatch=groundColumn=0; nextPass=nextGroundPass=0;
+            }
+
+            bool worked = false;
+            while (localClimate.TryDequeue(out var item)) Climate(item.Pos,item.Data);
+            for (int i = 0; i < 16; i++)
+            {
+                ColumnPos p; SurfaceColumn column;
+                lock (gate)
+                {
+                    if (!order.TryDequeue(out p)) break;
+                    column = pending[p]; pending.Remove(p); pendingBytes-=column.ReservedBytes;
+                }
+                scheduled.Remove(p);
+                if (store.Put(p,column)) Invalidate(p);
+                gaps.Complete(p);
+                worked=true;
+            }
+            for (int i=0;i<8 && replies.TryDequeue(out var reply);i++) { Import(reply,false); worked=true; }
+            if (archives.TryDequeue(out var archive))
+            {
+                var origin=new ColumnPos(archive.X,archive.Z);
+                if (archive.More) patchSent[origin]=Environment.TickCount64;
+                else
+                {
+                    patchSent.Remove(origin);
+                    if (patchRead.Add(origin) && cursor==0) nextPass=0;
+                    ulong holes=archive.GeneratesMissing ? archive.AbsentMask : 0;
+                    gaps.Register(origin,archive.IncompleteMask|holes);
+                    if (!archive.GeneratesMissing && archive.AbsentMask!=0) unavailable[origin]=archive.AbsentMask;
+                    else unavailable.Remove(origin);
+                }
+                store.BeginBatch();
+                try
+                {
+                    ulong waterMask=0;
+                    foreach (var ocean in archive.Oceans)
+                    {
+                        waterMask|=1UL<<ocean.Offset;
+                        var key=new ColumnPos(origin.X+(ocean.Offset&7),origin.Z+(ocean.Offset>>3));
+                        if (store.UseOcean(key,ocean.Top,ocean.Block)) Invalidate(key);
+                    }
+                    foreach (var column in archive.Columns) Import(column,true);
+                    Climate(origin,archive.Climate);
+                    if (archive.OceanSurvey && !archive.More)
+                        for (int i=0;i<64;i++)
+                        {
+                            var key=new ColumnPos(origin.X+(i&7),origin.Z+(i>>3));
+                            ulong bit=1UL<<i;
+                            if ((archive.UnreadMask&bit)!=0 || (archive.IncompleteMask & bit)!=0 &&
+                                ((waterMask | archive.TerrainMask) & bit)==0) continue;
+                            if ((waterMask & bit)==0 && store.ForgetOcean(key)) Invalidate(key);
+                            if ((archive.TerrainMask & bit)==0 && store.ForgetTerrain(key)) Invalidate(key);
+                        }
+                }
+                finally { store.EndBatch(); }
+                worked=true;
+            }
+            if (closing)
+            {
+                lock (gate) { if (order.Count==0 && archives.IsEmpty && replies.IsEmpty) return; }
+                continue;
+            }
+
+            long now = Environment.TickCount64;
+            while (retry.TryDequeue(out var again)) if (view?.Selected.Contains(again)==true) dirty.Add(again);
+            while (reduce.TryDequeue(out var smaller))
+                if (view?.Selected.Contains(smaller)==true && reduced.Add(smaller))
+                {
+                    dirty.Add(smaller); if (queued.Add(smaller)) updates.Enqueue(smaller);
+                }
+            if (view!=null && Interlocked.Exchange(ref modelsChanged,0)!=0)
+                while (models.TryChanged(out var t)) { if (view.Selected.Contains(t)) dirty.Add(t); }
+            if (now - lastExpiry >= 1000)
+            {
+                foreach (var item in scheduled.ToArray())
+                    if (now - item.Value > HorizonView.ColumnTimeout+500) { scheduled.Remove(item.Key); gaps.Retry(item.Key); }
+                foreach (var pair in patchSent.ToArray()) if (now-pair.Value>HorizonView.PatchTimeout+500) { patchSent.Remove(pair.Key); patchCursor=0; }
+                lastExpiry = now;
+            }
+            if (view is {Patches.Length:>0})
+            {
+                int patchSlots=view.RequestRadius>=8192 ? 4 : 2;
+                // Interleave new coverage with re-reading old surfaces. Older
+                // snapshots lack cliff sides and off-grid cave occupancy.
+                for (int scan=0;scan<128 && patchSent.Count<patchSlots;scan++)
+                {
+                    ColumnPos p;
+                    if (surveyCount>=7 && aheadCursor<view.AheadPatches.Length)
+                    {
+                        p=view.AheadPatches[aheadCursor++];
+                        if (patchRead.Contains(p) || patchSent.ContainsKey(p)) continue;
+                        surveyCount=0;
+                    }
+                    else if (refresh.Count>0 && (refreshTurn || patchCursor>=view.Patches.Length))
+                    {
+                        p=refresh.Dequeue();
+                        refreshKeys.Remove(p);
+                        refreshTurn=false;
+                    }
+                    else if (patchCursor<view.Patches.Length)
+                    {
+                        p=view.Patches[patchCursor++];
+                        if (patchRead.Contains(p) || patchSent.ContainsKey(p)) continue;
+                        if (new HorizonTile(p.X*32,p.Z*32,256).Distance(view.CenterX,view.CenterZ)>view.Native+256 &&
+                            store.PatchCovered(p,mapX,mapZ))
+                        {
+                            if (refreshKeys.Add(p)) refresh.Enqueue(p);
+                            continue;
+                        }
+                        refreshTurn=true;
+                    }
+                    else break;
+                    if (!patchRead.Contains(p) && patchSent.TryAdd(p,now)) { patchRequests.Enqueue(p); surveyCount++; }
+                }
+                FillGaps(false);
+                FillGaps(true);
+                void FillGaps(bool ahead)
+                {
+                    for (int i=0;i<64 && (ahead?aheadRequests.Count<2:gapRequests.Count<10) && gaps.TryTake(out var gap,ahead);i++)
+                    {
+                        if (store.HasSurface(gap) && store.Get(gap,true)!=null) { gaps.Complete(gap); continue; }
+                        Request(gap,now,false,true);
+                    }
+                }
+                // Independent queues let disk reads fill the bay while the engine supplies
+                // detailed volumes and generates contiguous columns outside the saved area.
+                if (view.Requests.Length>0 && now>=nextPass)
+                    for (int i=0;i<64 && requests.Count<8;i++)
+                    {
+                        Request(view.Requests[cursor++],now,true);
+                        if (cursor==view.Requests.Length) { cursor=0; nextPass=now+3500; break; }
+                    }
+                if (now>=nextGroundPass)
+                    for (int scan=0;scan<192 && groundRequests.Count<8;scan++)
+                    {
+                        var origin=view.Patches[groundPatch];
+                        if (!patchRead.Contains(origin))
+                        {
+                            groundColumn=0;
+                            if (++groundPatch==view.Patches.Length) { groundPatch=0; nextGroundPass=now+1000; break; }
+                            continue;
+                        }
+                        int cx=origin.X+groundColumn%HorizonView.PatchWidth,cz=origin.Z+groundColumn/HorizonView.PatchWidth;
+                        var key=new ColumnPos(cx,cz);
+                        if ((uint)cx<(mapX+31)/32 && (uint)cz<(mapZ+31)/32 && !gaps.Contains(key) &&
+                            (!view.IsAhead(key) || aheadRequests.Count<2)) Request(key,now,false);
+                        if (++groundColumn!=HorizonView.PatchWidth*HorizonView.PatchWidth) continue;
+                        groundColumn=0;
+                        if (++groundPatch==view.Patches.Length)
+                        { groundPatch=0; nextGroundPass=now+30000; break; }
+                    }
+            }
+            if (dirty.Count > 0 && view != null && meshes.Count < 2)
+            {
+                HorizonTile? nextTile=null;
+                if (updateTurn)
+                    while (updates.TryDequeue(out var updated))
+                    {
+                        queued.Remove(updated);
+                        if (dirty.Remove(updated)) { nextTile=updated; break; }
+                    }
+                updateTurn=!updateTurn;
+                for (int scan = 0; nextTile==null && scan < view.BuildOrder.Length; scan++)
+                {
+                    var tile = view.BuildOrder[meshCursor++];
+                    if (meshCursor == view.BuildOrder.Length) meshCursor = 0;
+                    if (!dirty.Remove(tile)) continue;
+                    nextTile=tile;
+                }
+                if (nextTile is {} selected)
+                {
+                    var mesh = reduced.Contains(selected) ? FarMesher.Build(store,selected,mapX,mapZ,view,models,true) :
+                        SurfaceMesher.Build(store,selected,mapX,mapZ,view,models);
+                    if (PackGpuMeshes && mesh.SurfaceTriangles>0)
+                        mesh=mesh with { Packed=GpuGeometry.Pack(mesh,models), SourceMesh=null };
+                    meshes.Enqueue(mesh with { Revisions = store.SnapshotRevisions(selected) });
+                    built.Add(selected); worked=true;
+                }
+            }
+            if (Map.ProcessNext(store)) worked = true;
+            Volatile.Write(ref restored, store.Restored); Volatile.Write(ref writes, store.Writes);
+            Interlocked.Exchange(ref cacheBytes,store.CachedBytes);
+            if (!worked) wake.WaitOne(12);
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (gate) closing = true;
+        wake.Set();
+        thread.Join();
+        wake.Dispose();
+    }
+}

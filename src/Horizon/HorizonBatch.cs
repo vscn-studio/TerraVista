@@ -1,0 +1,321 @@
+using OpenTK.Graphics.OpenGL;
+using Vintagestory.API.Client;
+using Vintagestory.API.Common;
+using Vintagestory.API.MathTools;
+
+namespace TerraVista;
+
+// The compute shader writes standard DrawElementsIndirectCommand records. Tile meshes
+// share reusable vertex slots and one quad index buffer across all VAOs.
+internal sealed class HorizonBatch : IDisposable
+{
+    private const int ClusterVertices=GpuGeometry.ClusterQuads*4, BoundsBytes=52, DrawBytes=20;
+    internal const int GeometryUnit=16;
+    internal static long GeometryBudget()
+    {
+        int count=GL.GetInteger(GetPName.NumExtensions);
+        for (int i=0;i<count;i++)
+        {
+            if (GL.GetString(StringNameIndexed.Extensions,i)!="GL_NVX_gpu_memory_info") continue;
+            long kib=GL.GetInteger((GetPName)0x9047);
+            if (kib>0) return Math.Clamp(kib*1024/4,128L<<20,1536L<<20);
+        }
+        return 448L<<20;
+    }
+    private readonly long budget;
+    public long ReservedBytes=>pages.Sum(p=>(long)p.Capacity*GeometryTexel.Bytes);
+    private readonly int pageLimit=GL.GetInteger(GetPName.MaxTextureBufferSize);
+    private readonly List<Page> pages = [];
+    private readonly List<(Page Page, int First, int Count)> ranges = [];
+    private readonly int program, metadata, commands, quadIndices;
+    private readonly int tileCount, viewProjection, cameraBlock, cameraOffset, radius, nativeOrigin;
+    private GpuCluster[] bounds = [];
+    private HorizonTile[] tiles = [];
+    private uint[] diagnostics = [];
+    private int count;
+    public int Submissions { get; private set; }
+
+    internal sealed class Page : IDisposable
+    {
+        private readonly int vbo;
+        public readonly int Vao, Texture, Capacity;
+        private readonly List<(int Start,int Count)> free=[];
+        public int Used { get; private set; }
+        public Page(int capacity,int quadIndices,int metadata)
+        {
+            Capacity=capacity;
+            free.Add((0,capacity));
+            int oldVao = GL.GetInteger(GetPName.VertexArrayBinding);
+            int oldArray = GL.GetInteger(GetPName.ArrayBufferBinding);
+            Vao = GL.GenVertexArray(); vbo = GL.GenBuffer();
+            GL.BindVertexArray(Vao);
+            GL.BindBuffer(BufferTarget.ArrayBuffer, vbo);
+            GL.BufferData(BufferTarget.ArrayBuffer, Capacity * GeometryTexel.Bytes, IntPtr.Zero, BufferUsageHint.DynamicDraw);
+            int bound=GL.GetInteger(GetPName.TextureBindingBuffer);
+            Texture=GL.GenTexture();
+            GL.BindTexture(TextureTarget.TextureBuffer,Texture);
+            GL.TexBuffer(TextureBufferTarget.TextureBuffer,SizedInternalFormat.Rgba32ui,vbo);
+            GL.BindTexture(TextureTarget.TextureBuffer,bound);
+            // Each indirect command selects its own bounds record via baseInstance.
+            GL.BindBuffer(BufferTarget.ArrayBuffer,metadata);
+            GL.VertexAttribIPointer(4, 3, VertexAttribIntegerType.Int, BoundsBytes, IntPtr.Zero);
+            GL.VertexAttribDivisor(4,1);
+            GL.EnableVertexAttribArray(4);
+            GL.VertexAttribIPointer(5,1,VertexAttribIntegerType.Int,BoundsBytes,(IntPtr)44);
+            GL.VertexAttribDivisor(5,1);
+            GL.EnableVertexAttribArray(5);
+            GL.BindBuffer(BufferTarget.ElementArrayBuffer, quadIndices);
+            GL.BindVertexArray(oldVao);
+            GL.BindBuffer(BufferTarget.ArrayBuffer, oldArray);
+        }
+
+        public Slot? Allocate(int length)
+        {
+            for (int i=0;i<free.Count;i++)
+            {
+                var span=free[i];
+                if (span.Count<length) continue;
+                if (span.Count==length) free.RemoveAt(i);
+                else free[i]=(span.Start+length,span.Count-length);
+                Used++;
+                return new(this,span.Start,length);
+            }
+            return null;
+        }
+
+        public void Free(Slot slot)
+        {
+            int start=slot.Start,length=slot.Length,i=0;
+            while (i<free.Count && free[i].Start<start) i++;
+            if (i>0 && free[i-1].Start+free[i-1].Count==start)
+            {
+                i--; start=free[i].Start; length+=free[i].Count; free.RemoveAt(i);
+            }
+            if (i<free.Count && start+length==free[i].Start)
+            {
+                length+=free[i].Count; free.RemoveAt(i);
+            }
+            free.Insert(i,(start,length)); Used--;
+        }
+
+        public void Upload(Slot slot,GpuGeometry data)
+        {
+            int old=GL.GetInteger(GetPName.ArrayBufferBinding);
+            GL.BindBuffer(BufferTarget.ArrayBuffer,vbo);
+            GL.BufferSubData(BufferTarget.ArrayBuffer,(IntPtr)(slot.Start*GeometryTexel.Bytes),data.Geometry.Length*GeometryTexel.Bytes,data.Geometry);
+            GL.BufferSubData(BufferTarget.ArrayBuffer,(IntPtr)((slot.Start+data.Geometry.Length)*GeometryTexel.Bytes),
+                data.Attributes.Length*GeometryTexel.Bytes,data.Attributes);
+            GL.BindBuffer(BufferTarget.ArrayBuffer,old);
+        }
+
+        public void Dispose() { GL.DeleteVertexArray(Vao); GL.DeleteTexture(Texture); GL.DeleteBuffer(vbo); }
+    }
+
+    internal sealed record Slot(Page Page,int Start,int Length)
+    {
+        public GpuCluster[] Clusters=[];
+    }
+    internal readonly record struct Item(HorizonTile Tile,Slot Slot);
+
+    public static HorizonBatch? TryCreate(ICoreClientAPI api,long budget)
+    {
+        if (!api.Render.UseSSBOs) return null;
+        int major = GL.GetInteger(GetPName.MajorVersion), minor = GL.GetInteger(GetPName.MinorVersion);
+        if (major < 4 || major == 4 && minor < 3) return null;
+        int shader = GL.CreateShader(ShaderType.ComputeShader), program = GL.CreateProgram();
+        try
+        {
+            GL.ShaderSource(shader, api.Assets.Get(new AssetLocation("terravista", "shaders/terravistacull.comp")).ToText());
+            GL.CompileShader(shader);
+            GL.GetShader(shader, ShaderParameter.CompileStatus, out int ok);
+            if (ok == 0) throw new InvalidOperationException(GL.GetShaderInfoLog(shader));
+            GL.AttachShader(program, shader);
+            GL.LinkProgram(program);
+            GL.GetProgram(program, GetProgramParameterName.LinkStatus, out ok);
+            if (ok == 0) throw new InvalidOperationException(GL.GetProgramInfoLog(program));
+            return new HorizonBatch(program,budget);
+        }
+        catch (Exception e)
+        {
+            GL.DeleteProgram(program);
+            api.Logger.Warning("TerraVista will use individual tile draws: {0}", e.Message);
+            return null;
+        }
+        finally { GL.DeleteShader(shader); }
+    }
+
+    private HorizonBatch(int program,long budget)
+    {
+        this.program = program;
+        this.budget=budget;
+        metadata = GL.GenBuffer(); commands = GL.GenBuffer(); quadIndices = GL.GenBuffer();
+        var indices=new int[ClusterVertices/4*6];
+        for (int i=0,j=0;i<ClusterVertices;i+=4,j+=6)
+        {
+            indices[j]=indices[j+3]=i; indices[j+1]=i+1;
+            indices[j+2]=indices[j+4]=i+2; indices[j+5]=i+3;
+        }
+        int old=GL.GetInteger(GetPName.ArrayBufferBinding);
+        GL.BindBuffer(BufferTarget.ArrayBuffer,quadIndices);
+        GL.BufferData(BufferTarget.ArrayBuffer,indices.Length*sizeof(int),indices,BufferUsageHint.StaticDraw);
+        GL.BindBuffer(BufferTarget.ArrayBuffer,old);
+        tileCount = GL.GetUniformLocation(program, "tileCount"); viewProjection = GL.GetUniformLocation(program, "viewProjection");
+        cameraBlock = GL.GetUniformLocation(program, "cameraBlock"); cameraOffset = GL.GetUniformLocation(program, "cameraOffset");
+        radius = GL.GetUniformLocation(program, "radius"); nativeOrigin = GL.GetUniformLocation(program, "nativeOrigin");
+    }
+
+    public Slot? Upload(GpuGeometry geometry,Slot? previous)
+    {
+        int capacity=(geometry.Records+31)&~31;
+        Slot? slot=previous!=null && previous.Length>=capacity && previous.Length<=capacity*2 ? previous : null;
+        if (slot==null)
+        {
+            foreach (var page in pages) if ((slot=page.Allocate(capacity))!=null) break;
+            if (slot==null)
+            {
+                int available=(int)((budget-ReservedBytes)/GeometryTexel.Bytes);
+                int size=Math.Min(Math.Min(pageLimit,available),Math.Max(131072,capacity));
+                if (size<capacity) return null;
+                var page=new Page(size,quadIndices,metadata);
+                pages.Add(page); slot=page.Allocate(capacity)!;
+            }
+        }
+        if (previous!=null && slot!=previous) Release(previous);
+        slot.Page.Upload(slot,geometry);
+        var clusters=geometry.Clusters;
+        for (int i=0;i<clusters.Length;i++)
+        {
+            int first=clusters[i].FirstRecord;
+            clusters[i]=clusters[i] with {FirstRecord=first<0 ? ~(slot.Start+~first) : slot.Start+first};
+        }
+        slot.Clusters=clusters;
+        return slot;
+    }
+
+    public void Release(Slot slot)
+    {
+        var page = slot.Page;
+        page.Free(slot);
+        if (page.Used == 0) { pages.Remove(page); page.Dispose(); }
+    }
+
+    public void SetSelection(IEnumerable<Item> selected)
+    {
+        count = 0; ranges.Clear();
+        int oldArray = GL.GetInteger(GetPName.ArrayBufferBinding);
+        int oldCapacity = bounds.Length;
+        foreach (var group in selected.GroupBy(item => item.Slot.Page))
+        {
+            var page = group.Key;
+            int first = count;
+            foreach (var item in group)
+            {
+                var clusters=item.Slot.Clusters;
+                if (count+clusters.Length>bounds.Length)
+                {
+                    int capacity=Math.Max(count+clusters.Length,Math.Max(64,bounds.Length*2));
+                    Array.Resize(ref bounds, capacity); Array.Resize(ref tiles, capacity);
+                }
+                Array.Fill(tiles,item.Tile,count,clusters.Length);
+                clusters.CopyTo(bounds,count); count+=clusters.Length;
+            }
+            ranges.Add((page, first, count - first));
+        }
+        if (count == 0) return;
+        if (oldCapacity != bounds.Length)
+        {
+            GL.BindBuffer(BufferTarget.ArrayBuffer, commands);
+            GL.BufferData(BufferTarget.ArrayBuffer, bounds.Length * DrawBytes, IntPtr.Zero, BufferUsageHint.DynamicCopy);
+            GL.BindBuffer(BufferTarget.ArrayBuffer, metadata);
+            GL.BufferData(BufferTarget.ArrayBuffer, bounds.Length * BoundsBytes, IntPtr.Zero, BufferUsageHint.DynamicDraw);
+        }
+        GL.BindBuffer(BufferTarget.ArrayBuffer, metadata);
+        GL.BufferSubData(BufferTarget.ArrayBuffer, IntPtr.Zero, count * BoundsBytes, bounds);
+        GL.BindBuffer(BufferTarget.ArrayBuffer, oldArray);
+    }
+
+    private readonly record struct Binding(int Id, long Start, long Size)
+    {
+        public static Binding Get(int index)
+        {
+            GL.GetInteger(GetIndexedPName.ShaderStorageBufferBinding, index, out int id);
+            if (id == 0) return default;
+            GL.GetInteger64(GetIndexedPName.ShaderStorageBufferStart, index, out long start);
+            GL.GetInteger64(GetIndexedPName.ShaderStorageBufferSize, index, out long size);
+            return new(id, start, size);
+        }
+        public void Restore(int index)
+        {
+            if (Size > 0) GL.BindBufferRange(BufferRangeTarget.ShaderStorageBuffer, index, Id, (IntPtr)Start, (IntPtr)Size);
+            else GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer, index, Id);
+        }
+    }
+
+    public void Draw(int terrainProgram, int blockLocation, float[] matrix, Vec3d camera, float distance, NativeSections native,bool cull)
+    {
+        Submissions = 0;
+        if (count == 0) return;
+        int oldVao = GL.GetInteger(GetPName.VertexArrayBinding);
+        int oldIndirect = GL.GetInteger(GetPName.DrawIndirectBufferBinding);
+        int oldStorage = GL.GetInteger(GetPName.ShaderStorageBufferBinding);
+        int activeTexture=GL.GetInteger(GetPName.ActiveTexture);
+        GL.ActiveTexture(TextureUnit.Texture0+GeometryUnit);
+        int previousTexture=GL.GetInteger(GetPName.TextureBindingBuffer);
+        var binding6 = Binding.Get(6); var binding7 = Binding.Get(7);
+        int x = (int)Math.Floor(camera.X), z = (int)Math.Floor(camera.Z);
+        try
+        {
+            if (cull)
+            {
+                GL.UseProgram(program);
+                GL.Uniform1(tileCount,count); GL.UniformMatrix4(viewProjection,1,false,matrix);
+                GL.Uniform2(cameraBlock,x,z); GL.Uniform3(cameraOffset,(float)(camera.X-x),(float)camera.Y,(float)(camera.Z-z));
+                GL.Uniform1(radius,distance); GL.Uniform2(nativeOrigin,native.X,native.Z);
+                GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer,6,metadata);
+                GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer,7,commands);
+                GL.DispatchCompute((count+63)/64,1,1);
+                GL.MemoryBarrier(MemoryBarrierFlags.CommandBarrierBit | MemoryBarrierFlags.BufferUpdateBarrierBit);
+            }
+            GL.UseProgram(terrainProgram);
+            GL.Uniform2(blockLocation, x, z);
+            GL.BindBuffer(BufferTarget.DrawIndirectBuffer, commands);
+            foreach (var range in ranges)
+            {
+                GL.BindTexture(TextureTarget.TextureBuffer,range.Page.Texture);
+                GL.BindVertexArray(range.Page.Vao);
+                GL.MultiDrawElementsIndirect(PrimitiveType.Triangles, DrawElementsType.UnsignedInt,
+                    (IntPtr)(range.First * DrawBytes), range.Count, 0);
+                Submissions++;
+            }
+        }
+        finally
+        {
+            GL.BindTexture(TextureTarget.TextureBuffer,previousTexture);
+            GL.ActiveTexture((TextureUnit)activeTexture);
+            GL.UseProgram(terrainProgram); GL.BindVertexArray(oldVao);
+            GL.BindBuffer(BufferTarget.DrawIndirectBuffer, oldIndirect);
+            binding6.Restore(6); binding7.Restore(7);
+            GL.BindBuffer(BufferTarget.ShaderStorageBuffer, oldStorage);
+        }
+    }
+
+    // Read back the actual nonempty GPU commands only when the player requests diagnostics.
+    public void Inspect(Action<HorizonTile> visible)
+    {
+        if (count == 0 || Submissions == 0) return;
+        if (diagnostics.Length < count * 5) diagnostics = new uint[bounds.Length * 5];
+        int old = GL.GetInteger(GetPName.ArrayBufferBinding);
+        GL.BindBuffer(BufferTarget.ArrayBuffer, commands);
+        GL.GetBufferSubData(BufferTarget.ArrayBuffer, IntPtr.Zero, count * DrawBytes, diagnostics);
+        GL.BindBuffer(BufferTarget.ArrayBuffer, old);
+        HorizonTile? previous=null;
+        for (int i=0;i<count;i++)
+            if (diagnostics[i*5]>0 && previous!=tiles[i]) { previous=tiles[i]; visible(tiles[i]); }
+    }
+
+    public void Dispose()
+    {
+        foreach (var p in pages) p.Dispose();
+        GL.DeleteBuffer(quadIndices); GL.DeleteBuffer(metadata); GL.DeleteBuffer(commands); GL.DeleteProgram(program);
+    }
+}

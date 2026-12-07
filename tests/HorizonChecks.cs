@@ -1,0 +1,1397 @@
+using TerraVista;
+using Vintagestory.API.Client;
+using Vintagestory.API.Common;
+using Vintagestory.Common;
+using Vintagestory.Server;
+
+internal static class HorizonChecks
+{
+    private static void Require(bool condition, string message)
+    {
+        if (!condition) throw new Exception(message);
+    }
+    private static SurfaceColumn Flat(SurfaceSource source, int height,int material=0)
+    {
+        var c = new SurfaceColumn(source);
+        for (int i = 0; i < SurfaceColumn.Width * SurfaceColumn.Width; i++) c.Set(i, height, 0x478559,material);
+        return c;
+    }
+
+    public static void Run()
+    {
+        CheckVisibleTops();
+        CheckCaptureAboveRain();
+        CheckHandoffOwnership();
+        CheckLiquidTop();
+        CheckSurfaceCaps();
+        CheckGrassFaces();
+        CheckGroundUnderSnowCover();
+        CheckDistantSurfaces();
+        CheckDistantBlockFaces();
+        CheckOffGridDetail();
+        CheckExactVolumeFaces();
+        CheckDenseNativeModels();
+        CheckNativeIndices();
+        CheckPackedFaces();
+        CheckMap();
+        CheckIncompleteColumns();
+        CheckCameraStreaming();
+        CheckEarlyWater();
+        CheckSavedTerrain();
+        CheckSpatialClimate();
+        CheckSkylight();
+        const int x = 400016, z = 400016, native = 128, radius = 1536;
+        var view = new HorizonView(x,z,radius,native,0,-1,1000000,1000000,true);
+        Require(view.Tiles.Any(t => t.Distance(x,z) > native * 8), "no truly distant tiles");
+        Require(view.Tiles.Select(t => t.Step).Distinct().Count() >= 4, "inadequate LOD ladder");
+        var longView = new HorizonView(x,z,4096,native,0,-1,1000000,1000000,true);
+        Require(longView.Tiles.Any(t => t.Distance(x,z) > 3500), "horizon capped at the vanilla graphics slider");
+        var pages=longView.Patches.ToHashSet();
+        for (int dz=-3900;dz<=3900;dz+=127)
+        for (int dx=-3900;dx<=3900;dx+=149)
+        {
+            if ((long)dx*dx+(long)dz*dz>4096L*4096) continue;
+            var col=ColumnPos.At(x+dx,z+dz);
+            Require(pages.Contains(new(col.X & -8,col.Z & -8)), "no saved-data request covers this distant column");
+        }
+        foreach (int setting in new[]{128,512,1024,1536})
+        {
+            var band=new HorizonView(x,z,4096,setting,1,0,1000000,1000000,true);
+            var p=ColumnPos.At(x+setting,z);
+            Require(band.NeedsVolume(p) && band.Requests.Contains(p) && band.StepAt(p.X*32,p.Z*32,0)==1,
+                "native handoff has no full-resolution volume request at "+setting);
+            if (setting>=512) Require(band.StepAt(x,z,0)>1 && !band.NeedsVolume(ColumnPos.At(x,z)),"full-resolution native interior");
+        }
+        for (int dx = -radius; dx <= radius; dx += 57)
+        for (int dz = -radius; dz <= radius; dz += 67)
+        {
+            if ((long)dx*dx + (long)dz*dz > radius*radius) continue;
+            Require(view.Tiles.Count(t => x+dx >= t.X && x+dx < t.X+t.Size && z+dz >= t.Z && z+dz < t.Z+t.Size) == 1,
+                "quadtree has a hole or overlapping levels");
+        }
+        Require(new HorizonView(16,16,256,128,0,1,1024,1024,true).Requests.All(p =>
+            p.X >= 0 && p.Z >= 0 && p.X < 32 && p.Z < 32), "requests outside world");
+
+        var root = Directory.CreateTempSubdirectory("terravista-geometry-");
+        try
+        {
+            var path = SurfaceStore.DatabasePath(root.FullName, "world-A");
+            using (var db = new SurfaceStore(path))
+            {
+                CheckVolumes(db);
+                CheckVolumeBorders();
+                var historic = Flat(SurfaceSource.Observed, 80);
+                historic.Set(0,80,0x304060,-7);
+                db.Put(new(125,128),historic);
+                Require(SurfaceMesher.Sample(db, 128, 128) == null, "fabricated terrain without data");
+                var p = new ColumnPos(0,0);
+                Require(!db.Put(p,Flat(SurfaceSource.PartialSave,90),archive:true) && !db.Put(p,Flat(SurfaceSource.Preview,100)) &&
+                    !db.HasSurface(p) && db.Get(p)==null,"unconfirmed generation entered the drawable cache");
+                Require(db.Put(p, Flat(SurfaceSource.Saved, 100)), "missing saved column");
+                Require(SurfaceMesher.Sample(db, 128, 128) == null, "single column extended over unknown region");
+                db.Put(new(8,0), Flat(SurfaceSource.Saved, 110));
+                Require(SurfaceMesher.Sample(db,128,0)==null,"two columns covered an unknown edge");
+                db.Put(new(0,8), Flat(SurfaceSource.Saved, 150));
+                db.Put(new(8,8), Flat(SurfaceSource.Saved, 160));
+                Require(SurfaceMesher.Sample(db,128,128)==null,"four columns covered an unknown bay");
+                var finer=SurfaceMesher.Build(db,new(64,0,64),1024,1024);
+                var coarser=SurfaceMesher.Build(db,new(128,0,128),1024,1024);
+                Require(finer.SurfaceTriangles==0 && coarser.SurfaceTriangles==0,"unsampled tile emitted geometry");
+                CheckShoreline();
+                Require(db.Put(p, Flat(SurfaceSource.Saved, 208)), "live data did not update saved terrain");
+                Require(db.Put(p, Flat(SurfaceSource.Observed, 218)), "client exploration did not supersede save");
+                Require(!db.Put(p, Flat(SurfaceSource.Preview, 88)), "preview overwrote observed edit");
+                Require(db.Put(p, Flat(SurfaceSource.Observed, 219)), "new player edit ignored");
+                Require(!db.Put(p, Flat(SurfaceSource.Observed, 219)), "unchanged data rewritten");
+                for (int cz = 16; cz <= 18; cz++)
+                for (int cx = 16; cx <= 18; cx++) db.Put(new(cx,cz), Flat(SurfaceSource.Saved, 110));
+                var flat = SurfaceMesher.Build(db, new(512,512,64), 1024,1024);
+                Require(flat.SurfaceTriangles == 2, "uniform water tile was not compressed");
+                var spike=Flat(SurfaceSource.Observed,110);
+                spike.Set(15*32+13,119,0x556633,42);
+                spike.Set(16*32+13,110,0x556633,43);
+                db.Put(new(16,16),spike);
+                var detail=SurfaceMesher.Build(db,new(512,512,32),1024,1024);
+                AxisFaces(detail);
+                Require(detail.Mesh.Uv.Take(detail.Mesh.VerticesCount*2).Count(v=>v==42)==4 &&
+                    detail.Mesh.Uv.Take(detail.Mesh.VerticesCount*2).Count(v=>v==-42)==16, "one-block pillar lost its four vertical walls");
+                Require(detail.Mesh.Uv.Take(detail.Mesh.VerticesCount*2).Contains(43), "material boundary merged away");
+                var copy=SurfaceColumn.Decode(SurfaceSource.Observed,spike.Encode());
+                Require(copy.SameAs(spike) && copy.Sample(13,15).Material==42, "material ID or full resolution lost on disk");
+                spike.SetCover(18*32+20,126,123,0x354c28,196);
+                spike.SetCover(18*32+20,123,110,0x66503a,197,CoverLayer.Wood);
+                db.Put(new(16,16),spike);
+                var crown=SurfaceMesher.Build(db,new(512,512,32),1024,1024);
+                AxisFaces(crown);
+                for (int i=0;i<crown.Mesh.VerticesCount;i++)
+                    if (Math.Abs(crown.Mesh.Uv[2*i])==196)
+                        Require(crown.Mesh.xyz[3*i+1] is 123 or 126,"canopy filled the air below the leaves");
+                Require(crown.Mesh.Uv.Take(crown.Mesh.VerticesCount*2).Count(v=>v==-196)==16,"canopy lost its exposed vertical sides");
+                var crownCopy=SurfaceColumn.Decode(SurfaceSource.Observed,spike.Encode());
+                Require(crownCopy.CoverAt(20,18) is { Height:126, Base:123, Material:196 } && crownCopy.Sample(20,18).Height==110,
+                    "ground and suspended crown failed to survive compression");
+                Require(crownCopy.CoverAt(20,18,CoverLayer.Wood) is { Height:123, Base:110, Material:197 } && crownCopy.SameAs(spike),
+                    "trunk and leaf spans lost their distinct materials");
+                var raw=new byte[1024];
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(34),123);
+                using var oldBytes=new MemoryStream();
+                using (var writer=new System.IO.Compression.BrotliStream(oldBytes,System.IO.Compression.CompressionLevel.Fastest,true))
+                    writer.Write(raw);
+                var legacy=SurfaceColumn.Decode(SurfaceSource.Observed,oldBytes.ToArray());
+                Require(legacy.Legacy && legacy.Sample(2,2).Height==123 && legacy.Sample(3,3).Height==123,
+                    "0.2 cache migration lost a surface");
+                var mixed=new HorizonView(510,510,500,128,1,0,1024,1024,false);
+                var tile=mixed.Tiles.First(t=>t.Step==1 && mixed.StepAt(t.X+t.Size,t.Z+t.Size/2,1)>1);
+                int edgeX=tile.X>>5, edgeZ=tile.Z>>5;
+                db.Put(new(edgeX,edgeZ),Flat(SurfaceSource.Observed,130));
+                db.Put(new(edgeX+1,edgeZ),Flat(SurfaceSource.Observed,100));
+                var edge=SurfaceMesher.Build(db,tile,1024,1024,mixed).Mesh;
+                int closed=0;
+                for (int v=0;v<edge.VerticesCount;v+=4)
+                    if (Enumerable.Range(v,4).All(i=>edge.xyz[3*i]==32) &&
+                        Enumerable.Range(v,4).Min(i=>edge.xyz[3*i+1])==100 &&
+                        Enumerable.Range(v,4).Max(i=>edge.xyz[3*i+1])==130)
+                        closed+=(int)(Enumerable.Range(v,4).Max(i=>edge.xyz[3*i+2])-Enumerable.Range(v,4).Min(i=>edge.xyz[3*i+2]));
+                Require(closed==32,"mixed-resolution boundary is open or duplicated");
+            }
+            // Insert real old-format rows independently of the new writer.
+            using (var sql=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path};Pooling=False"))
+            {
+                sql.Open();
+                using var cmd=sql.CreateCommand();
+                cmd.CommandText="INSERT INTO surface VALUES (0,0,$x,6,$src,$data)";
+                var xParam=cmd.Parameters.Add("$x",Microsoft.Data.Sqlite.SqliteType.Integer);
+                var source=cmd.Parameters.Add("$src",Microsoft.Data.Sqlite.SqliteType.Integer);
+                cmd.Parameters.AddWithValue("$data",Flat(SurfaceSource.Saved,123).Encode());
+                foreach (int priorSource in new[]{0,1})
+                {
+                    xParam.Value=6+priorSource; source.Value=priorSource;
+                    cmd.ExecuteNonQuery();
+                }
+            }
+            using (var db = new SurfaceStore(path))
+            {
+                foreach (var p in new[]{new ColumnPos(6,6),new ColumnPos(7,6)})
+                {
+                    Require(db.Get(p)==null && !db.HasSurface(p),"old prediction came back after restart");
+                    Require(db.Put(p,Flat(SurfaceSource.Saved,181)) && db.Get(p)!.Sample(0,0).Height==181,
+                        "untrusted cache row prevented confirmed replacement");
+                }
+                var drained = Flat(SurfaceSource.Saved, 76);
+                _=db.GetFar(new(125,128));
+                Require(db.Put(new(125,128),drained,archive:true) &&
+                    db.Get(new(125,128))!.Sample(0,0).Height==76 && db.GetFar(new(125,128))!.At(16,16).Height==76,
+                    "previous-session water overrode a newly saved dry column");
+                Require(db.Get(new(0,0)) is { Source: SurfaceSource.Observed } col && col.Sample(0,0).Height == 219,
+                    "edited surface did not survive restart");
+                var volumePos=ColumnPos.At(704,704);
+                var mapSurface=db.Get(volumePos,surfaceOnly:true);
+                Require(mapSurface!=null && mapSurface.Volume==null && db.Get(volumePos,true)==mapSurface,
+                    "cold map read decoded a volume or discarded its cached surface");
+                var volume=db.Get(volumePos)?.Volume;
+                Require(volume!=null && volume.Get(8,69,8)==0 && volume.Get(4,69,8)==1 &&
+                    volume.Get(8,72,8)==1,"voxel material or overhang lost after restart");
+            }
+            using (var sql=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path};Pooling=False"))
+            {
+                sql.Open();
+                using var cmd=sql.CreateCommand();
+                cmd.CommandText="INSERT OR REPLACE INTO farregion VALUES(7,8,125,128,X'01')";
+                cmd.ExecuteNonQuery();
+            }
+            using (var db=new SurfaceStore(path))
+                Require(db.GetFar(new(125,128))!.At(8,8).Height==76 && db.CachedBytes==0,
+                    "invalid summary hid a saved column or restored the full voxel volume");
+            using (var db = new SurfaceStore(SurfaceStore.DatabasePath(root.FullName, "world-B")))
+                Require(db.Get(new(0,0)) == null, "surface leaked between worlds");
+        }
+        finally { root.Delete(true); }
+        Console.WriteLine("Horizon coverage, voxel models, grass faces, map updates, mixed-resolution seams and persistent cache checks passed.");
+    }
+
+    private static void CheckVisibleTops()
+    {
+        var gravel=new Block { DrawType=EnumDrawType.JSON,BlockMaterial=EnumBlockMaterial.Gravel,
+            Shape=new() { Base=new("game:block/basic/cube"),Alternates=[new(){Base=new("game:block/basic/cube"),rotateY=90}] } };
+        Require(SurfaceCapture.UsesCubeFaces(gravel),"native gravel cube lost its terrain faces");
+        gravel.Shape.Alternates[0].offsetY=0.25f;
+        Require(!SurfaceCapture.UsesCubeFaces(gravel),"offset gravel variant treated as a full cube");
+        gravel.Shape=new(){Base=new("game:block/basic/submersiblelayers/8voxel")};
+        Require(!SurfaceCapture.UsesCubeFaces(gravel),"half-height gravel layer replaced with full cube");
+        int[] tops = Enumerable.Repeat(-1,1024).ToArray();
+        var upper = new int[32768];
+        var lower = new int[32768];
+        upper[18*1024+9] = 7;    // Water above the rain-permeable surface.
+        upper[12*1024+9] = 3;    // Seabed in the same section.
+        upper[26*1024+10] = 12;  // A small shape high above its support.
+        lower[9] = lower[10] = lower[11] = 3;
+        Require(SurfaceCapture.FindTops(tops,4,31,i=>upper[i])==2 &&
+            SurfaceCapture.FindTops(tops,3,31,i=>lower[i])==1 &&
+            tops[9]==146 && tops[10]==154 && tops[11]==96 && tops[12]==-1,
+            "top scan replaced a liquid or shape with the floor, or filled unknown air");
+        var materials=Flat(SurfaceSource.Saved,64);
+        materials.Set(5*32+3,64,0xffffff,97);
+        materials.Set(5*32+2,71,0xffffff,98);
+        Require(materials.SplitSurface(2,4,2,4) && materials.SplitSurface(0,4,4,4) &&
+            !materials.SplitSurface(16,16,4,4),"land detail vanished inside a homogeneous shore class");
+    }
+
+    private static void CheckLiquidTop()
+    {
+        var water = new VoxelModels([new(true,false,false,false,false,0),
+            new(false,false,false,false,false,0x406080,LiquidInset:0.125f)],[]);
+        var column = new SurfaceColumn(SurfaceSource.Saved);
+        for (int i=0;i<1024;i++) column.Set(i,96,0x406080,-1);
+        using var store = new SurfaceStore(null);
+        foreach (bool detailed in new[]{false,true})
+        {
+            if (detailed) column = column.WithVolume(new(2,[new VoxelVolume.Section([1],[],0)]));
+            store.Put(new(1,1),column);
+            var mesh=SurfaceMesher.Build(store,new(32,32,32),2048,2048,null,water).Mesh;
+            var tops=Enumerable.Range(0,mesh.VerticesCount).Where(i=>mesh.Uv[i*2+1]==0).ToArray();
+            Require(tops.Length>0 && tops.All(i=>mesh.xyz[i*3+1]==95.875f),
+                "heightfield and volume disagree with the native water level");
+        }
+    }
+
+    private sealed class TestSection : WorldChunk
+    {
+        public override IMapChunk MapChunk { get; }
+        public override HashSet<int> LightPositions { get; set; }=[];
+        public override Dictionary<string,byte[]> ModData { get; set; }=[];
+        internal TestSection(ChunkDataPool pool,IMapChunk map)
+        {
+            MapChunk=map;
+            datapool=pool; chunkdataVersion=2;
+            blocksCompressed=new byte[4]; fluidsCompressed=new byte[4]; Empty=true;
+        }
+    }
+
+    private static void CheckCaptureAboveRain()
+    {
+        var pool=new ChunkDataPool(32,null);
+        var map=new ServerMapChunk {RainHeightMap=Enumerable.Repeat((ushort)115,1024).ToArray(),YMax=115};
+        var chunks=Enumerable.Range(0,8).Select(_=>new TestSection(pool,map)).ToArray();
+        Block[] blocks=[new(),new(){BlockMaterial=EnumBlockMaterial.Soil,DrawType=EnumDrawType.Cube},
+            new(){BlockMaterial=EnumBlockMaterial.Plant,DrawType=EnumDrawType.Cross}, new(){BlockMaterial=EnumBlockMaterial.Water,DrawType=EnumDrawType.Liquid}];
+        try
+        {
+            chunks[3].Unpack();
+            for (int i=0;i<1024;i++) chunks[3].Data[(19<<10)+i]=1;
+            chunks[3].Data[(20<<10)+652]=2;
+            chunks[5].Unpack();
+            chunks[5].Data[3]=2;
+            chunks[5].Data.SetFluid(1031,3);
+            foreach (bool detail in new[]{false,true})
+            {
+                var col=SurfaceCapture.Read(256,blocks,new(379,374),map,y=>chunks[y],SurfaceSource.Saved,includeVolume:detail);
+                Require(col!=null && col.CoverAt(12,20) is {Height:117,Material:2} && col.Sample(12,20).Height==116 &&
+                    col.CoverAt(3,0) is {Height:161,Material:2} && col.Sample(7,0) is {Height:162,Material:-3} &&
+                    (!detail || col.Volume?.Get(3,160,0)==2),"visible solid/fluid above native height hints was lost");
+            }
+            Require(SurfaceCapture.Read(256,blocks,new(379,374),map,y=>y==6?null:chunks[y],SurfaceSource.Saved)==null,
+                "missing upper section treated as confirmed air");
+        }
+        finally { foreach (var c in chunks) c.Dispose(); pool.FreeAll(); }
+    }
+
+    private static void CheckSurfaceCaps()
+    {
+        var ids=Enumerable.Repeat(1,32768).ToArray();
+        Array.Fill(ids,2,31*1024,1024);
+        var surface=new SurfaceColumn(SurfaceSource.Saved);
+        for (int i=0;i<1024;i++) surface.Set(i,96,0x507730,2);
+        surface.Volume=new(2,[VoxelVolume.Section.Pack(ids)]);
+        var models=new VoxelModels([new(true,false,false,false,false,0),
+            new(false,false,true,false,false,0x888880),new(false,false,true,false,false,0x507730)],[]);
+        using var store=new SurfaceStore(null);
+        store.Put(new(0,0),surface);
+        foreach (int size in new[]{32,64,128})
+        {
+            var mesh=SurfaceMesher.Build(store,new(0,0,size),2048,2048,null,models).Mesh;
+            float area=0;
+            for (int i=0;i<mesh.VerticesCount;i+=4)
+            {
+                if (mesh.Uv[i*2+1]!=0) continue;
+                Require(mesh.Uv[i*2]==2 && mesh.xyz[i*3+1]==96,"buried rock replaced a thin top material at LOD "+size);
+                area+=(mesh.xyz[(i+2)*3]-mesh.xyz[i*3])*(mesh.xyz[(i+2)*3+2]-mesh.xyz[i*3+2]);
+            }
+            Require(area==1024,"missing thin surface faces");
+        }
+        ids[31*1024+35]=0; surface.Set(35,95,0x888880,1);
+        surface.Volume=new(2,[VoxelVolume.Section.Pack(ids)]);
+        store.Put(new(0,0),surface);
+        var cap=SurfaceMesher.Build(store,new(0,0,128),2048,2048,null,models).Mesh;
+        Require(Enumerable.Range(0,cap.VerticesCount/4).Select(q=>q*4).Any(i=>cap.Uv[i*2+1]==0 &&
+            cap.xyz[i*3]==3 && cap.xyz[i*3+1]==95 && cap.xyz[i*3+2]==1 && cap.Uv[i*2]==1),
+            "one-block depression buried by mip reduction");
+    }
+
+    private static void CheckGrassFaces()
+    {
+        var models=new VoxelModels([new(true,false,false,false,false,0),
+            new(false,false,true,false,true,0x849150),
+            new(false,true,false,false,false,0x806848,OpaqueFaces:1),
+            new(false,false,true,false,false,0x806848)],[]);
+        using var store=new SurfaceStore(null);
+        var surface=Flat(SurfaceSource.Saved,68,3);
+        surface.Set(8*32+12,74,0x849150,1);
+        store.Put(new(0,0),surface);
+        var cliff=SurfaceMesher.Build(store,new(0,0,32),1024,1024,null,models).Mesh;
+        var seen=new HashSet<int>();
+        for (int i=0;i<cliff.VerticesCount;i+=4)
+        {
+            int axis=(int)cliff.Uv[2*i+1];
+            if (axis==0 || cliff.Uv[2*i]!=-1) continue;
+            var ys=Enumerable.Range(i,4).Select(k=>cliff.xyz[3*k+1]).ToArray();
+            bool baseSoil=axis>=SurfaceMesher.BaseSoilAxis;
+            Require(ys.Min()==(baseSoil?68:73) && ys.Max()==(baseSoil?73:74),"grass repeated down a heightfield wall");
+            seen.Add(axis);
+        }
+        Require(seen.SetEquals(new[]{1,2,3,4,7,8,9,10}),"missing grass lip or bare subsoil on a cliff face");
+
+        var ids=new int[32768];
+        int At(int x,int y,int z)=>(y*32+z)*32+x;
+        ids[At(8,7,8)]=1; ids[At(8,6,8)]=2;  // Upper face of the support seals the grass bottom.
+        ids[At(12,7,8)]=1;                      // Genuine suspended block.
+        var overhang=new SurfaceColumn(SurfaceSource.Observed) {Volume=new(2,[VoxelVolume.Section.Pack(ids)])};
+        overhang.Set(8*32+8,72,0x849150,1); overhang.Set(8*32+12,72,0x849150,1);
+        store.Put(new(0,0),overhang);
+        var mesh=SurfaceMesher.Build(store,new(0,0,32),1024,1024,null,models).Mesh;
+        var bottoms=Enumerable.Range(0,mesh.VerticesCount/4).Select(q=>q*4).Where(i=>mesh.Uv[2*i]==-1 && mesh.Uv[2*i+1]==5).ToArray();
+        Require(bottoms.Length==1 && mesh.xyz[3*bottoms[0]]==12 && mesh.xyz[3*bottoms[0]+1]==71 &&
+            !models.CullsFace(2,1,0,true),"grass bottom hidden over air or visible through its support");
+
+        Array.Clear(ids);
+        for (int z=0;z<32;z++)
+        for (int x=0;x<16;x++)
+        for (int y=0;y<12;y++) ids[At(x,y,z)]=1;
+        var stack=Flat(SurfaceSource.Observed,64,3);
+        for (int z=0;z<32;z++)
+        for (int x=0;x<16;x++) stack.Set(z*32+x,76,0x849150,1);
+        stack.Volume=new(2,[VoxelVolume.Section.Pack(ids)]);
+        store.Put(new(0,0),stack);
+        foreach (int span in new[]{32,64,128})
+        {
+            var m=SurfaceMesher.Build(store,new(0,0,span),1024,1024,null,models).Mesh;
+            float grassArea=0,bareArea=0;
+            for (int i=0;i<m.VerticesCount;i+=4)
+            {
+                int side=(int)m.Uv[2*i+1];
+                if (m.Uv[2*i]!=-1 || side is not (2 or 8) || m.xyz[i*3]!=16) continue;
+                float minY=m.xyz[i*3+1],maxY=minY,minZ=m.xyz[i*3+2],maxZ=minZ;
+                for (int j=i+1;j<i+4;j++)
+                {
+                    minY=Math.Min(minY,m.xyz[j*3+1]); maxY=Math.Max(maxY,m.xyz[j*3+1]);
+                    minZ=Math.Min(minZ,m.xyz[j*3+2]); maxZ=Math.Max(maxZ,m.xyz[j*3+2]);
+                }
+                float area=(maxZ-minZ)*(maxY-minY);
+                if (side==2) { Require(minY==75 && maxY==76,"buried voxel acquired a grass side"); grassArea+=area; }
+                else { Require(maxY<=75,"soil overlay stripped from an exposed course"); bareArea+=area; }
+            }
+            Require(grassArea==32 && bareArea==11*32,"stacked topsoil courses at LOD "+span);
+        }
+    }
+
+    private static void CheckDistantSurfaces()
+    {
+        var overview=new HorizonView(12496,12496,16384,128,0,1,25000,25000,true,32768,altitude:20000,overview:true);
+        var grid=new HorizonOwnership();
+        grid.Select(overview,overview.Tiles.ToDictionary(t=>t,t=>(byte[]?)null),[]);
+        Require(overview.Tiles.All(t=>t.Size==512) && overview.Requests.Length==0 &&
+            grid.OwnedColumns==781*781 && grid.Covers(new(780,780)) && !grid.Covers(new(781,780)),
+            "high-altitude camera lost a corner, retained fine voxel requests or overshot the map");
+        Require(overview.CanRequest(new(780,780)) && !overview.CanRequest(new(781,0)) && !overview.CanRequest(new(0,781)) &&
+            overview.Patches.Contains(new(776,776)) &&
+            !new HorizonView(12496,12496,16384,128,0,1,25000,25000,true,16384,overview:true).CanRequest(new(780,780)),
+            "overview requested beyond server range or failed to survey allowed corners");
+        var large=new HorizonView(50000,50000,32768,128,0,1,100000,100000,true,32768);
+        Require(large.Tiles.Any(t=>t.Distance(50000,50000)>31000) && large.CanRequest(ColumnPos.At(82700,50000)) &&
+            !large.CanRequest(ColumnPos.At(83100,50000)),"32768 radius or server range");
+        var tile=new HorizonTile(0,0,2048);
+        var layout=new HorizonView(16,16,16384,128,0,1,77,49,false,altitude:20000);
+        var models=new VoxelModels([new(true,false,false,false,false,0),new(false,false,true,false,true,0),
+            new(false,false,false,false,false,0,LiquidInset:0.125f,Water:true)],[]);
+        using var store=new SurfaceStore(null,columnLimit:4,byteLimit:20000);
+        for (int z=0;z<2;z++)
+        for (int x=0;x<3;x++) if (x!=2 || z==0) store.UseOcean(new(x,z),60,2);
+        var shore=Flat(SurfaceSource.Saved,60,-2);
+        for (int z=8;z<16;z++)
+        for (int x=0;x<8;x++) shore.Set(z*32+x,75,0x305030,1);
+        store.Put(new(1,0),shore);
+        var distant=FarMesher.Build(store,tile,77,49,layout,models);
+        Require(distant.ColumnCoverage?[1*64+2]==0 && !distant.Complete,"unknown partial edge was claimed");
+        float waterArea=0,landArea=0;
+        var mesh=distant.Mesh;
+        for (int i=0;i<mesh.VerticesCount;i+=4)
+        {
+            if (mesh.Uv[2*i+1]!=0) continue;
+            float x=mesh.xyz[(i+2)*3],z=mesh.xyz[(i+2)*3+2];
+            Require(x<=77 && z<=49,"far quad spills past exact world boundary");
+            float area=(x-mesh.xyz[i*3])*(z-mesh.xyz[i*3+2]);
+            if (mesh.Uv[2*i]==2) { Require(mesh.xyz[i*3+1]==59.875f,"wrong distant liquid level"); waterArea+=area; }
+            else landArea+=area;
+        }
+        Require(landArea==64 && waterArea==77*49-13*17-64,"distant water, shore or missing footprint area");
+        shore.Set(8*32,0,0);
+        var partial=FarSurface.From(shore);
+        Require(partial.At(0,8).Height==0 && partial.At(16,8).Material==-2,"unconfirmed shoreline spread across mixed column");
+        store.Put(new(2,0),Flat(SurfaceSource.Saved,100,1));
+        Require(store.CachedBytes<=20000 && store.GetFar(new(2,0))?.At(16,16).Height==100,"decoded byte cap or stale distant sea");
+    }
+
+    private static void CheckDistantBlockFaces()
+    {
+        const int width=128,depth=64;
+        var view=new HorizonView(64,32,16384,128,0,1,width,depth,false,altitude:20500);
+        var models=new VoxelModels([new(true,false,false,false,false,0),
+            new(false,false,true,false,false,0x888888),new(false,false,true,false,false,0x665544),
+            new(false,true,false,false,false,0x776633)], new(){[3]=[new([
+                new(new(0,0.5f,0),new(0,0)),new(new(0,0.5f,1),new(0,1)),
+                new(new(1,0.5f,1),new(1,1)),new(new(1,0.5f,0),new(1,0))],
+                VoxelModels.ModelFlag|VoxelModels.PackNormal(System.Numerics.Vector3.UnitY),-1)]});
+        using var store=new SurfaceStore(null);
+        var ids=new int[32768];
+        for (int cz=0;cz<depth/32;cz++)
+        for (int cx=0;cx<width/32;cx++)
+        {
+            var col=new SurfaceColumn(SurfaceSource.Saved);
+            Array.Clear(ids);
+            for (int i=0;i<1024;i++)
+            {
+                int height=86+cx;
+                col.Set(i,height,0x665544,2);
+                // An air tunnel under a shelf of a different material from its floor.
+                for (int y=64;y<69;y++) ids[((y-64)<<10)+i]=1;
+                for (int y=height-2;y<height;y++) ids[((y-64)<<10)+i]=2;
+                if ((i&7)==4 && ((i>>5)&7)==4)
+                {
+                    col.SetCover(i,91,90,0x776633,3);
+                    ids[(26<<10)+i]=3;
+                }
+            }
+            col.Volume=new(2,[VoxelVolume.Section.Pack(ids)]);
+            // Both the live volume and a server reply carrying only measured runs must draw it.
+            if ((cx&1)==0)
+            {
+                col.FarVoxels=FarSurface.From(col);
+                col.Volume=null;
+                col=SurfaceColumn.Decode(col.Source,col.Encode());
+                Require(col.FarVoxels is {Measured:true} && col.Volume==null,"distant ray payload lost");
+            }
+            store.Put(new(cx,cz),col);
+        }
+        foreach (int tileSize in new[]{256,512,1024,2048})
+        foreach (bool reduced in new[]{false,true})
+        {
+            var tile=new HorizonTile(0,0,tileSize);
+            var geometry=reduced ? FarMesher.Build(store,tile,width,depth,view,models,true) :
+                SurfaceMesher.Build(store,tile,width,depth,view,models);
+            var mesh=geometry.Mesh;
+            Require(geometry.Volumetric && mesh.VerticesCount>0,"distant voxel runs not drawn");
+            int tops=0,bottoms=0,floors=0,slabs=0;
+            for (int i=0;i<mesh.VerticesCount;i+=4)
+            {
+                float x=mesh.xyz[i*3], y=mesh.xyz[i*3+1], z=mesh.xyz[i*3+2];
+                if ((mesh.Flags[i]&VoxelModels.ModelFlag)!=0)
+                {
+                    Require(y==90.5f && (int)x%8==4 && (int)z%8==4 && mesh.xyz[(i+2)*3]-x==1 &&
+                        mesh.Uv.AsSpan(2*i,8).SequenceEqual(new float[]{0,0,0,1,1,1,1,0}),
+                        "distant native slab was moved, expanded or had its UVs replaced");
+                    slabs++;
+                    continue;
+                }
+                int side=(int)mesh.Uv[2*i+1],id=(int)Math.Abs(mesh.Uv[2*i]);
+                if (side!=0 && side!=5) continue;
+                Require(Enumerable.Range(i,4).All(v=>mesh.xyz[v*3+1]==y),"sloped terrain quad");
+                int area=(int)((mesh.xyz[(i+2)*3]-x)*(mesh.xyz[(i+2)*3+2]-z));
+                if (id==1 && y==69 && side==0) floors+=area;
+                else if (id==2 && side==5 && y==84+(int)x/32) bottoms+=area;
+                else if (id==2 && side==0 && y==86+(int)x/32) tops+=area;
+                else throw new Exception("Face at an unoccupied height, a false bottom or an incorrect material");
+            }
+            Require(tops==width*depth && bottoms==tops && floors==tops && slabs>0,"lost floor, shelf or slab at distant LOD");
+        }
+        // Independent coarse tiles with the same floor must emit exactly the
+        // exposed top and underside strips of the shelf on their shared plane.
+        var split=new HorizonTile(64,0,64);
+        var fallback=FarMesher.Build(store,split,width,depth,view,models,true);
+        AxisFaces(fallback);
+    }
+    private static void CheckOffGridDetail()
+    {
+        const int origin=2048;
+        var view=new HorizonView(1024,1024,4096,128,1,0,4096,4096,false,altitude:20500);
+        var stone=new VoxelModels.BlockInfo(false,false,true,false,false,0x666666);
+        var model=new VoxelModels.BlockInfo(false,true,false,false,false,0x887755);
+        var models=new VoxelModels([new(true,false,false,false,false,0),stone,model],new(){[2]=[new([
+            new(new(0,0.5f,0),new(0,0)),new(new(0,0.5f,1),new(0,1)),
+            new(new(1,0.5f,1),new(1,1)),new(new(1,0.5f,0),new(1,0))],VoxelModels.ModelFlag,-1)]});
+        var column=Flat(SurfaceSource.Saved,80,1);
+        var ids=new int[32768];
+        for (int i=0;i<16*1024;i++) ids[i]=1;
+        column.Set(2*32+1,81,0x478559,1);
+        ids[16*1024+2*32+1]=1;
+        column.Set(3*32+2,79,0x478559,1);
+        ids[15*1024+3*32+2]=0;
+        // A horizontal opening crosses two 8-block footprints under a flat roof.
+        for (int x=5;x<10;x++) ids[10*1024+6*32+x]=0;
+        column.SetCover(5*32+3,83,82,0x887755,2);
+        ids[18*1024+5*32+3]=2;
+        column.Volume=new(2,[VoxelVolume.Section.Pack(ids)]);
+        column.FarVoxels=FarSurface.From(column);
+        column.Volume=null;
+        column=SurfaceColumn.Decode(column.Source,column.Encode());
+        var previous=SurfaceColumn.Decode(column.Source,column.Encode(false,2));
+        Require(previous.FarVoxels?.Data[0]==2 &&
+            previous.FarVoxels.ForVersion(2).AsSpan().SequenceEqual(column.FarVoxels!.ForVersion(2)),"older peer received an incompatible ray packet");
+        var upgraded=FarSurface.From(previous);
+        var sampled=previous.FarVoxels!.CellAt(0,0);
+        Require(upgraded.TryDetail(1,2,out var raised,out int floorLimit,out _) && raised.Ground.Height==81 && floorLimit<0 &&
+            upgraded.TryDetail(sampled.X,sampled.Z,out _,out int verifiedFloor,out _) && verifiedFloor==64,"old cache lost a measured ray or fabricated cave occupancy");
+        using var db=new SurfaceStore(null);
+        db.Put(ColumnPos.At(origin,origin),column);
+        foreach (int size in new[]{256,512,1024,2048})
+        foreach (bool reduced in new[]{false,true})
+        {
+            var tile=new HorizonTile(origin,origin,size);
+            var g=FarMesher.Build(db,tile,origin+32,origin+32,view,models,reduced);
+            var mesh=g.Mesh;
+            var tops=new int[1024];
+            var floor=new HashSet<(int,int)>();
+            var ceiling=new HashSet<(int,int)>();
+            int modelCount=0;
+            for (int i=0;i<mesh.VerticesCount;i+=4)
+            {
+                int x=(int)mesh.xyz[3*i],z=(int)mesh.xyz[3*i+2];
+                float y=mesh.xyz[3*i+1];
+                if ((mesh.Flags[i]&VoxelModels.ModelFlag)!=0)
+                {
+                    Require(x==3 && z==5 && y==82.5f,"off-grid half block changed position or shape");
+                    modelCount++;
+                    continue;
+                }
+                int side=(int)mesh.Uv[2*i+1];
+                if (side is not (0 or 5)) continue;
+                Require(Enumerable.Range(i,4).All(v=>mesh.xyz[v*3+1]==y),"sloping patch face");
+                for (int dz=z;dz<(int)mesh.xyz[3*(i+2)+2];dz++)
+                for (int dx=x;dx<(int)mesh.xyz[3*(i+2)];dx++)
+                {
+                    if (y==74 && side==0) Require(floor.Add((dx,dz)),"duplicate floor");
+                    else if (y==75 && side==5) Require(ceiling.Add((dx,dz)),"duplicate ceiling");
+                    else { Require(side==0 && tops[dz*32+dx]==0,"unexpected or duplicate distant face"); tops[dz*32+dx]=(int)y; }
+                }
+            }
+            var opening=Enumerable.Range(5,5).Select(x=>(x,6)).ToHashSet();
+            Require(floor.SetEquals(opening) && ceiling.SetEquals(opening) && modelCount==1,"off-grid opening or model lost");
+            for (int i=0;i<1024;i++) Require(tops[i]==column.Sample(i&31,i>>5).Height,"off-grid footprint enlarged or omitted");
+        }
+    }
+
+    private static void CheckExactVolumeFaces()
+    {
+        const int ox=1280,oz=1024;
+        var view=new HorizonView(1024,1024,4096,128,1,0,4096,4096,false);
+        var stone=new VoxelModels.BlockInfo(false,false,true,false,false,0x666666);
+        var models=new VoxelModels([new(true,false,false,false,false,0),stone,stone,
+            new(false,true,false,false,false,0x774433)],new(){[3]=[new([
+            new(new(0,0.5f,0),new(0,0)),new(new(0,0.5f,1),new(0,1)),
+            new(new(1,0.5f,1),new(1,1)),new(new(1,0.5f,0),new(1,0))],VoxelModels.ModelFlag,-1)]});
+        var ids=new int[32768];
+        int At(int x,int y,int z)=>ids[(y<<10)+(z<<5)+x];
+        var col=new SurfaceColumn(SurfaceSource.Saved);
+        for (int z=0;z<32;z++)
+        for (int x=0;x<32;x++)
+        {
+            // A busy footprint has no majority ray. Every terrace and the
+            // tunnel under it must survive even in a small, distant outcrop.
+            int top=x<8 && z<8 ? 16+(x+2*z)%5 : x==21 && z==5?17:16;
+            for (int y=0;y<top;y++)
+            {
+                if (y==7 && z==9 && x<28 || x<8 && z==3 && y is 11 or 12 ||
+                    x==12 && z==22 && y is >=4 and <=13) continue;
+                ids[(y<<10)+(z<<5)+x]=y>=15?2:1;
+            }
+            col.Set(z*32+x,64+top,0x666666,2);
+        }
+        ids[(17<<10)+(19<<5)+7]=3;
+        col.SetCover(19*32+7,82,81,0x774433,3);
+        col.Volume=new(2,[VoxelVolume.Section.Pack(ids)]);
+        var expected=new HashSet<(int X,int Y,int Z,int Side,int Material)>();
+        for (int y=0;y<32;y++)
+        for (int z=0;z<32;z++)
+        for (int x=0;x<32;x++)
+        {
+            int id=At(x,y,z);
+            if (id is not (1 or 2)) continue;
+            for (int side=0;side<6;side++)
+            {
+                int dx=x+(side==2?1:side==1?-1:0),dz=z+(side==4?1:side==3?-1:0),dy=y+(side==0?1:side==5?-1:0);
+                if ((uint)dx>=32 || (uint)dz>=32 || dy<0) continue; // Unknown neighbouring columns and capture floor.
+                if (dy>=32 || At(dx,dy,dz) is 0 or 3) expected.Add((x,y+64,z,side,id));
+            }
+        }
+        foreach (bool summaryOnly in new[]{false,true})
+        {
+        using var db=new SurfaceStore(null);
+        if (summaryOnly) { col.FarVoxels=FarSurface.From(col); col.Volume=null; }
+        db.Put(ColumnPos.At(ox,oz),SurfaceColumn.Decode(col.Source,col.Encode()));
+        var airborne=new HorizonView(0,0,16384,128,1,0,4096,4096,false,altitude:20500,overview:true);
+        foreach (var layout in new[]{view,airborne})
+        foreach (int size in new[]{32,64,128,256,512,1024,2048})
+        foreach (bool reduced in new[]{false,true})
+        {
+            var tile=new HorizonTile(ox,oz,size);
+            var geometry=reduced?FarMesher.Build(db,tile,4096,4096,layout,models,true):
+                SurfaceMesher.Build(db,tile,4096,4096,layout,models);
+            var mesh=geometry.Mesh;
+            var faces=new HashSet<(int,int,int,int,int)>();
+            int modelsSeen=0;
+            for (int i=0;i<mesh.VerticesCount;i+=4)
+            {
+                if ((mesh.Flags[i]&VoxelModels.ModelFlag)!=0)
+                {
+                    Require(mesh.xyz[3*i]==7 && mesh.xyz[3*i+1]==81.5f && mesh.xyz[3*i+2]==19 &&
+                        mesh.Uv.AsSpan(2*i,8).SequenceEqual(new float[]{0,0,0,1,1,1,1,0}),"relocated native model or atlas UVs");
+                    modelsSeen++;
+                    continue;
+                }
+                int side=(int)mesh.Uv[2*i+1],id=(int)Math.Abs(mesh.Uv[2*i]);
+                var p=Enumerable.Range(i,4).ToArray();
+                int Lo(int axis)=>(int)p.Min(j=>mesh.xyz[3*j+axis]);
+                int Hi(int axis)=>(int)p.Max(j=>mesh.xyz[3*j+axis]);
+                int axis=side is 0 or 5?1:side is 1 or 2?0:2;
+                Require(Hi(axis)==Lo(axis),"sloping cube face");
+                int sx=Lo(0)-(side==2?1:0),sy=Lo(1)-(side==0?1:0),sz=Lo(2)-(side==4?1:0);
+                for (int y=sy;y<sy+Math.Max(1,Hi(1)-Lo(1));y++)
+                for (int z=sz;z<sz+Math.Max(1,Hi(2)-Lo(2));z++)
+                for (int x=sx;x<sx+Math.Max(1,Hi(0)-Lo(0));x++)
+                    Require(faces.Add((x,y,z,side,id)),"duplicate voxel face");
+            }
+            Require(modelsSeen==1 && faces.SetEquals(expected),$"native faces differ at size {size} reduced={reduced} summary={summaryOnly}, missing={expected.Except(faces).Count()}, extra={faces.Except(expected).Count()}");
+        }
+        }
+    }
+    private static void CheckGroundUnderSnowCover()
+    {
+        // Snowy grass declares an opaque underside in the game. Its visible
+        // layer and the crossed plant mesh do not cover every ground pixel.
+        var models=new VoxelModels([default,new(false,false,true,false,true,0),
+            new(false,true,false,true,false,0,CullMode:EnumFaceCullMode.MergeSnowLayer,OpaqueFaces:1<<5),
+            new(false,true,false,false,false,0,CullMode:EnumFaceCullMode.MergeSnowLayer,OpaqueFaces:1<<5)],
+            new() { [2]=[], [3]=[] });
+        var ids=new int[32768];
+        Array.Fill(ids,1,0,1024);
+        ids[1024+13]=2;
+        ids[1024+14]=3;
+        var column=Flat(SurfaceSource.Saved,65,1);
+        column.Volume=new(2,[VoxelVolume.Section.Pack(ids)]);
+        using var store=new SurfaceStore(null);
+        store.Put(new(0,0),column);
+        var overview=new HorizonView(512,512,2048,128,0,1,2048,2048,false,altitude:2048);
+        foreach (var geometry in new[] {
+            SurfaceMesher.Build(store,new(0,0,32),2048,2048,null,models),
+            FarMesher.Build(store,new(0,0,512),2048,2048,overview,models,true) })
+        {
+            var mesh=geometry.Mesh;
+            float area=0;
+            for (int i=0;i<mesh.VerticesCount;i+=4)
+                if (mesh.Uv[2*i]==1 && mesh.Uv[2*i+1]==0 && mesh.xyz[3*i+1]==65)
+                    area+=(mesh.xyz[3*i+6]-mesh.xyz[3*i])*(mesh.xyz[3*i+8]-mesh.xyz[3*i+2]);
+            Require(area==1024,$"Missing ground beneath snow cover at tile size {geometry.Tile.Size} ({area}/1024)");
+        }
+    }
+
+    private static void CheckNativeIndices()
+    {
+        var mesh=new MeshData(8,18);
+        for (int i=0;i<7;i++) mesh.AddVertex(i,0,0,0,0,-1);
+        // A rotated diagonal, two triangles sharing a vertex across faces,
+        // and a triangle-only tail must retain exactly their original order.
+        int[] source=[1,2,3,1,3,0,0,2,4,4,5,0,5,6,1];
+        mesh.AddIndices(source);
+        var faces=VoxelModels.IndexedFaces(mesh).ToArray();
+        var triangles=faces.SelectMany(f=>f.D==f.C?new[]{f.A,f.B,f.C}:new[]{f.A,f.B,f.C,f.A,f.C,f.D});
+        Require(triangles.SequenceEqual(source) && faces.Select(f=>f.Face).SequenceEqual([0,1,1,2]),
+            "native model indices, face metadata or diagonal changed");
+        mesh.IndicesPerFace=3;
+        Require(VoxelModels.IndexedFaces(mesh).Select(f=>f.Face).SequenceEqual([0,1,2,3,4]),
+            "triangle model used quad face metadata");
+    }
+
+    private static void CheckPackedFaces()
+    {
+        var models=new VoxelModels([new(true,false,false,false,false,0),new(false,false,true,false,true,0),
+            new(false,false,false,false,false,0,Water:true)],[]);
+        var mesh=new MeshData(32,48,withUv:true,withRgba:true,withFlags:true);
+        const int tint=unchecked((int)0xffab7815);
+        void Cap(float y,int id,bool bottom)
+        {
+            int first=mesh.VerticesCount;
+            (int X,int Z)[] corners=bottom?[(13,29),(2048,29),(2048,96),(13,96)]:[(13,29),(13,96),(2048,96),(2048,29)];
+            foreach (var p in corners) mesh.AddVertexWithFlags(p.X,y,p.Z,bottom?-id:id,bottom?5:0,tint,0);
+            mesh.AddQuadIndices(first);
+        }
+        Cap(8192.875f,2,false); Cap(84,1,false); Cap(-3,1,true);
+        for (int side=1;side<=4;side++)
+            SurfaceMesher.AddWall(mesh,side,2048,13,96,83,86,86,1,tint,true);
+        int modelStart=mesh.VerticesCount;
+        int modelFlags=VoxelModels.ModelFlag|unchecked((int)0xec000000)|2341;
+        for (int i=0;i<4;i++)
+            mesh.AddVertexWithFlags(2.345f+i,170.125f-i,99.9f+i,0.0625f*i,0.11f*i,tint-i,modelFlags+i);
+        mesh.AddQuadIndices(modelStart);
+        var packed=GpuGeometry.Pack(new(new(0,0,2048),mesh,-3,8193,mesh.IndicesCount/3,new(0,0),84),models);
+        var source=Enumerable.Range(0,mesh.VerticesCount/4).Select(q=>q*4).ToLookup(i=>
+        {
+            if (i==modelStart) return 7;
+            int side=(int)mesh.Uv[2*i+1],id=(int)Math.Abs(mesh.Uv[2*i]);
+            return (models.FaceFlags(id,side)&(1<<18))!=0?side%6:6;
+        });
+        int faces=0;
+        foreach (var cluster in packed.Clusters)
+        {
+            int at=cluster.FirstRecord<0 ? ~cluster.FirstRecord:cluster.FirstRecord;
+            Require(source[cluster.Direction].Count()*6==cluster.Count,"wrong GPU face group");
+            foreach (int first in source[cluster.Direction])
+            {
+                faces++;
+                for (int corner=0;corner<4;corner++)
+                {
+                    int v=first+corner;
+                    bool model=cluster.FirstRecord<0;
+                    var record=packed.Geometry[at];
+                    var attrs=packed.Attributes[at+(model?record.D>>5:record.D)-packed.Geometry.Length];
+                    float x,y,z;
+                    int flags=attrs.D;
+                    if (model)
+                    {
+                        x=BitConverter.Int32BitsToSingle(record.A); y=BitConverter.Int32BitsToSingle(record.B);
+                        z=BitConverter.Int32BitsToSingle(record.C);
+                        flags|=((record.D&3)<<26)|((record.D&28)<<27);
+                        at++;
+                    }
+                    else
+                    {
+                        int side=(int)BitConverter.Int32BitsToSingle(attrs.B)%6;
+                        bool mid=corner is 1 or 2,last=corner>=2,reverse=side is 1 or 4;
+                        bool end=reverse?last:mid,low=side is >=1 and <=4 && (reverse?mid:last);
+                        x=((side==0?last:side==5?mid:end)?record.B:record.A)&4095;
+                        z=(((side==0?mid:side==5?last:end)?record.B:record.A)>>12)&4095;
+                        y=(((low?record.B:record.A)>>24)*65536+(low?record.C>>>16:record.C&65535))/8f;
+                    }
+                    Require(x==mesh.xyz[v*3] && y==mesh.xyz[v*3+1] && z==mesh.xyz[v*3+2] &&
+                        attrs.A==BitConverter.SingleToInt32Bits(mesh.Uv[v*2]) && attrs.B==BitConverter.SingleToInt32Bits(mesh.Uv[v*2+1]) &&
+                        attrs.C==BitConverter.ToInt32(mesh.Rgba,4*v) && (model?mesh.Flags[v]:models.FaceFlags((int)Math.Abs(mesh.Uv[2*v]),(int)mesh.Uv[2*v+1]))==flags,
+                        "GPU record changed a corner, block face, UV, colour or owner");
+                }
+                if (first!=modelStart) at++;
+            }
+        }
+        Require(faces==mesh.IndicesCount/6 && packed.Water && packed.Materials.ToHashSet().SetEquals([1,2]),
+            "GPU geometry lost a face or material");
+    }
+
+    private static void CheckDenseNativeModels()
+    {
+        // More than the old shared 32K-vertex quota, including a second
+        // chunk. Keep every slab at its own X/Z, even with uniform occupancy.
+        using var db=new SurfaceStore(null);
+        var tile=new HorizonTile(0,0,2048);
+        var overview=new HorizonView(0,0,16384,128,1,0,64,32,false,altitude:20500);
+        var slab=new VoxelModels.Face([new(new(0,0.5f,0),new(0,0)),new(new(0,0.5f,1),new(0,1)),
+            new(new(1,0.5f,1),new(1,1)),new(new(1,0.5f,0),new(1,0))],VoxelModels.ModelFlag,-1);
+        var models=new VoxelModels([new(true,false,false,false,false,0),new(false,false,true,false,false,0),
+            new(false,true,false,false,false,0)],new(){[2]=[slab]});
+        var column=Flat(SurfaceSource.Saved,65,1);
+        var ids=new int[32768];
+        Array.Fill(ids,1,0,1024);
+        for (int h=2;h<=20;h+=2) Array.Fill(ids,2,h*1024,1024);
+        column.Volume=new(2,[VoxelVolume.Section.Pack(ids)]);
+        column.FarVoxels=FarSurface.From(column); column.Volume=null;
+        for (int cx=0;cx<2;cx++) db.Put(new(cx,0),column);
+        foreach (bool reduced in new[]{false,true})
+        {
+            var mesh=FarMesher.Build(db,tile,64,32,overview,models,reduced).Mesh;
+            var positions=new HashSet<(int,int,int)>();
+            for (int i=0;i<mesh.VerticesCount;i+=4)
+                if ((mesh.Flags[i]&VoxelModels.ModelFlag)!=0)
+                {
+                    float y=mesh.xyz[3*i+1];
+                    Require(y%2==0.5f && positions.Add(((int)mesh.xyz[3*i],(int)y,(int)mesh.xyz[3*i+2])),
+                        "a model was duplicated or lost its half-block height");
+                }
+            Require(positions.Count==64*32*10,"dense native slabs were dropped or expanded across a footprint");
+        }
+    }
+    private static void CheckMap()
+    {
+        using var store=new SurfaceStore(null);
+        var map=new SurfaceMap(25000,25000);
+        var colors=new MapPalette(null,0);
+        var style=new MapPalette([0,0x102030,0x506070,0x8090a0],0x112233);
+        var page=new MapArea(0,0,1,1);
+        int[]? Read()
+        {
+            Require(map.ProcessNext(store),"visible map page was never queued");
+            Require(map.TryTake(out var key,out var pixels) && key==new ColumnPos(0,0),"lost map result");
+            return pixels;
+        }
+        map.SetView(page,colors);
+        Require(map.ProcessNext(store) && !map.TryTake(out _,out _),"uncached map terrain fabricated");
+        var column=new SurfaceColumn(SurfaceSource.TerrainSnapshot);
+        column.Set(0,70,0xff0000,1);
+        column.Set(1,70,0x0000ff,-2);
+        column.Set(2,70,0x0000ff,-2);
+        column.Set(34,70,0xff0000,1);
+        column.SetCover(34,73,71,0x00ff00,3);
+        store.Put(new(0,0),column,archive:true);
+        map.Invalidate(new(0,0));
+        var rgba=Read()!;
+        Require((uint)rgba[0]==0xff0000ff && (uint)rgba[1]==0xffff0000 && rgba[3]==0 &&
+            (rgba[SurfaceMap.Size+2]&0xff00)!=0,"wrong color channels, canopy, or unknown map pixels");
+        map.SetView(page,style);
+        var parchment=Read()!;
+        Require((parchment[0]&0xffffff)==style.Colors![1] && (parchment[1]&0xffffff)==style.WaterEdge &&
+            parchment[3]==0,"parchment terrain or shoreline uses the wrong palette");
+        store.ForgetTerrain(new(0,0)); map.Invalidate(new(0,0));
+        Require(map.ProcessNext(store),"withdrawal was not rasterized");
+        map.Invalidate(new(0,0)); // Another edit arrives before the UI consumes the withdrawal.
+        Require(Read()==null,"withdrawn terrain stayed on the map");
+        store.UseOcean(new(0,0),110,2); map.Invalidate(new(0,0));
+        Require(map.ProcessNext(store),"verified ocean was not scheduled");
+        map.SetView(new(2,2,3,3),style);
+        Require(!map.TryTake(out _,out _),"panning delivered an obsolete map texture");
+        map.SetView(default,null);
+        Require(!map.ProcessNext(store),"closed map continued rasterizing");
+        map.SetView(page,style);
+        Require((Read()![0]&0xffffff)==style.Colors[2],"reopened map lost a verified ocean");
+
+        // An older cache may have stored the partial column past a native
+        // row. Its coordinates can share an in-memory game key with (0,1).
+        store.Put(new(780,0),Flat(SurfaceSource.Saved,76,1));
+        store.Put(new(781,0),Flat(SurfaceSource.Saved,139,1));
+        map.SetView(new(260,0,261,1),colors);
+        Require(map.ProcessNext(store) && map.TryTake(out _,out var edge) && edge!=null &&
+            edge[31]!=0 && edge[32]==0,"old out-of-world data leaked onto the edge of the map");
+        var boundary=new HorizonTile(24960,0,128);
+        var boundedMesh=SurfaceMesher.Build(store,boundary,24992,24992).Mesh;
+        Require(boundedMesh.VerticesCount>0 && Enumerable.Range(0,boundedMesh.VerticesCount).All(i=>boundedMesh.xyz[i*3]<=32),
+            "old out-of-world data leaked into a detailed terrain mesh");
+
+        var volume=Flat(SurfaceSource.Observed,68,1);
+        volume.SetCover(7,74,70,0xabcdef,3);
+        volume.Volume=new(2,[new([1],[],0) {Sky=new byte[32768]}]);
+        var only=SurfaceColumn.Decode(volume.Source,volume.Encode(),surfaceOnly:true);
+        Require(only.Volume==null && only.MatchesSurface(volume) && only.CoverAt(7,0)==volume.CoverAt(7,0),
+            "map reads lost the canopy or decoded 3D terrain");
+    }
+
+    private static void CheckEarlyWater()
+    {
+        var rain=Enumerable.Repeat((ushort)109,1024).ToArray();
+        var ground=Enumerable.Repeat((ushort)54,1024).ToArray();
+        Require(SurfaceCapture.IsDeepSeaLevel(rain,ground,109,110),"deep saved water rejected");
+        ground[1023]=108;
+        Require(!SurfaceCapture.IsDeepSeaLevel(rain,ground,109,110),"shoal classified as open water");
+        ground[1023]=54; rain[1023]=108;
+        Require(!SurfaceCapture.IsDeepSeaLevel(rain,ground,109,110),"differing water level ignored");
+        const int y=13,id=94,top=y*1024;
+        int Solid=0, Above=0, LastFluid=id;
+        int At(int i,int layer) => i>=top+1024 ? Above :
+            layer==Vintagestory.API.Common.BlockLayersAccess.Solid ? (i==top+1023?Solid:0) : i==top+1023?LastFluid:id;
+        Require(SurfaceCapture.UniformWater(y,At)==id,"uniform water was discarded");
+        Solid=81;
+        Require(SurfaceCapture.UniformWater(y,At)==0,"one rock was turned into ocean");
+        Solid=0; LastFluid=0;
+        Require(SurfaceCapture.UniformWater(y,At)==0,"dry block was filled");
+        LastFluid=id; Above=1;
+        Require(SurfaceCapture.UniformWater(y,At)==0,"floating block was hidden");
+        using var store=new SurfaceStore(null);
+        var p=new ColumnPos(4,7);
+        Require(store.UseOcean(p,110,id) && store.Get(p)!.Sample(3,4).Material==-id && !store.HasSurface(p),
+            "a water-only record prevented generation");
+        Require(store.Put(p,Flat(SurfaceSource.Saved,117),archive:true) && !store.UseOcean(p,110,id) &&
+            store.Get(p)!.Sample(3,4).Height==117,"late water replaced a finished shoreline");
+        var root=Directory.CreateTempSubdirectory("terravista-water-");
+        try
+        {
+            var path=SurfaceStore.DatabasePath(root.FullName,"water");
+            using (var first=new SurfaceStore(path)) first.UseOcean(p,110,id);
+            using (var second=new SurfaceStore(path))
+            {
+                Require(second.Get(p)!.Sample(3,4).Material==-id && !second.HasSurface(p),"offline restart lost verified water");
+                Require(second.ForgetOcean(p) && second.Get(p)==null,"withdrawn water survived a fresh survey");
+                second.UseOcean(p,110,id);
+                second.Put(p,Flat(SurfaceSource.Observed,117));
+            }
+            using var third=new SurfaceStore(path);
+            Require(third.Get(p)!.Sample(3,4).Height==117 && !third.ForgetOcean(p),"archived ocean outlived an observed edit");
+        }
+        finally { root.Delete(true); }
+        var ledge=Flat(SurfaceSource.Saved,110);
+        ledge.Set(3*32+2,111,0x478559);
+        Require(ledge.SplitSurface(2,2,2,2) && ledge.SplitSurface(0,0,4,4),"height-only handoff flattened a single-block ledge");
+    }
+
+    private static void CheckSavedTerrain()
+    {
+        var p=new ColumnPos(8,12);
+        var terrain=Enumerable.Repeat((ushort)113,1024).ToArray();
+        var rain=(ushort[])terrain.Clone();
+        var column=new SurfaceColumn(SurfaceSource.TerrainSnapshot);
+        for (int i=0;i<1024;i++) column.Set(i,114,0x887766,7);
+        terrain[1023]=104; rain[1023]=109;
+        column.Set(1023,110,0x416e88,-9);
+        int cap=-1;
+        int Verify() => SurfaceCapture.VerifyTerrain(column,rain,terrain,110,id=>id==9,id=>id==7,i=>i==cap);
+        Require(Verify()==1024,"measured rocky coast and water rejected");
+        column.Set(1023,105,0x887766,7);
+        column.SetCover(1023,108,106,0x667755,8);
+        Require(Verify()==1023 && column.HasUnknownTerrain && column.CoverAt(31,31).Height==0 &&
+            column.Sample(31,31).Height==0 && column.Sample(30,31).Height==114,"one missing water voxel removed its neighbours or left a floating model");
+        column.Set(1023,110,0x416e88,-9);
+        terrain[1]=112;
+        Require(Verify()==1023,"unverified dry surface accepted");
+        terrain[1]=113;
+        column.Set(1,114,0x887766,7);
+        terrain[2]=rain[2]=109; column.Set(2,109,0x887766,7);
+        Require(Verify()==1023,"submerged floor passed without a solid cap");
+        cap=2;
+        column.Set(2,109,0x887766,7);
+        terrain[3]=rain[3]=104; column.Set(3,105,0x887766,7);
+        Require(Verify()==1024 && !column.HasUnknownTerrain,"verified shoreline cap and dry depression dropped");
+
+        var root=Directory.CreateTempSubdirectory("terravista-coast-");
+        try
+        {
+            var path=SurfaceStore.DatabasePath(root.FullName,"coast");
+            using (var store=new SurfaceStore(path,1))
+            {
+                store.UseOcean(p,110,9);
+                Require(store.Put(p,column,archive:true) && !store.HasSurface(p) && !store.ForgetOcean(p),
+                    "verified shore was not retained as an upgradeable snapshot");
+            }
+            using (var store=new SurfaceStore(path,1))
+            {
+                Require(store.Get(p)?.Sample(31,31).Material==-9 && store.Get(p)?.Sample(0,0).Material==7,
+                    "shoreline changed on offline restart");
+                Require(store.ForgetTerrain(p) && store.Get(p)==null,"retracted shoreline was still drawable");
+                Require(store.Put(p,column,archive:true),"valid terrain did not return");
+                store.Put(p,Flat(SurfaceSource.Observed,116));
+                Require(!store.Put(p,column,archive:true) && !store.ForgetTerrain(p) &&
+                    store.Get(p)?.Sample(0,0).Height==116,"survey overwrote a visited shore");
+            }
+        }
+        finally { root.Delete(true); }
+    }
+
+    private static void CheckSpatialClimate()
+    {
+        var first=new Vintagestory.API.Datastructures.IntDataMap2D {Size=6,TopLeftPadding=1,BottomRightPadding=1,
+            Data=Enumerable.Range(0,36).Select(i=>((i%6)*28<<16)|((i/6)*31<<8)).ToArray()};
+        var second=new Vintagestory.API.Datastructures.IntDataMap2D {Size=6,TopLeftPadding=1,BottomRightPadding=1,
+            Data=Enumerable.Repeat(0x20dd00,36).ToArray()};
+        var origin=new ColumnPos(0,0);
+        var bytes=SurfaceClimate.Sample(origin,128,(x,z)=>x==0?first:second)!;
+        int climate=first.GetColorLerpedCorrectly(1.5f,2.5f);
+        int offset=2*(2*8+1);
+        Require(bytes.Length==128 && bytes[offset]==((climate>>16)&255) && bytes[offset+1]==((climate>>8)&255) &&
+            bytes[8]==32 && bytes[9]==221,"climate lookup crossed a region or interchanged rain and temperature");
+        Require(SurfaceClimate.Sample(origin,128,(x,z)=>x==0?first:null)==null,"missing climate became a valid dry region");
+        var root=Directory.CreateTempSubdirectory("terravista-climate-");
+        try
+        {
+            string path=SurfaceStore.DatabasePath(root.FullName,"climate");
+            using (var store=new SurfaceStore(path)) store.PutClimate(origin,bytes);
+            using var restored=new SurfaceStore(path);
+            var entry=restored.ReadClimates().Single();
+            Require(entry.Pos==origin && entry.Data.SequenceEqual(bytes),"offline climate changed after restarting");
+        }
+        finally {root.Delete(true);}
+    }
+
+    private static void CheckIncompleteColumns()
+    {
+        var gaps=new IncompleteColumns();
+        var center=new ColumnPos(64,64);
+        var view=new HorizonView(2064,2064,768,128,0,1,8192,8192,true);
+        gaps.SetView(view);
+        Require(view.RequestPriority(new(64,69))<view.RequestPriority(center) &&
+            view.RequestPriority(new(64,69))<view.RequestPriority(new(64,58)),
+            "native interior or distant gaps consumed the first forward generation slots");
+        gaps.Register(center,(1UL<<48)|(1UL<<63));
+        gaps.Register(center,1UL<<63);
+        Require(gaps.TryTake(out var first) && first==new ColumnPos(64,70),"near incomplete column was starved");
+        gaps.Complete(first);
+        Require(gaps.TryTake(out var far) && far==new ColumnPos(71,71) && !gaps.TryTake(out _),"incomplete mask lost or duplicated a column");
+        gaps.Retry(far);
+        var away=new HorizonView(5136,5136,768,128,0,1,8192,8192,true);
+        gaps.SetView(away);
+        Require(!gaps.TryTake(out _),"requested a gap outside the new view");
+        gaps.SetView(view);
+        Require(gaps.TryTake(out var back) && back==far && !gaps.Contains(first),"return trip lost a gap or revived a completed column");
+    }
+
+    private static void CheckCameraStreaming()
+    {
+        const int center=4112,radius=1024;
+        HorizonView Look(int direction,double pitch=0,int height=0,int limit=2048,int preload=512,HorizonView? previous=null) =>
+            new(center,center,radius,128,direction,0,8192,8192,true,limit,pitch:pitch,heightAboveGround:height,
+                preloadBlocks:preload,previous:previous);
+        var east=Look(1);
+        var west=Look(-1,previous:east);
+        var downEast=Look(1,-Math.PI/4,640);
+        var overhead=Look(1,-Math.PI/2,2000);
+        var centerCol=ColumnPos.At(center,center);
+        var forward=ColumnPos.At(center+640,center);
+        var back=ColumnPos.At(center-640,center);
+        var ahead=ColumnPos.At(center+1280,center);
+        var edge=ColumnPos.At(center-1024,center+128);
+        var noPreload=Look(1,preload:0);
+        Require(noPreload.CanRequest(edge) && !noPreload.IsAhead(edge) &&
+            noPreload.Patches.Contains(new(edge.X & -8,edge.Z & -8)),
+            "a visible part of a boundary column was treated as optional preload");
+        Require(east.Selected==west.Selected && east.RequestPriority(forward)<east.RequestPriority(back) &&
+            west.RequestPriority(back)<west.RequestPriority(forward),"turning must reorder work without rebuilding resident coverage");
+        Require(downEast.RequestPriority(forward)<downEast.RequestPriority(centerCol) &&
+            overhead.RequestPriority(centerCol)<overhead.RequestPriority(forward) &&
+            Math.Abs(overhead.RequestPriority(forward)-overhead.RequestPriority(back))<0.001,"high-altitude gaze and nadir");
+        Require(east.CanRequest(ahead) && !west.CanRequest(ahead) && !Look(1,limit:1100).CanRequest(ahead) &&
+            !Look(1,preload:0).CanRequest(ahead) && east.StepAt(ahead.X*32,ahead.Z*32,0)==0,"ahead data must be cached outside the drawn radius within the server limit");
+        var gaps=new IncompleteColumns();
+        var patch=new ColumnPos(ahead.X & -8,ahead.Z & -8);
+        gaps.SetView(west);
+        gaps.Register(patch,ulong.MaxValue);
+        Require(!gaps.TryTake(out _,true),"preload behind the camera");
+        gaps.SetView(east);
+        var seen=new HashSet<ColumnPos>();
+        while (gaps.TryTake(out var p,true))
+        {
+            Require(east.CanRequest(p) && east.IsAhead(p) && seen.Add(p),"invalid or duplicate preload column");
+            gaps.Complete(p);
+        }
+        Require(seen.Contains(ahead) && seen.Count>32,"a fully absent patch never reached the generation queue");
+        Require(HorizonOwnership.InsideNativeRange(32,32,32,128,512) &&
+            !HorizonOwnership.InsideNativeRange(32,1024,32,128,512),"native sections below the far plane blanked the horizon");
+        Require(!HorizonOwnership.CanReplace(null,null,[1],null,false) &&
+            !HorizonOwnership.CanReplace(null,[5],[0],[5],false) &&
+            HorizonOwnership.CanReplace(null,[5],[0],[6],false) &&
+            HorizonOwnership.CanReplace(null,[5],null,[6],false),"unready remesh, withdrawn survey, or confirmed air was misclassified");
+        Require(!HorizonOwnership.CanReplace(null,[4,4],[2,0],[5,4],true) &&
+            !HorizonOwnership.CanReplace(null,null,[2,1],null,true) &&
+            HorizonOwnership.CanReplace(null,[4,4],[2,0],[5,5],true) &&
+            HorizonOwnership.CanReplace([1,0],null,[2,1],null,true),
+            "a partially rebuilt tile erased an unchanged sibling or blocked newly available coverage");
+    }
+
+    private static void CheckHandoffOwnership()
+    {
+        var view=new HorizonView(2048,2048,1536,128,0,1,4096,4096,false);
+        var target=view.Tiles.First(t=>t.Size==64);
+        var a=new HorizonTile(target.X,target.Z,32);
+        var b=new HorizonTile(target.X+32,target.Z,32);
+        var ready=new Dictionary<HorizonTile,byte[]?> { [a]=null,[b]=null,[target.Parent]=null };
+        var owners=new HorizonOwnership();
+        int Step(int x,int z)=>owners.Steps[((target.Z-owners.Z)/32+z)*owners.Width+(target.X-owners.X)/32+x];
+        var revisions=new Dictionary<HorizonTile,int[]>();
+        owners.Select(view,ready,revisions);
+        Require(Step(0,0)==1 && Step(1,0)==1 && Step(1,1)==4,"old children disappeared while coarsening");
+        ready[target]=[2,0,0,2];
+        owners.Select(view,ready,revisions);
+        Require(Step(0,0)==2 && Step(1,0)==1 && Step(0,1)==4 && Step(1,1)==2 &&
+            !owners.Owners.Contains(a) && owners.Owners.Contains(b),"partial LOD swallowed a valid child or parent");
+        ready[target]=null;
+        owners.Select(view,ready,revisions);
+        Require(Step(0,0)==2 && Step(1,0)==2 && Step(0,1)==2 && Step(1,1)==2 &&
+            !owners.Owners.Contains(b),"completed LOD did not retire old geometry");
+        revisions[b]=[7];
+        owners.Select(view,ready,revisions);
+        Require(Step(1,0)==1 && Step(0,0)==2,"coarse snapshot rolled back a more recent shoreline edit");
+        revisions[target]=[0,7,0,0];
+        owners.Select(view,ready,revisions);
+        Require(Step(1,0)==2 && !owners.Owners.Contains(b),"matching revisions failed to return to requested LOD");
+        ready[target]=[2,0,2,2];
+        revisions[target]=[0,8,0,0];
+        owners.Select(view,ready,revisions);
+        Require(Step(1,0)==0,"stale meshes restored a withdrawn water surface");
+        revisions[b]=[9];
+        owners.Select(view,ready,revisions);
+        Require(Step(1,0)==1,"newer confirmed land failed to replace a withdrawn surface");
+        revisions.Clear();
+        ready[target]=null;
+        owners.Select(view,ready,revisions);
+        Require(Step(1,0)==2,"retired revision masked the next unmodified terrain");
+        ready[target]=[1,2,2,2];
+        owners.Select(view,ready,revisions);
+        Require(Step(0,0)==1 && Step(1,0)==2,"an unresolved model punched through an available complete child");
+        revisions[target]=[1,0,0,0];
+        owners.Select(view,ready,revisions,[HorizonOwnership.Region(target)]);
+        Require(Step(0,0)==2,"an old child overrode a more recent partial edit");
+        var partialSteps=owners.Steps.ToArray();
+        int partialCount=owners.OwnedColumns;
+        owners.Select(view,ready,revisions);
+        Require(owners.Steps.SequenceEqual(partialSteps) && owners.OwnedColumns==partialCount,
+            "regional ownership update disagrees with a full selection");
+    }
+
+    private static void CheckSkylight()
+    {
+        var source=Flat(SurfaceSource.Saved,73);
+        byte[] sky=Enumerable.Range(0,32768).Select(i=>(byte)(i>>10)).ToArray();
+        source.Volume=new(2,[new([1],[],0) { Sky=sky },new([0],[],0)]);
+        var cached=SurfaceColumn.Decode(source.Source,source.Encode());
+        var geometry=SurfaceColumn.Decode(source.Source,source.Encode(false));
+        Require(source.SameAs(cached) && cached.Volume!.SkyAt(3,78,4)==14 && cached.Volume.SkyAt(3,97,4)==-1 &&
+            geometry.Volume is {HasSky:false},"skylight was lost or attached to the wrong section");
+        using var stream=new MemoryStream(source.Volume.EncodeSky()!);
+        using var zip=new System.IO.Compression.BrotliStream(stream,System.IO.Compression.CompressionMode.Decompress);
+        geometry.Volume!.ReadSky(zip);
+        Require(geometry.SameAs(source),"wire skylight differs from persisted sunlight");
+        var old=SurfaceColumn.Decode(SurfaceSource.Observed,source.Encode(false));
+        Require(SurfaceColumn.AddMatchingVolume(old,source).Volume!.HasSky,"an older observed volume could not acquire its missing sunlight");
+        var open=new System.Numerics.Vector3(1,1,1);
+        Require(VoxelModels.CornerLight(240,0,open,1<<1)==240 &&
+            VoxelModels.CornerLight(240,0,new(0,1,1),1<<1)<170,"canopy shade ignored the position of the blocker");
+    }
+
+    private static void CheckShoreline()
+    {
+        using var store=new SurfaceStore(null);
+        var col=Flat(SurfaceSource.Saved,111);
+        for (int i=0;i<1024;i++) col.Set(i,111,0x446688,-85);
+        col.Set(3*32+7,113,0xbba988,28);
+        col.Set(4*32+7,109,0x446688,-85);
+        col.Set(6*32+7,0,0,0);
+        col.SetCover(19*32+11,120,118,0x4d7810,97);
+        col.SetCover(19*32+11,118,111,0x796039,98,CoverLayer.Wood);
+        store.Put(new(0,0),col);
+        foreach (int size in new[]{32,64,256,1024,2048})
+        {
+            var tile=SurfaceMesher.Build(store,new(0,0,size),4096,4096);
+            var mesh=tile.Mesh;
+            var area=new Dictionary<(int,int),float>();
+            var vegetation=new Dictionary<int,float>();
+            for (int i=0;i<mesh.VerticesCount;i+=4)
+            {
+                if (mesh.Uv[2*i+1]!=0) continue;
+                var ids=Enumerable.Range(i,4);
+                float left=ids.Min(k=>mesh.xyz[3*k]),right=ids.Max(k=>mesh.xyz[3*k]);
+                float front=ids.Min(k=>mesh.xyz[3*k+2]),back=ids.Max(k=>mesh.xyz[3*k+2]);
+                Require(left>=0 && right<=32 && front>=0 && back<=32,"quad spilled into an unknown column");
+                var key=((int)mesh.Uv[2*i],(int)mesh.xyz[3*i+1]);
+                if (key.Item1 is 97 or 98)
+                {
+                    Require(left==11 && right==12 && front==19 && back==20,"distant vegetation expanded into the water");
+                    vegetation[key.Item1]=vegetation.GetValueOrDefault(key.Item1)+(right-left)*(back-front);
+                    continue;
+                }
+                area[key]=area.GetValueOrDefault(key)+(right-left)*(back-front);
+            }
+            Require(area.GetValueOrDefault((85,111))==1021 && area.GetValueOrDefault((85,109))==1 &&
+                area.GetValueOrDefault((28,113))==1 && area.Values.Sum()==1023,"water level or shore footprint changed with LOD "+size);
+            Require(vegetation.GetValueOrDefault(97)==1 && vegetation.GetValueOrDefault(98)==1,"single-block canopy or stem disappeared");
+            if (size>32) Require(tile.ColumnCoverage![0]==2 && tile.ColumnCoverage.Skip(1).All(b=>b==0),"mask spilled into unknown column");
+            AxisFaces(tile);
+        }
+    }
+
+    private static void AxisFaces(TileGeometry geometry)
+    {
+        var m=geometry.Mesh;
+        for (int v=0; v<m.VerticesCount; v+=4)
+            Require(Enumerable.Range(0,3).Any(axis=>Enumerable.Range(v,4).All(i=>m.xyz[i*3+axis]==m.xyz[v*3+axis])),
+                "voxel face became a diagonal ramp");
+        Require(m.IndicesCount==m.VerticesCount/4*6,"incomplete voxel quad");
+    }
+
+    private static void CheckVolumes(SurfaceStore db)
+    {
+        const int origin=704;
+        var ids=new int[32768];
+        int At(int x,int y,int z)=>(y*32+z)*32+x;
+        for (int z=3;z<11;z++)
+        for (int x=4;x<12;x++)
+        {
+            ids[At(x,2,z)]=1;
+            ids[At(x,8,z)]=1;
+            if (x==4) for (int y=3;y<8;y++) ids[At(x,y,z)]=1;
+        }
+        ids[At(16,9,16)]=2;
+        var col=Flat(SurfaceSource.Observed,73);
+        col.Volume=new(2,[VoxelVolume.Section.Pack(ids)]);
+        var decoded=SurfaceColumn.Decode(SurfaceSource.Observed,col.Encode());
+        Require(decoded.SameAs(col) && decoded.Volume!.Get(8,69,8)==0 && decoded.Volume.Get(4,69,8)==1,
+            "cave air or interior wall lost in voxel cache");
+        db.Put(ColumnPos.At(origin,origin),decoded);
+        VoxelModels.ModelVertex V(float x,float z)=>new(new(x,0.5f,z),new(x,z));
+        var shape=new VoxelModels.Face([V(0,0),V(0,1),V(1,1),V(1,0)],
+            VoxelModels.ModelFlag | VoxelModels.PackNormal(System.Numerics.Vector3.UnitY),-1);
+        var models=new VoxelModels([new(true,false,false,false,false,0),new(false,false,true,false,false,0xa08060),
+            new(false,true,false,false,false,0x888888)],new(){[2]=[shape]});
+        var exact=SurfaceMesher.Build(db,new(origin,origin,32),1024,1024,null,models);
+        Require(exact.Complete && exact.Volumetric,"volumetric mesh was not selected");
+        var mesh=exact.Mesh;
+        bool floor=false,ceiling=false,wall=false,slab=false;
+        for (int i=0;i<mesh.VerticesCount;i+=4)
+        {
+            float x=mesh.xyz[i*3],y=mesh.xyz[i*3+1],z=mesh.xyz[i*3+2];
+            if (mesh.Flags[i]!=0)
+            {
+                slab|=Math.Abs(y-73.5)<0.0001 && x==16 && z==16 &&
+                    mesh.Uv.AsSpan(2*i,8).SequenceEqual(new float[]{0,0,0,1,1,1,1,0});
+                continue;
+            }
+            floor|=y==67 && mesh.Uv[i*2+1]==0;
+            ceiling|=y==72 && mesh.Uv[i*2+1]==5;
+            wall|=x==5 && y==70 && mesh.Uv[i*2+1]==2;
+        }
+        Require(floor && ceiling && wall && slab,"model height, overhang, cave floor or interior wall was flattened");
+        var detailedShape=shape with { Detail=true,Flags=shape.Flags|VoxelModels.DetailFlag };
+        var detailModels=new VoxelModels([models.Info(0),models.Info(1),models.Info(2)],new(){[2]=[shape,detailedShape]});
+        foreach (int cameraX in new[]{origin+16,origin+192})
+        {
+            var detailView=new HorizonView(cameraX,origin+16,256,128,0,1,1024,1024,false,fineModelDistance:48);
+            var foliage=SurfaceMesher.Build(db,new(origin,origin,32),1024,1024,detailView,detailModels).Mesh;
+            int fine=0,body=0;
+            for (int v=0;v<foliage.VerticesCount;v+=4)
+            {
+                if ((foliage.Flags[v]&VoxelModels.ModelFlag)==0) continue;
+                if ((foliage.Flags[v]&VoxelModels.DetailFlag)!=0) fine++; else body++;
+            }
+            Require(body==1 && fine==(cameraX==origin+16?1:0),"native LOD0 range removed the model body or retained a distant detail layer");
+        }
+        var sparse=SurfaceMesher.Build(db,new(0,0,32),1024,1024);
+        Require(!sparse.Complete,"unknown tile marked complete");
+        var older=Flat(SurfaceSource.Observed,82);
+        var saved=Flat(SurfaceSource.Saved,40);
+        saved.Volume=col.Volume;
+        Require(SurfaceColumn.Prefer(older,saved).Volume==null &&
+            SurfaceColumn.Prefer(saved,older).Volume==null,"conflicting volume attached to newer top heights");
+        var matching=Flat(SurfaceSource.Saved,82);
+        matching.Volume=col.Volume;
+        Require(SurfaceColumn.Prefer(older,matching).Volume==col.Volume,"matching saved volume failed to upgrade a surface");
+        matching.Set(0,82,0x446688,-49);
+        Require(SurfaceColumn.Prefer(older,matching).Volume==null,"same-height water and land share a volume");
+        var crownA=Flat(SurfaceSource.Observed,82);
+        var crownB=Flat(SurfaceSource.Saved,82);
+        crownA.SetCover(0,89,87,0x557733,41); crownB.SetCover(0,88,87,0x557733,41);
+        crownB.Volume=col.Volume;
+        Require(SurfaceColumn.Prefer(crownA,crownB).Volume==null,"volume with another canopy shape accepted");
+        var edited=Flat(SurfaceSource.Observed,81);
+        db.Put(new(99,99),edited);
+        Require(!db.Put(new(99,99),saved,archive:true) && db.Get(new(99,99))!.Sample(0,0).Height==81,
+            "late archive replaced an observed edit");
+        db.Put(new(98,99),matching);
+        Require(!db.Put(new(98,99),saved,archive:true),"late archive replaced a newer live server column");
+
+        var archivePos=new ColumnPos(91,94);
+        var observed=Flat(SurfaceSource.Observed,73);
+        var archive=Flat(SurfaceSource.Saved,73);
+        archive.Volume=col.Volume;
+        db.Put(archivePos,observed);
+        Require(db.Put(archivePos,archive,archive:true) && db.Get(archivePos) is {Volume:not null,Source:SurfaceSource.Observed},
+            "matching detailed save reply did not upgrade observed data");
+
+        foreach (int span in new[]{64,128})
+        {
+            int aligned=origin & -span;
+            var coarse=SurfaceMesher.Build(db,new(aligned,aligned,span),1024,1024,null,models);
+            Require(!coarse.Complete && coarse.ColumnCoverage!.Count(c=>c==2)==1 && coarse.Volumetric && Enumerable.Range(0,coarse.Mesh.VerticesCount).Any(i=>
+                (coarse.Mesh.Flags[i]&VoxelModels.ModelFlag)!=0 && coarse.Mesh.xyz[3*i+1]==73.5f &&
+                coarse.Mesh.xyz[3*i]==origin-aligned+16),"coarse voxel mip enlarged or lost a slab");
+        }
+        var unresolved=new VoxelModels([new(true,false,false,false,false,0),new(false,false,true,false,false,0xa08060),
+            new(false,true,false,false,false,0x888888)],[]);
+        var heightOnly=Flat(SurfaceSource.Saved,73);
+        heightOnly.SetCover(16*32+16,79,78,0x557733,2);
+        heightOnly.SetCover(16*32+16,75,74,0x557733,2,CoverLayer.Foliage);
+        var layered=SurfaceColumn.Decode(SurfaceSource.Saved,heightOnly.Encode());
+        Require(layered.SameAs(heightOnly) && layered.CoverAt(16,16,CoverLayer.Foliage).Base==74 &&
+            layered.CoverAt(16,16).Base==78,"a crown gap was filled during compression");
+        db.Put(new(28,28),heightOnly);
+        var recordedCrown=SurfaceMesher.Build(db,new(896,896,32),1024,1024,null,models).Mesh;
+        Require(Enumerable.Range(0,recordedCrown.VerticesCount).Count(i=>(recordedCrown.Flags[i]&VoxelModels.ModelFlag)!=0 &&
+            recordedCrown.xyz[3*i+1]==78.5f)==4,"height-only canopy used a full cube instead of its recorded model");
+        var broad=SurfaceMesher.Build(db,new(768,768,256),1024,1024,null,models).Mesh;
+        Require(Enumerable.Range(0,broad.VerticesCount).Count(i=>(broad.Flags[i]&VoxelModels.ModelFlag)!=0 &&
+            broad.xyz[3*i+1]==74.5f)==4,"the 8-block LOD swallowed an isolated lower foliage model");
+        var waiting=SurfaceMesher.Build(db,new(origin,origin,32),1024,1024,null,unresolved).Mesh;
+        Require(!Enumerable.Range(0,waiting.VerticesCount).Any(i=>Math.Abs(waiting.Uv[2*i])==2),
+            "pending slab rendered as a solid cube");
+        Require(ReferenceEquals(SurfaceColumn.Prefer(col,new(SurfaceSource.Preview){Volume=col.Volume}),col),
+            "preview replaced an observed volume");
+    }
+
+    private static void CheckVolumeBorders()
+    {
+        var view=new HorizonView(1024,1024,900,128,1,0,2048,2048,false);
+        var models=new VoxelModels([new(true,false,false,false,false,0),new(false,false,true,false,false,0x999999)],[]);
+        foreach (int step in new[]{2,4})
+        {
+            var tile=view.Tiles.First(t=>t.Step==step && view.BorderStep(t,0,0)==step/2);
+            using var db=new SurfaceStore(null);
+            var uniform=Flat(SurfaceSource.Saved,96);
+            uniform.Volume=new(2,[new VoxelVolume.Section([1],[],0)]);
+            for (int z=0;z<tile.Size/32;z++)
+            for (int x=0;x<tile.Size/32;x++)
+                db.Put(new((tile.X>>5)+x,(tile.Z>>5)+z),uniform);
+            var ids=new int[32768];
+            int half=step/2;
+            for (int y=8;y<8+half;y++)
+            for (int z=8;z<8+half;z++)
+            for (int x=32-half;x<32;x++) ids[(y*32+z)*32+x]=1;
+            var partial=Flat(SurfaceSource.Saved,96);
+            partial.Volume=new(2,[VoxelVolume.Section.Pack(ids)]);
+            db.Put(new((tile.X>>5)-1,tile.Z>>5),partial);
+            var geometry=SurfaceMesher.Build(db,tile,2048,2048,view,models);
+            Require(geometry.Volumetric && geometry.Complete,"coarse tile lost its volume");
+            var mesh=geometry.Mesh;
+            float area=0;
+            for (int i=0;i<mesh.VerticesCount;i+=4)
+            {
+                if (mesh.xyz[i*3]!=0 || mesh.Uv[2*i+1]!=1) continue;
+                var corners=Enumerable.Range(i,4);
+                float y0=corners.Min(k=>mesh.xyz[k*3+1]), y1=corners.Max(k=>mesh.xyz[k*3+1]);
+                float z0=corners.Min(k=>mesh.xyz[k*3+2]), z1=corners.Max(k=>mesh.xyz[k*3+2]);
+                // A greedy rectangle may extend past the measurement window.
+                area+=Math.Max(0,Math.Min(y1,72+step)-Math.Max(y0,72))*
+                    Math.Max(0,Math.Min(z1,8+step)-Math.Max(z0,8));
+            }
+            Require(area==step*step-half*half,$"LOD {step} seam covered a hole or emitted duplicate wall area {area}");
+        }
+        using (var edge=new SurfaceStore(null))
+        {
+            var solid=Flat(SurfaceSource.Saved,96);
+            solid.Volume=new(2,[new VoxelVolume.Section([1],[],0)]);
+            edge.Put(new(3,3),solid);
+            var lone=SurfaceMesher.Build(edge,new(96,96,32),2048,2048,null,models).Mesh;
+            Require(Enumerable.Range(0,lone.VerticesCount).All(i=>lone.Uv[i*2+1]==0),
+                "missing neighbour exposed a vertical wall through the entire volume");
+            edge.Put(new(4,3),Flat(SurfaceSource.Saved,0));
+            var airEdge=SurfaceMesher.Build(edge,new(96,96,32),2048,2048,null,models).Mesh;
+            Require(Enumerable.Range(0,airEdge.VerticesCount).Any(i=>airEdge.Uv[i*2+1]==2),
+                "real exposed vertical wall hidden after neighbouring air arrived");
+        }
+        using var sparse=new SurfaceStore(null);
+        sparse.Put(new(0,0),Flat(SurfaceSource.Saved,80));
+        var parent=SurfaceMesher.Build(sparse,new(0,0,64),2048,2048);
+        Require(!parent.Complete && parent.ColumnCoverage is [2,0,0,0],"partial tile claimed unsampled columns");
+        using var cave=new SurfaceStore(null);
+        var caveIds=new int[32768];
+        for (int z=0;z<32;z++) for (int x=0;x<32;x++)
+        {
+            caveIds[z*32+x]=1;
+            caveIds[(31*32+z)*32+x]=1;
+        }
+        var overhang=Flat(SurfaceSource.Saved,96);
+        overhang.Volume=new(2,[VoxelVolume.Section.Pack(caveIds)]);
+        cave.Put(new(3,3),overhang);
+        cave.Put(new(4,3),Flat(SurfaceSource.Saved,96,1));
+        var wall=SurfaceMesher.Build(cave,new(128,96,32),2048,2048,null,models).Mesh;
+        float wallArea=0;
+        for (int i=0;i<wall.VerticesCount;i+=4)
+            if (wall.Uv[2*i+1]==1 && wall.xyz[3*i]==0)
+                wallArea+=Math.Abs((wall.xyz[3*(i+2)+1]-wall.xyz[3*i+1])*(wall.xyz[3*(i+2)+2]-wall.xyz[3*i+2]));
+        Require(wallArea==30*32,"a solid heightfield did not close the exposed cave boundary exactly once");
+    }
+}

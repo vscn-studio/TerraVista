@@ -1,0 +1,65 @@
+#version 430 core
+layout(local_size_x = 64) in;
+
+struct Cluster {
+    int x, z, size, nativeY;
+    float minX, minY, minZ; int count;
+    float maxX, maxY, maxZ; int firstRecord;
+    int direction;
+};
+struct Draw { uint count, instances, firstIndex; int baseVertex; uint baseInstance; };
+layout(std430, binding = 6) readonly buffer Clusters { Cluster clusters[]; };
+layout(std430, binding = 7) writeonly buffer Commands { Draw draws[]; };
+uniform int tileCount;
+uniform mat4 viewProjection;
+uniform ivec2 cameraBlock;
+uniform vec3 cameraOffset;
+layout(binding=15) uniform sampler2D nativeSections;
+uniform ivec2 nativeOrigin;
+uniform float radius;
+
+bool visible(vec3 lo, vec3 hi) {
+    vec2 nearEdge = max(max(lo.xz, -hi.xz), vec2(0.0));
+    if (dot(nearEdge, nearEdge) >= radius * radius) return false;
+    mat4 rows = transpose(viewProjection);
+    for (int axis = 0; axis < 3; axis++) {
+        for (int side = -1; side <= 1; side += 2) {
+            vec4 plane = rows[3] + float(side) * rows[axis];
+            vec3 vertex = mix(lo, hi, greaterThan(plane.xyz, vec3(0.0)));
+            if (dot(plane.xyz, vertex) + plane.w < 0.0) return false;
+        }
+    }
+    return true;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(tileCount)) return;
+    Cluster t = clusters[i];
+    ivec2 offset = ivec2(t.x, t.z) - cameraBlock;
+    vec3 origin=vec3(offset.x,0,offset.y)-cameraOffset;
+    vec3 lo=origin+vec3(t.minX,t.minY,t.minZ),hi=origin+vec3(t.maxX,t.maxY,t.maxZ);
+    // Cull a group only when the eye is behind every one-sided face in it.
+    bool back=t.direction==0 && lo.y>=0.0 || t.direction==5 && hi.y<=0.0 ||
+        t.direction==1 && hi.x<=0.0 || t.direction==2 && lo.x>=0.0 ||
+        t.direction==3 && hi.z<=0.0 || t.direction==4 && lo.z>=0.0;
+    bool draw=!back && visible(lo,hi);
+    int width=t.size>>5;
+    ivec2 first=(ivec2(t.x,t.z)>>5)-nativeOrigin;
+    ivec2 extent=textureSize(nativeSections,0);
+    int firstY=t.nativeY&65535, lastY=t.nativeY>>16;
+    if (draw && width<=8 && t.nativeY>=0 && (lastY>>5)<extent.y/(2*extent.x) &&
+        all(greaterThanEqual(first,ivec2(0))) && all(lessThanEqual(first+width,ivec2(extent.x)))) {
+        draw=false;
+        for (int y=firstY;y<=lastY && !draw;y++)
+        for (int z=0;z<width && !draw;z++)
+        for (int x=0;x<width;x++) {
+            ivec2 at=first+ivec2(x,z+(y>>5)*2*extent.x);
+            int c=(y>>3)&3;
+            int interior=int(round(255.0*texelFetch(nativeSections,at,0)[c]));
+            int shell=int(round(255.0*texelFetch(nativeSections,at+ivec2(0,extent.x),0)[c]));
+            if ((interior & shell & (1<<(y&7)))==0) { draw=true; break; }
+        }
+    }
+    draws[i] = Draw(draw ? uint(t.count) : 0u, 1u, 0u, 0, i);
+}

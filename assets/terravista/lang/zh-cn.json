@@ -1,0 +1,8 @@
+{
+  "settings-title": "TerraVista 远景设置",
+  "radius": "远景渲染半径",
+  "preload": "视距以外的预加载距离（0 为关闭）",
+  "assist": "向服务端请求地形",
+  "blocks": " 格",
+  "apply": "应用"
+}

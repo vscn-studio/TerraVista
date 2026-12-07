@@ -1,0 +1,10 @@
+{
+  "type": "code",
+  "modid": "terravistaoverviewtest",
+  "name": "TerraVista overview test",
+  "authors": ["HansJack"],
+  "version": "1.0.0",
+  "side": "Client",
+  "requiredOnServer": false,
+  "dependencies": { "game": "1.22.7", "terravista": "0.9.5" }
+}

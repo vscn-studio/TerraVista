@@ -1,0 +1,334 @@
+using Vintagestory.API.Client;
+using Vintagestory.API.Common;
+using Vintagestory.API.MathTools;
+using Vintagestory.Common;
+
+namespace TerraVista;
+
+internal static class SurfaceCapture
+{
+    // Sand and gravel use a JSON cube with quarter-turn texture variants.
+    // A layer, offset, overlay or alternate silhouette needs its actual model.
+    internal static bool UsesCubeFaces(Block block)
+    {
+        if (block.DrawType is EnumDrawType.Cube or EnumDrawType.TopSoil or EnumDrawType.Transparent or EnumDrawType.Liquid) return true;
+        if (block.DrawType!=EnumDrawType.JSON || block.RandomDrawOffset!=0 || block.RandomSizeAdjust!=0 ||
+            block.BlockMaterial is not (EnumBlockMaterial.Sand or EnumBlockMaterial.Gravel) ||
+            block.Shape is not {} shape || !UnitCube(shape)) return false;
+        return shape.Alternates==null || Array.TrueForAll(shape.Alternates,UnitCube);
+
+        static bool UnitCube(CompositeShape s) => s.Base is {Domain:"game", Path:"block/basic/cube" or "shapes/block/basic/cube.json"} &&
+            s.Scale==1 && s.rotateX==0 && s.rotateY%90==0 && s.rotateZ==0 && s.offsetX==0 && s.offsetY==0 && s.offsetZ==0 &&
+            !s.VoxelizeTexture && s.Overlays is not {Length:>0} && s.SelectiveElements is not {Length:>0} &&
+            s.IgnoreElements is not {Length:>0};
+    }
+    private static bool Available(IWorldChunk? chunk) =>
+        chunk != null && !chunk.Disposed && chunk is not IClientChunk { LoadedFromServer: false };
+
+    // Rain and terrain heights are only hints. Use native solid AND liquid
+    // occupancy to skip the sky. A missing section cannot certify empty sky.
+    internal static int HighestSection(int mapHeight, int hint, System.Func<int,IWorldChunk?> getChunk)
+    {
+        int floor=Math.Clamp(hint,0,mapHeight-1)>>5;
+        for (int cy=(mapHeight-1)>>5;cy>floor;cy--)
+        {
+            var chunk=getChunk(cy);
+            if (!Available(chunk)) return -1;
+            if (chunk is WorldChunk { Empty:true, blocksCompressed:[0,0,0,0], fluidsCompressed:[0,0,0,0] } packed &&
+                packed.IsPacked()) continue;
+            chunk!.AcquireBlockReadLock();
+            try
+            {
+                // Palette entry zero is air. A previously used non-air entry
+                // can only cause an extra scan; the live Empty flag can be stale.
+                if (!AirPalette(chunk.Data)) return cy;
+            }
+            finally { chunk.ReleaseBlockReadLock(); }
+        }
+        return floor;
+    }
+
+    private static bool AirPalette(IChunkBlocks blocks) => blocks is ChunkData data &&
+        (data.blocksLayer?.paletteCount ?? 0)<=1 && (data.fluidsLayer?.paletteCount ?? 0)<=1;
+
+    // Use a finished terrain pass's water voxels only in a wholly submerged
+    // column. The height maps alone cannot distinguish a shoreline from a lake.
+    internal static bool IsDeepSeaLevel(ushort[]? rain,ushort[]? terrain,int maxY,int seaLevel)
+    {
+        int surface=seaLevel-1;
+        if (surface<4 || maxY!=surface || rain?.Length!=1024 || terrain?.Length!=1024) return false;
+        for (int i=0;i<1024;i++)
+            if (rain[i]!=surface || terrain[i]>surface-4) return false;
+        return true;
+    }
+
+    internal static int UniformWater(int localY,System.Func<int,int,int> blockAt)
+    {
+        int start=localY<<10;
+        int id=blockAt(start,BlockLayersAccess.Fluid);
+        if (id<=0) return 0;
+        for (int i=start;i<start+1024;i++)
+            if (blockAt(i,BlockLayersAccess.Solid)!=0 || blockAt(i,BlockLayersAccess.Fluid)!=id) return 0;
+        for (int i=start+1024;i<32768;i++)
+            if (blockAt(i,BlockLayersAccess.Default)!=0) return 0;
+        return id;
+    }
+
+    // Unknown cells are transparent until a later engine pass supplies their voxels.
+    internal static int VerifyTerrain(SurfaceColumn column, ushort[]? rain, ushort[]? terrain,
+        int seaLevel, System.Func<int,bool> fullWater, System.Func<int,bool> naturalGround,
+        System.Func<int,bool> dryShoreCap)
+    {
+        if (rain?.Length != 1024 || terrain?.Length != 1024) return 0;
+        int verified=0;
+        for (int i = 0; i < 1024; i++)
+        {
+            var point = column.Sample(i & 31, i >> 5);
+            int y = (int)point.Height - 1;
+            bool matches;
+            if (point.Material < 0)
+                matches=point.Height==seaLevel && rain[i]==y && terrain[i]<y && fullWater(-point.Material);
+            else
+                matches=naturalGround(point.Material) &&
+                    (y==terrain[i] && (y>=seaLevel-1 ? rain[i]>=y : rain[i]==y) ||
+                     y==seaLevel-2 && terrain[i]==y+1 && rain[i]>=y+1 && dryShoreCap(i));
+            if (matches) verified++;
+            else column.ClearSample(i);
+        }
+        return verified;
+    }
+
+    public static SurfaceColumn? Read(IWorldAccessor world, ColumnPos pos, IMapChunk? map,
+        System.Func<int, IWorldChunk?> getChunk, SurfaceSource source, ICoreClientAPI? client = null, bool includeVolume=true,bool privateChunks=false) =>
+        Read(world.BlockAccessor.MapSizeY, world.Blocks, pos, map, getChunk, source, client, includeVolume, privateChunks);
+
+    internal static SurfaceColumn? Read(int mapHeight, IList<Block> blocks, ColumnPos pos, IMapChunk? map,
+        System.Func<int, IWorldChunk?> getChunk, SurfaceSource source, ICoreClientAPI? client = null, bool includeVolume=true,bool privateChunks=false)
+    {
+        if (map?.RainHeightMap is not { Length: 1024 } rain) return null;
+        var column = new SurfaceColumn(source);
+        var chunks = new IWorldChunk?[(mapHeight + 31) / 32];
+        var blockPos = new BlockPos(0);
+        var palette = new Dictionary<int, int>();
+        int minY = rain.Min();
+        if (map.WorldGenTerrainHeightMap is { Length: 1024 } terrain) minY = Math.Min(minY,terrain.Min());
+        int first = Math.Max(0,(minY - 24) >> 5);
+        IWorldChunk? Layer(int cy) => chunks[cy] ??= getChunk(cy);
+        int last = HighestSection(mapHeight,Math.Max((int)map.YMax,rain.Max()),Layer);
+        if (last<0) return null;
+        if (last >= first && last-first < 16 && includeVolume)
+        {
+            var sections = new VoxelVolume.Section[last-first+1];
+            int[] ids = System.Buffers.ArrayPool<int>.Shared.Rent(32768);
+            try
+            {
+                for (int cy = first; cy <= last; cy++)
+                {
+                    var c = Layer(cy);
+                    if (c == null || c.Disposed || c is IClientChunk { LoadedFromServer: false }) break;
+                    VoxelVolume.Section section;
+                    c.AcquireBlockReadLock();
+                    try
+                    {
+                        var data = c.Data;
+                        if (AirPalette(data))
+                        {
+                            sections[cy-first]=new([0],[],0);
+                            continue;
+                        }
+                        if (data is ChunkData native)
+                            for (int j=0;j<32768;j++) ids[j]=native.GetBlockIdUnsafe(j,BlockLayersAccess.Default);
+                        else
+                            for (int j=0;j<32768;j++) ids[j]=data[j];
+                        section=VoxelVolume.Section.Pack(ids.AsSpan(0,32768));
+                        if (section.Palette.Any(id=>(uint)id<blocks.Count &&
+                            blocks[id].BlockMaterial is EnumBlockMaterial.Leaves or EnumBlockMaterial.Plant) &&
+                            c.Lighting is {IsNull:false} light)
+                        {
+                            var sky=new byte[32768];
+                            for (int j=0;j<sky.Length;j++) sky[j]=(byte)light.GetSunlight(j);
+                            section.Sky=sky;
+                        }
+                    }
+                    finally { c.ReleaseBlockReadLock(); }
+                    sections[cy-first] = section;
+                }
+                if (sections[^1] != null) column.Volume = new(first,sections);
+            }
+            finally { System.Buffers.ArrayPool<int>.Shared.Return(ids); }
+        }
+        var layers=new IChunkBlocks?[chunks.Length];
+        int ReadId(int x,int y,int z)
+        {
+            if ((uint)y >= mapHeight) return -1;
+            if (column.Volume is {} volume && y>=volume.Bottom && y<volume.Top) return volume.Get(x,y,z);
+            var chunk=Layer(y>>5);
+            if (chunk==null || chunk.Disposed || chunk is IClientChunk {LoadedFromServer:false}) return -1;
+            if (privateChunks)
+            {
+                if (layers[y>>5]==null) { chunk.Unpack(); layers[y>>5]=chunk.Data; }
+                if (layers[y>>5] is ChunkData data) return data.GetBlockIdUnsafe(((y&31)*32+z)*32+x,BlockLayersAccess.Default);
+            }
+            return chunk.UnpackAndReadBlock(((y&31)*32+z)*32+x,BlockLayersAccess.Default);
+        }
+        int Color(int id,int x,int y,int z)
+        {
+            if (palette.TryGetValue(id,out int rgb)) return rgb;
+            var block=blocks[id];
+            blockPos.Set(pos.X*32+x,y,pos.Z*32+z);
+            rgb=client==null || block.BlockMaterial==EnumBlockMaterial.Water
+                ? MaterialColor(block) : ColorUtil.ReverseColorBytes(block.GetColor(client,blockPos));
+            return palette[id]=rgb;
+        }
+        Span<int> tops = stackalloc int[1024];
+        tops.Fill(-1);
+        bool survey=source==SurfaceSource.TerrainSnapshot;
+        int remaining = tops.Length;
+        for (int cy = last; cy >= 0 && remaining > 0; cy--)
+        {
+            int high = Math.Min(31, mapHeight-1 - cy * 32);
+            if (column.Volume is {} volume && cy >= volume.First && cy < volume.First + volume.Sections.Length)
+            {
+                var section = volume.Sections[cy-volume.First];
+                if (section.Palette is [0]) continue;
+                remaining -= FindTops(tops, cy, high, section.Get);
+                continue;
+            }
+            var chunk = Layer(cy);
+            if (chunk == null || chunk.Disposed || chunk is IClientChunk { LoadedFromServer: false })
+            {
+                if (survey) break;
+                return null;
+            }
+            chunk.AcquireBlockReadLock();
+            try
+            {
+                var data = chunk.Data;
+                if (AirPalette(data)) continue;
+                remaining -= FindTops(tops, cy, high, data is ChunkData native
+                    ? index => native.GetBlockIdUnsafe(index, BlockLayersAccess.Default) : index => data[index]);
+            }
+            finally { chunk.ReleaseBlockReadLock(); }
+        }
+        static bool Cover(Block block) => block.BlockMaterial is EnumBlockMaterial.Leaves or EnumBlockMaterial.Wood or EnumBlockMaterial.Plant ||
+            block.DrawType!=EnumDrawType.Empty && !UsesCubeFaces(block);
+        int i = 0;
+        for (int z = 0; z < 32; z += SurfaceColumn.Step)
+        for (int x = 0; x < 32; x += SurfaceColumn.Step, i++)
+        {
+            int y = tops[i];
+            if (y < 0) continue;
+            int id = ReadId(x,y,z);
+            if (id <= 0 || id >= blocks.Count)
+            {
+                if (survey) continue;
+                return null;
+            }
+            if (Cover(blocks[id]))
+            {
+                int top=y+1, topId=id, bottom=y, ground=-1;
+                (int Id,int Top,int Length) wood=default,foliage=default;
+                int runId=0,runTop=0;
+                bool contiguous=true;
+                for (int below=y-1;below>=0;below--)
+                {
+                    int next=ReadId(x,below,z);
+                    if (next<0)
+                    {
+                        if (!survey) return null;
+                        break;
+                    }
+                    if (next>0 && next<blocks.Count)
+                    {
+                        if (!Cover(blocks[next])) { ground=below; id=next; break; }
+                        if (contiguous && next==topId) { bottom=below; continue; }
+                        if (next!=runId) { runId=next; runTop=below+1; }
+                        int length=runTop-below;
+                        var material=blocks[next].BlockMaterial;
+                        if (material==EnumBlockMaterial.Wood && length>wood.Length) wood=(next,runTop,length);
+                        if (material is EnumBlockMaterial.Leaves or EnumBlockMaterial.Plant && length>foliage.Length)
+                            foliage=(next,runTop,length);
+                    }
+                    else runId=0;
+                    contiguous=false;
+                }
+                if (survey && ground<0) continue;
+                column.SetCover(i,top,bottom,Color(topId,x,y,z),topId);
+                if (wood.Length>0) column.SetCover(i,wood.Top,wood.Top-wood.Length,Color(wood.Id,x,wood.Top-1,z),wood.Id,CoverLayer.Wood);
+                if (foliage.Length>0) column.SetCover(i,foliage.Top,foliage.Top-foliage.Length,Color(foliage.Id,x,foliage.Top-1,z),foliage.Id,CoverLayer.Foliage);
+                if (ground<0) continue;
+                y=ground;
+            }
+            column.Set(i,y+1,Color(id,x,y,z),blocks[id].BlockMaterial==EnumBlockMaterial.Water ? -id : id);
+        }
+        if (source>=SurfaceSource.Saved && column.Volume==null && first<=last)
+        {
+            bool available=true;
+            for (int cy=first;cy<=last;cy++) available &= Available(Layer(cy));
+            if (available && last-first<16)
+            {
+                // Copy native layers in their contiguous order under one read
+                // lock per section. Sampling every X/Z must not relock the
+                // live chunk for every block, or unpack a saved section twice.
+                var ids=System.Buffers.ArrayPool<int>.Shared.Rent((last-first+1)*32768);
+                try
+                {
+                    for (int cy=first;cy<=last;cy++)
+                    {
+                        var chunk=chunks[cy]!;
+                        chunk.AcquireBlockReadLock();
+                        try
+                        {
+                            var data=chunk.Data;
+                            int start=(cy-first)*32768;
+                            if (AirPalette(data)) Array.Clear(ids,start,32768);
+                            else if (data is ChunkData native)
+                                for (int j=0;j<32768;j++) ids[start+j]=native.GetBlockIdUnsafe(j,BlockLayersAccess.Default);
+                            else
+                                for (int j=0;j<32768;j++) ids[start+j]=data[j];
+                        }
+                        finally { chunk.ReleaseBlockReadLock(); }
+                    }
+                    int bottom=first*32;
+                    column.FarVoxels=FarSurface.Capture(column,bottom,Math.Min(mapHeight,(last+1)*32),
+                        (x,y,z)=>ids[((y-bottom)<<10)+(z<<5)+x]);
+                }
+                finally { System.Buffers.ArrayPool<int>.Shared.Return(ids); }
+            }
+            else if (available) column.FarVoxels=FarSurface.Capture(column,first*32,Math.Min(mapHeight,(last+1)*32),ReadId);
+        }
+        return column;
+    }
+
+    internal static int FindTops(Span<int> tops, int sectionY, int highest, System.Func<int,int> blockAt)
+    {
+        int found = 0;
+        for (int i = 0; i < tops.Length; i++)
+        {
+            if (tops[i] >= 0) continue;
+            for (int y = highest; y >= 0; y--)
+            {
+                if (blockAt((y << 10) + i) == 0) continue;
+                tops[i] = sectionY * 32 + y;
+                found++;
+                break;
+            }
+        }
+        return found;
+    }
+
+    // The server has no texture atlas. Use stable surface material colors for its previews.
+    internal static int MaterialColor(Block b) => b.BlockMaterial switch
+    {
+        EnumBlockMaterial.Water => 0x416e88,
+        EnumBlockMaterial.Snow => 0xdce5e8,
+        EnumBlockMaterial.Ice => 0x9cbcc8,
+        EnumBlockMaterial.Leaves => 0x4e693a,
+        EnumBlockMaterial.Plant => 0x738449,
+        EnumBlockMaterial.Soil => b.DrawType == EnumDrawType.TopSoil ? 0x849150 : 0x806848,
+        EnumBlockMaterial.Wood => 0x75604b, EnumBlockMaterial.Sand => 0xc3ad83,
+        EnumBlockMaterial.Gravel => 0x938d7f, EnumBlockMaterial.Brick => 0x977d69,
+        EnumBlockMaterial.Lava => 0xc95c29, EnumBlockMaterial.Stone => 0x888781,
+        _ => 0x8b8374
+    };
+}

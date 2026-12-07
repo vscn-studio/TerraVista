@@ -1,0 +1,338 @@
+#version 330 core
+in vec3 relativePos;
+in vec3 eyePos;
+in vec3 albedo;
+in vec3 localPos;
+flat in int faceMaterial;
+flat in vec3 faceNormal;
+flat in vec3 eyeNormal;
+uniform sampler2D materialTable;
+uniform sampler2D horizonDepth;
+uniform int depthPass;
+uniform sampler2D colorAtlas;
+uniform sampler2D atlas0;
+uniform sampler2D atlas1;
+uniform sampler2D atlas2;
+uniform sampler2D atlas3;
+uniform sampler2D atlas4;
+uniform sampler2D atlas5;
+uniform sampler2D atlas6;
+uniform sampler2D atlas7;
+flat in int modelFlags;
+flat in vec2 modelOwner;
+flat in float modelOwnerY;
+flat in int modelShell;
+flat in int faceMaps;
+in float modelLight;
+in vec2 modelUv;
+uniform sampler2D coverageMap;
+uniform sampler2D liquidDepth;
+uniform sampler2D nativeSections;
+uniform vec2 nativeCamera;
+uniform vec2 depthProjection;
+uniform float underwater;
+uniform vec2 frameSize;
+uniform vec2 coverageCamera;
+uniform vec2 fallbackClimate;
+flat in int lodStep;
+uniform vec4 fogColor;
+#define rgbaFog fogColor
+#include fogandlight.fsh
+// Run the engine's colormap functions together for each visible fragment.
+// The stock include pair normally exchanges these values between stages.
+#define out
+#include colormap.vsh
+#undef out
+vec4 sprite(int page,vec2 uv,vec2 dx,vec2 dy) {
+    switch(page) {
+        case 0: return textureGrad(atlas0,uv,dx,dy);
+        case 1: return textureGrad(atlas1,uv,dx,dy);
+        case 2: return textureGrad(atlas2,uv,dx,dy);
+        case 3: return textureGrad(atlas3,uv,dx,dy);
+        case 4: return textureGrad(atlas4,uv,dx,dy);
+        case 5: return textureGrad(atlas5,uv,dx,dy);
+        case 6: return textureGrad(atlas6,uv,dx,dy);
+        case 7: return textureGrad(atlas7,uv,dx,dy);
+    }
+    return vec4(1);
+}
+uniform float fogMin;
+uniform float fogDensity;
+uniform vec2 fogLayer;
+uniform vec3 ambientLight;
+uniform float outdoorLight;
+#if DYNLIGHTS > 0
+const float lightContrast=1.05;
+#else
+const float lightContrast=1.0;
+#endif
+uniform vec3 waterPhase;
+uniform float rainIntensity;
+uniform vec2 waterWind;
+uniform vec3 foamOrigin;
+uniform vec3 playerpos;
+uniform vec3 sunPosition;
+uniform vec3 reflectColor;
+uniform float sunSpecular;
+uniform vec3 murkColor;
+uniform float windSpeed;
+uniform vec2 terrainLight;
+uniform float radius;
+uniform float nativeRadius;
+uniform int overview;
+uniform vec4 worldBounds;
+uniform float fineModelDistance;
+layout(location = 0) out vec4 outColor;
+layout(location = 1) out vec4 outGlow;
+layout(location = 2) out vec4 outGNormal;
+layout(location = 3) out vec4 outGPosition;
+
+void setFaceClimate(bool model) {
+    climateColorMapUv=seasonColorMapUv=vec2(-1.0);
+    frostAlpha=seasonWeight=heretemp=0.0;
+    if (faceMaps==0) return;
+    vec3 world=vec3(relativePos.xz-worldBounds.xy,localPos.y).xzy;
+    if (!model) world=floor(world-faceNormal*0.003)+0.5;
+    vec2 climateUv=(world.xz+worldBounds.xy+coverageCamera)/(32.0*vec2(textureSize(coverageMap,0)));
+    vec4 climate=textureLod(coverageMap,climateUv,0.0);
+    vec2 weather=climate.a>0.001 ? climate.gb*(255.0/climate.a) : fallbackClimate;
+    int dh=int(floor(world.y))-int(seaLevel);
+    int temperature=int(clamp(weather.x-float(dh)/1.5,0.0,255.0));
+    int rain=clamp(int(weather.y)+dh/2+5*clamp(8-dh,0,8),0,255);
+    bool leaves=(modelFlags & (model ? (1<<22) : (1<<16)))!=0;
+    calcColorMapUvs(faceMaps|(temperature<<16)|(rain<<24),vec4(world,1.0),model?albedo.r:outdoorLight,leaves);
+}
+
+vec4 getColorMapped(sampler2D atlas,vec4 color) {
+    bool mapped=climateColorMapUv.x>=0.0 || (seasonColorMapUv.x>=0.0 && seasonWeight>0.0);
+    vec3 tint=climateColorMapUv.x>=0.0 ? textureLod(atlas,climateColorMapUv,0.0).rgb : vec3(1.0);
+    if (seasonColorMapUv.x>=0.0 && seasonWeight>0.0)
+        tint=mix(tint,textureLod(atlas,seasonColorMapUv,0.0).rgb,seasonWeight);
+    if (frostAlpha>0.0) {
+        float amount=clamp((0.333-heretemp)*15.0,0.0,1.0)*frostAlpha;
+        if (mapped) tint=mix(tint,vec3(1.0),amount);
+        else color.rgb=mix(color.rgb,vec3(dot(color.rgb,vec3(1.0/3.0))+0.2*frostAlpha),amount);
+    }
+    return vec4(color.rgb*tint,color.a);
+}
+
+vec4 sampleFace(int page,vec2 origin,vec2 extent,vec2 uv,vec2 gx,vec2 gy,vec2 axis) {
+    if (axis==vec2(0.0)) return sprite(page,origin+fract(uv)*extent,gx*extent,gy*extent);
+    vec4 color=vec4(0.0);
+    for (int i=0;i<4;i++) {
+        vec2 tap=origin+fract(uv+axis*((float(i)-1.5)*0.25))*extent;
+        color+=sprite(page,tap,gx*extent,gy*extent);
+    }
+    return color*0.25;
+}
+vec4 sampleGrass(int page,vec2 origin,vec2 extent,vec2 uv,vec2 gx,vec2 gy,vec2 axis) {
+    // The left and right halves are different sprites. Keep every filter
+    // tap inside this block face, including along the transparent lower edge.
+    vec2 inset=min(vec2(0.49),max(0.5/(extent*vec2(textureSize(atlas0,0))),0.5*(abs(gx)+abs(gy))));
+    vec2 local=fract(uv);
+    if (axis==vec2(0.0))
+        return sprite(page,origin+clamp(local,inset,1.0-inset)*extent,gx*extent,gy*extent);
+    vec4 grass=vec4(0.0);
+    for (int i=0;i<4;i++) {
+        vec2 tap=clamp(local+axis*((float(i)-1.5)*0.25),inset,1.0-inset);
+        grass+=sprite(page,origin+tap*extent,gx*extent,gy*extent);
+    }
+    return grass*0.25;
+}
+vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shadow,out bool isWater) {
+    isWater=false;
+    if (faceMaterial == 0) return albedo;
+    int side=normal.y>0.5 ? 0 : normal.y < -0.5 ? 5 : normal.x < -0.5 ? 1 : normal.x > 0.5 ? 2 : normal.z < 0.0 ? 3 : 4;
+    int index = abs(faceMaterial) * 16 + side*2;
+    ivec2 at = ivec2(index & 255, index >> 8);
+    if (at.y >= textureSize(materialTable,0).y) return albedo;
+    vec4 rect = texelFetch(materialTable, at, 0);
+    vec4 info = texelFetch(materialTable, at + ivec2(1,0), 0);
+    int page = (int(info.w)&15) - 1;
+    if (page < 0) return albedo;
+    vec2 size = rect.zw - rect.xy;
+    int flags=int(info.w);
+    if ((flags&32)!=0) {
+        isWater=true;
+        vec2 border=1.0/(vec2(textureSize(atlas0,0))*size);
+        float detail=1.0-smoothstep(1.0,3.0,max(length(dx),length(dy)));
+        vec3 pos=relativePos+foamOrigin;
+        // A grazing ray intersects the wave before it reaches the mean plane.
+        // Offset UVs on the greedy surface without opening gaps at its edges.
+        vec2 waveUv=worldUV;
+        if (normal.y>0.5 && detail>0.0 && waterWind.y>0.0) {
+            float height=gnoise(vec3((relativePos.xz+playerpos.xz)/3.0,waterPhase.z/8.0+waterWind.x/4.0))*waterWind.y*0.2;
+            waveUv+=clamp(relativePos.xz/max(1.0,abs(relativePos.y)),vec2(-8.0),vec2(8.0))*height*detail;
+        }
+        vec2 flow=texelFetch(materialTable,ivec2((index&240)+14,at.y),0).xy;
+        if (normal.y<0.5) flow=vec2(0,-min(0.65,length(flow)));
+        vec2 uv=clamp(fract(waveUv+flow*waterPhase.y),border,1.0-border);
+        float weight=smoothstep(0.0,1.0,abs(mod(waterPhase.x+length(relativePos.xz+playerpos.xz)/3.0,2.0)-1.0));
+        // Keep the grazing footprint inside this sprite's padded mip levels.
+        float stretch=min(1.0,0.5/max(0.0001,max(length(dx),length(dy))));
+        vec2 gx=dx*size*stretch,gy=dy*size*stretch;
+        vec4 tex=sprite(page,rect.xy+uv*size,gx,gy);
+        if (flow==vec2(0.0)) tex=mix(sprite(page,rect.xy+(1.0-uv)*size,-gx,-gy),tex,weight);
+        vec4 tint=getColorMapped(atlas0,vec4(1.0));
+        vec3 eye=normalize(relativePos-vec3(0,3.5,0));
+        float fresnel=max(0.2,0.01+4.5*pow(max(0.0,1.0+dot(eye,normal)),3.0));
+        float mappedAlpha=tex.a*tint.a;
+        float viewAlpha=min(1.5,fresnel)*0.8*(normal.y<0.5 ? 1.0/3.0 : 1.0);
+        vec3 sunlight=ambientLight*(outdoorLight*lightContrast);
+        vec3 water=tex.rgb*tint.rgb*sunlight*shadow;
+#if FOAMEFFECT > 0
+        float alpha=mappedAlpha*(viewAlpha+max(0.0,mappedAlpha-0.4));
+        vec3 ripple=vec3(pos.x+pos.y,pos.z,waterPhase.y);
+        float noise=gnoise(ripple)*detail;
+        float bright=dot(sunlight,vec3(1.0/3.0));
+        float scatter=(gnoise(vec3(ripple.xy*0.4,ripple.z))*detail+noise)*0.25+0.25;
+        water+=bright*max(0.0,scatter)*0.1;
+        float slope=noise/20.0+max(0.0,gnoise(vec3(pos.xz,waterPhase.z/8.0+waterWind.x/6.0))/10.0)*detail;
+        vec3 reflected=reflect(sunPosition,normalize(vec3(slope,1.0,-slope)));
+        float spec=pow(max(0.0,dot(reflected,eye)),50.0)*clamp(sunPosition.y*10.0,0.0,1.0)*
+            clamp(1.5-sunPosition.y,0.0,1.0)*sunSpecular*max(normal.y,0.0);
+        float weightSpec=clamp(spec,0.0,1.0);
+#if SHADOWQUALITY > 0
+        weightSpec*=pow(shadow,4.0)*clamp(1.5*shadowIntensity,0.0,1.0);
+#endif
+        water=mix(water,mix(reflectColor,fogColor.rgb,haze),weightSpec);
+        alpha+=max(0.0,scatter/((12.0-8.0*min(1.0,windSpeed))*clamp(fresnel,0.5,1.0)))+weightSpec*spec*0.5;
+        if (rainIntensity>0.001 && normal.y>0.5 && detail>0.0) {
+            vec2 rp=pos.xz*(5.0*rainIntensity), cell=floor(rp);
+            float splash=0.0;
+            for (int j=-1;j<=1;j++) for (int i=-1;i<=1;i++) {
+                vec2 ij=vec2(i,j)+cell;
+                vec2 drop=fract(sin(vec2(dot(ij,vec2(12.71,31.17)),dot(ij,vec2(26.95,18.33))))*43758.5453);
+                float dist=length(vec2(i,j)+drop-fract(rp));
+                splash+=smoothstep(0.99,0.999,max(0.0,cos(dist-waterPhase.z*2.7)))*(1.0-min(1.0,dist));
+            }
+            water*=1.0+splash*detail;
+            alpha+=max(0.0,0.5-alpha)*0.5*splash*detail;
+        }
+#else
+        float alpha=mappedAlpha*(viewAlpha+mappedAlpha);
+#endif
+        if (flow!=vec2(0.0)) alpha*=1.2*length(flow);
+        float opacity=clamp(alpha+haze,0.0,1.0);
+        // The native sky pass leaves a fraction of the background visible through
+        // deep water, based on liquid eye depth normalized by the native far plane.
+        float local=1.0-smoothstep(nativeRadius,2.0*nativeRadius,length(relativePos));
+        float transmission=mix(haze,clamp(-eyePos.z/zFar+14.0*fogDensity,0.0,1.0),local);
+        vec3 background=mix(murkColor*0.4,fogColor.rgb,transmission);
+        return mix(background,mix(water,fogColor.rgb,haze),opacity);
+    }
+    // Explicit derivatives preserve tiling on greedy quads. Limit the far mip footprint
+    // to the tile's own texels so adjacent sprites never bleed into the horizon.
+    float aa=dot(dx,dx), bb=dot(dx,dy), cc=dot(dy,dy);
+    float major=sqrt(max(0.000001,0.5*(aa+cc+length(vec2(aa-cc,2.0*bb)))));
+    float minor=abs(dx.x*dy.y-dx.y*dy.x)/major;
+    bool oblique=major>0.16 && minor<0.55*major && minor<1.5;
+    float footprint=oblique ? max(minor,major*0.25) : major;
+    float scale=min(0.8*footprint,0.16)/major;
+    vec2 gx=dx*scale,gy=dy*scale,axis=vec2(0.0);
+    if (oblique) {
+        axis=aa>=cc ? dx : dy;
+        axis*=min(1.0,1.0/max(length(axis),0.0001));
+    }
+    vec4 tex=sampleFace(page,rect.xy,size,worldUV,gx,gy,axis);
+    if ((flags&16)!=0 && tex.a<0.25) discard;
+    vec3 filtered=mix(tex.rgb,info.rgb,smoothstep(0.85,1.8,minor));
+    if ((flags & 16384)!=0 && (modelFlags & (1<<19))==0) {
+        // Vintage Story stores the grass side and top side by side, over a
+        // separate soil texture. The bottom remains the base soil material.
+        ivec2 overlayAt=ivec2((index & 240)+12,at.y);
+        vec4 layer=texelFetch(materialTable,overlayAt,0);
+        int grassPage=int(texelFetch(materialTable,overlayAt+ivec2(1,0),0).w)-1;
+        vec2 extent=(layer.zw-layer.xy)*vec2(0.5,1.0);
+        vec2 uv0=layer.xy+vec2(side==0?extent.x:0.0,0.0);
+        vec4 grass=sampleGrass(grassPage,uv0,extent,worldUV,gx,gy,axis);
+        return mix(filtered,getColorMapped(colorAtlas,grass).rgb,grass.a);
+    }
+    return getColorMapped(colorAtlas,vec4(filtered,1.0)).rgb;
+}
+bool nativeOwns(vec2 owner,float height,bool model) {
+    ivec2 block=ivec2(floor(owner+nativeCamera));
+    ivec2 at=block>>5, size=textureSize(nativeSections,0);
+    int y=int(floor(height)), cy=y>>5;
+    if (cy<0 || any(lessThan(at,ivec2(0))) || any(greaterThanEqual(at,ivec2(size.x)))) return false;
+    ivec3 cell=ivec3(block.x,y,block.y)&31;
+    bool shell=model ? modelShell!=0 : any(equal(cell,ivec3(0))) || any(equal(cell,ivec3(31)));
+    at.y+=((cy>>5)*2+int(shell))*size.x;
+    if (at.y>=size.y) return false;
+    int bits=int(round(texelFetch(nativeSections,at,0)[(cy>>3)&3]*255.0));
+    return (bits&(1<<(cy&7)))!=0;
+}
+void main() {
+    // Derivatives require a complete fragment quad. Defer atlas fetches until
+    // ownership and native depth have eliminated the occluded fragments.
+    bool model=(modelFlags & (1<<28))!=0;
+    vec2 uv=model ? modelUv : abs(faceNormal.y)>0.5 ? vec2(-localPos.x,-faceNormal.y*localPos.z) :
+        (abs(faceNormal.x)>abs(faceNormal.z) ? vec2(-faceNormal.x*localPos.z,-localPos.y) : vec2(faceNormal.z*localPos.x,-localPos.y));
+    vec2 dx=dFdx(uv),dy=dFdy(uv);
+    // The short-range native projection can quantize a far cave floor,
+    // ceiling and ground to the same depth. Compare their actual distances.
+    float eyeDepth=-eyePos.z;
+    if (depthPass==1 && eyeDepth<256.0) discard;
+    if (depthPass==2 && eyeDepth>=256.0 &&
+        eyeDepth>texelFetch(horizonDepth,ivec2(gl_FragCoord.xy),0).r+max(0.001,eyeDepth*0.000001)) discard;
+    vec2 owner=model ? modelOwner : relativePos.xz-faceNormal.xz*0.003;
+    if (any(lessThan(owner,worldBounds.xy)) || any(greaterThanEqual(owner,worldBounds.zw))) discard;
+    ivec2 cell=ivec2(floor((owner+coverageCamera)/32.0));
+    if (any(lessThan(cell,ivec2(0))) || any(greaterThanEqual(cell,textureSize(coverageMap,0)))) discard;
+    if (int(round(texelFetch(coverageMap,cell,0).r*255.0))!=lodStep) discard;
+    bool waterTop=!model && (modelFlags&(1<<17))!=0 && faceNormal.y>0.5 && underwater<0.7;
+    // Opaque chunk pools may be ready while the water pool is still missing.
+    // Only the actual liquid prepass may take ownership of these pixels.
+    if (!waterTop && nativeOwns(owner,model ? modelOwnerY : localPos.y-faceNormal.y*0.003,model)) discard;
+    if (waterTop) {
+        vec2 pixel=gl_FragCoord.xy/frameSize;
+        float depth=max(texture(liquidDepth,pixel).r,texture(liquidDepth,pixel+vec2(0,3)/frameSize).r);
+        float z=depthProjection.y/(depth*2.0-1.0+depthProjection.x);
+        float heightError=abs(z/max(0.01,-eyePos.z)-1.0)*abs(relativePos.y);
+        if (depth<1.0 && heightError<0.6 && abs(-eyePos.z-z)<max(1.0,0.08*z)) discard;
+    }
+    float d = length(relativePos.xz);
+    float edge=overview!=0 ? max(abs(relativePos.x),abs(relativePos.z)) : d;
+    if (edge > radius) discard;
+    float coverage = overview!=0 ? 1.0 : 1.0 - smoothstep(0.97 * radius, radius, d);
+    float noise = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
+    if (coverage < noise) discard;
+    float depth = min(length(eyePos), 250.0);
+    float opticalDepth = depth * (fogDensity + max(0.0, -fogLayer.x * fogLayer.y / 60.0));
+    float layerDepth = (relativePos.y - fogLayer.y) * fogLayer.x;
+    float weather = 1.0 - exp(-max(0.0, max(opticalDepth, layerDepth)));
+    float proximity=clamp((8.0-depth)/8.0,0.0,0.9);
+    float nativeFog=clamp(fogMin+max(min(0.04,weather),weather-proximity),0.0,1.0);
+    vec3 surface;
+    bool isWater=false;
+    int cut=(modelFlags>>12)&7;
+    bool texturedModel=model && cut!=7;
+    vec4 modelTex=vec4(1.0);
+    if (model) {
+        int page=(modelFlags>>18)&7;
+        if (texturedModel) modelTex=sprite(page,uv,dx,dy);
+        const float cuts[8]=float[8](0.001,0.25,0.42,0.20,0.0625,0.105,0.05,0.001);
+        float fade=(modelFlags&(1<<21))!=0 ? clamp(10.0*d/max(0.001,fineModelDistance)-7.0,0.0,1.0) : 0.0;
+        if (modelTex.a-fade<cuts[cut]) discard;
+    }
+    if (depthPass==1) {
+        if (!model && (modelFlags&(1<<16))!=0) {
+            bool water;
+            surfaceColor(faceNormal,uv,dx,dy,nativeFog,1.0,water);
+        }
+        outColor=vec4(eyeDepth);
+        return;
+    }
+    setFaceClimate(model);
+    float shadow=getBrightnessFromShadowMap();
+    if (model) surface=texturedModel ? getColorMapped(colorAtlas,modelTex).rgb*albedo : albedo;
+    else surface=surfaceColor(faceNormal,uv,dx,dy,nativeFog,shadow,isWater);
+    float sunlight=texturedModel ? 1.0 : outdoorLight;
+    vec3 normal=eyeNormal;
+    float light=modelLight;
+    vec3 lit=isWater ? surface : surface*ambientLight*(sunlight*lightContrast*min(light,shadow)*terrainLight.y);
+    outColor = vec4(isWater ? lit : mix(lit,fogColor.rgb,nativeFog),1.0);
+    outGlow = vec4(0.0, 0.0, 0.0, 1.0);
+    outGNormal = vec4(normal, model && (modelFlags&(1<<22))!=0 ? 1.0 : 0.0);
+    outGPosition = vec4(eyePos, 2.0 * nativeFog);
+}

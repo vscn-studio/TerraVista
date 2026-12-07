@@ -1,0 +1,84 @@
+using Vintagestory.API.Client;
+using Vintagestory.API.Common;
+using Vintagestory.API.Config;
+using HarmonyLib;
+using Vintagestory.Client.NoObf;
+using Vintagestory.GameContent;
+
+namespace TerraVista;
+
+public sealed class TerraVistaSystem : ModSystem
+{
+    private HorizonClient? horizon;
+    private TerraVistaSettingsDialog? settingsDialog;
+    private Harmony? harmony;
+    internal static float RainIntensity { get; private set; }
+    private static void RainChanged(float value)=>RainIntensity=value;
+    internal SurfaceStream? Stream => horizon?.Stream;
+    public override bool ShouldLoad(EnumAppSide side) => side == EnumAppSide.Client;
+
+    public override void StartPre(ICoreAPI api)
+    {
+        // The dialog draws the registry in insertion order. Register before
+        // WorldMapManager.Start adds the explored terrain and marker layers.
+        api.ModLoader.GetModSystem<WorldMapManager>()?.RegisterMapLayer<HorizonMapLayer>("terravista-surface", 0);
+    }
+
+    public override void StartClientSide(ICoreClientAPI api)
+    {
+        var config = TerraVistaSettings.Read(api, "terravista.json", new TerraVistaConfig());
+        horizon = new HorizonClient(api, config);
+        api.Input.RegisterHotKey(TerraVistaSettingsDialog.Hotkey,Lang.Get("terravista:settings-title"),
+            GlKeys.V,HotkeyType.GUIOrOtherControls);
+        settingsDialog=new(api,config,horizon.ApplySettings);
+        api.Gui.RegisterDialog(settingsDialog);
+        harmony = new Harmony("terravista.native-fade");
+        HorizonClouds.Install(harmony,config);
+        harmony.Patch(AccessTools.PropertySetter(typeof(ShaderProgramChunkliquid),nameof(ShaderProgramChunkliquid.DropletIntensity)),
+            postfix:new HarmonyMethod(typeof(TerraVistaSystem),nameof(RainChanged)));
+        harmony.Patch(AccessTools.Method(typeof(ChunkRenderer),nameof(ChunkRenderer.AddTesselatedChunk)),
+            postfix:new HarmonyMethod(typeof(NativeSections),nameof(NativeSections.Uploaded)));
+        harmony.Patch(AccessTools.Method(typeof(ShaderProgramBase), nameof(ShaderProgramBase.Use)),
+            postfix: new HarmonyMethod(typeof(TerraVistaSystem), nameof(ApplyNativeFade)));
+        harmony.Patch(AccessTools.PropertySetter(typeof(ShaderProgramChunkliquiddepth), nameof(ShaderProgramChunkliquiddepth.ViewDistance)),
+            prefix: new HarmonyMethod(typeof(TerraVistaSystem), nameof(ApplyWaterDepthDistance)));
+        var command = api.ChatCommands.Create("terravista").WithDescription("Show horizon rendering and cache statistics.")
+            .HandleWith(_ => TextCommandResult.Success(horizon.Statistics()));
+        command.BeginSubCommand("distance").WithDescription("Set the horizon distance in blocks.")
+            .WithArgs(api.ChatCommands.Parsers.Int("blocks"))
+            .HandleWith(args => (int)args[0] is >= 256 and <= 32768
+                ? TextCommandResult.Success(horizon.SetDistance((int)args[0]))
+                : TextCommandResult.Error("Horizon distance must be between 256 and 32768 blocks.")).EndSubCommand();
+        command.BeginSubCommand("overview").WithDescription("Show the cached square around the camera without terrain fog.")
+            .WithArgs(api.ChatCommands.Parsers.WordRange("mode","on","off"))
+            .HandleWith(args=>TextCommandResult.Success(horizon.SetOverview((string)args[0]=="on"))).EndSubCommand();
+    }
+
+    // The engine mixes sky into leaves at ~0.8 times the vanilla distance
+    // even when cached terrain is visible behind them. Keep loaded opaque faces
+    // at their own color; the regular per-pixel depth test performs the handoff.
+    private static void ApplyNativeFade(ShaderProgramBase __instance)
+    {
+        HorizonClouds.Bind(__instance);
+        float distance = HorizonRenderer.NativeFadeDistance;
+        if (distance > 0 && __instance is ShaderProgramChunkopaque or ShaderProgramChunktopsoil or ShaderProgramChunkliquid)
+            __instance.Uniform("viewDistance", distance);
+    }
+
+    // The liquid prepass sets this after Use(). Its vertex shader pushes water
+    // behind the far plane from 0.75 * viewDistance. Match the visible water pass.
+    private static void ApplyWaterDepthDistance(ref float value)
+    {
+        if (HorizonRenderer.NativeFadeDistance > 0) value = HorizonRenderer.NativeFadeDistance;
+    }
+
+    public override void Dispose()
+    {
+        settingsDialog?.TryClose();
+        settingsDialog?.Dispose();
+        horizon?.Dispose();
+        RainIntensity=0;
+        harmony?.UnpatchAll(harmony.Id);
+        base.Dispose();
+    }
+}

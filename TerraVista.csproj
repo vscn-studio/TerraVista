@@ -1,0 +1,41 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Version>1.0.0</Version>
+    <Authors>HansJack</Authors>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <GamePath Condition="'$(GamePath)' == ''">$(VINTAGE_STORY)</GamePath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="src/**/*.cs" />
+    <Reference Include="VintagestoryAPI" HintPath="$(GamePath)/VintagestoryAPI.dll" Private="false" />
+    <Reference Include="VintagestoryLib" HintPath="$(GamePath)/VintagestoryLib.dll" Private="false" />
+    <Reference Include="VSEssentials" HintPath="$(GamePath)/Mods/VSEssentials.dll" Private="false" />
+    <Reference Include="0Harmony" HintPath="$(GamePath)/Lib/0Harmony.dll" Private="false" />
+    <Reference Include="Newtonsoft.Json" HintPath="$(GamePath)/Lib/Newtonsoft.Json.dll" Private="false" />
+    <Reference Include="protobuf-net" HintPath="$(GamePath)/Lib/protobuf-net.dll" Private="false" />
+    <Reference Include="Microsoft.Data.Sqlite" HintPath="$(GamePath)/Lib/Microsoft.Data.Sqlite.dll" Private="false" />
+    <Reference Include="OpenTK.Graphics" HintPath="$(GamePath)/Lib/OpenTK.Graphics.dll" Private="false" />
+    <ModAsset Include="assets/**/*" />
+  </ItemGroup>
+
+  <Target Name="CheckGamePath" BeforeTargets="ResolveAssemblyReferences" Condition="!Exists('$(GamePath)/VintagestoryLib.dll')">
+    <Error Text="Set VINTAGE_STORY to the Vintage Story 1.22.7 installation directory, or pass -p:GamePath=..." />
+  </Target>
+
+  <Target Name="PackageMod" AfterTargets="Build" Condition="'$(Configuration)' == 'Release'">
+    <PropertyGroup>
+      <ModStage>$(IntermediateOutputPath)mod/</ModStage>
+      <ModArtifactDir>$(MSBuildProjectDirectory)/artifacts</ModArtifactDir>
+      <ModZip>$(ModArtifactDir)/terravista_$(Version).zip</ModZip>
+    </PropertyGroup>
+    <RemoveDir Directories="$(ModStage)" />
+    <MakeDir Directories="$(ModStage);$(ModArtifactDir)" />
+    <Copy SourceFiles="$(TargetPath);modinfo.json;LICENSE;THIRD_PARTY_NOTICES.md" DestinationFolder="$(ModStage)" />
+    <Copy SourceFiles="@(ModAsset)" DestinationFiles="@(ModAsset->'$(ModStage)%(Identity)')" />
+    <ZipDirectory SourceDirectory="$(ModStage)" DestinationFile="$(ModZip)" Overwrite="true" />
+  </Target>
+</Project>

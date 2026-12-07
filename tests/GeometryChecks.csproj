@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <GamePath Condition="'$(GamePath)' == ''">$(VINTAGE_STORY)</GamePath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="OverviewProbe/**/*.cs" />
+    <Compile Include="../src/Horizon/HorizonOwnership.cs" />
+    <Compile Include="../src/Horizon/GpuQuad.cs" />
+    <Compile Include="../src/Horizon/FarSurface.cs;../src/Horizon/FarMesher.cs" />
+    <Compile Include="../src/Horizon/SurfaceClimate.cs" />
+    <Compile Include="../src/Horizon/SurfaceMap.cs" />
+    <Compile Include="../src/Horizon/IncompleteColumns.cs" />
+    <Compile Include="../src/Horizon/VoxelVolume.cs;../src/Horizon/VoxelMesher.cs;../src/Horizon/VoxelModels.cs;../src/Horizon/SurfaceCapture.cs" />
+    <Reference Include="VintagestoryLib" HintPath="$(GamePath)/VintagestoryLib.dll" />
+    <Compile Include="../src/TerrainBuffers.cs;../src/TerrainFace.cs;../src/TerrainMesher.cs" />
+    <Compile Include="../src/Horizon/SurfaceColumn.cs;../src/Horizon/SurfaceStore.cs;../src/Horizon/HorizonView.cs;../src/Horizon/SurfaceMesher.cs" />
+    <Reference Include="VintagestoryAPI" HintPath="$(GamePath)/VintagestoryAPI.dll" />
+    <Reference Include="protobuf-net" HintPath="$(GamePath)/Lib/protobuf-net.dll" />
+    <Reference Include="Newtonsoft.Json" HintPath="$(GamePath)/Lib/Newtonsoft.Json.dll" />
+    <None Include="$(GamePath)/Lib/libzstd.dll" Link="libzstd.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(GamePath)/Lib/libzstd.dll')" />
+    <Reference Include="Microsoft.Data.Sqlite" HintPath="$(GamePath)/Lib/Microsoft.Data.Sqlite.dll" />
+    <Reference Include="SQLitePCLRaw.core" HintPath="$(GamePath)/Lib/SQLitePCLRaw.core.dll" />
+    <Reference Include="SQLitePCLRaw.provider.e_sqlite3" HintPath="$(GamePath)/Lib/SQLitePCLRaw.provider.e_sqlite3.dll" />
+    <Reference Include="SQLitePCLRaw.batteries_v2" HintPath="$(GamePath)/Lib/SQLitePCLRaw.batteries_v2.dll" />
+    <None Include="$(GamePath)/Lib/e_sqlite3.dll" Link="e_sqlite3.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(GamePath)/Lib/e_sqlite3.dll')" />
+    <None Include="$(GamePath)/Lib/libe_sqlite3.so" Link="libe_sqlite3.so" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(GamePath)/Lib/libe_sqlite3.so')" />
+  </ItemGroup>
+</Project>
