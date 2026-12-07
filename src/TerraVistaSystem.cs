@@ -30,7 +30,7 @@ public sealed class TerraVistaSystem : ModSystem
         horizon = new HorizonClient(api, config);
         api.Input.RegisterHotKey(TerraVistaSettingsDialog.Hotkey,Lang.Get("terravista:settings-title"),
             GlKeys.V,HotkeyType.GUIOrOtherControls);
-        settingsDialog=new(api,config,horizon.ApplySettings);
+        settingsDialog=new(api,horizon);
         api.Gui.RegisterDialog(settingsDialog);
         harmony = new Harmony("terravista.native-fade");
         HorizonClouds.Install(harmony);
@@ -47,7 +47,7 @@ public sealed class TerraVistaSystem : ModSystem
         command.BeginSubCommand("distance").WithDescription("Set the horizon distance in blocks.")
             .WithArgs(api.ChatCommands.Parsers.Int("blocks"))
             .HandleWith(args => (int)args[0] is >= 256 and <= 32768
-                ? TextCommandResult.Success(horizon.SetDistance((int)args[0]))
+                ? horizon.SetDistance((int)args[0])
                 : TextCommandResult.Error("Horizon distance must be between 256 and 32768 blocks.")).EndSubCommand();
         command.BeginSubCommand("overview").WithDescription("Show the cached square around the camera without terrain fog.")
             .WithArgs(api.ChatCommands.Parsers.WordRange("mode","on","off"))

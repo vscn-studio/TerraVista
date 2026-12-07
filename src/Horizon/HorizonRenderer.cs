@@ -47,6 +47,7 @@ internal sealed class HorizonRenderer : IRenderer
     private readonly NativeSections nativeSections;
     private readonly List<HorizonTile> drawList = [];
     public int Distance, Native;
+    public void SetTextureSettings(TextureOptimizationSettings settings) => materials.SetTextureSettings(settings);
     public int ProjectionScale { get; private set; }
     internal static float NativeFadeDistance { get; private set; }
     private int drawn, beyond, farthest;

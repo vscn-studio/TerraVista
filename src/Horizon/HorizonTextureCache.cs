@@ -32,9 +32,8 @@ internal sealed class HorizonTextureCache : IDisposable
     public HorizonTextureCache(ICoreClientAPI api,TextureOptimizationSettings settings,Action<int,int> publish)
     {
         this.api=api; this.settings=settings; this.publish=publish;
-        size=1<<BitOperations.Log2((uint)Math.Clamp(settings.MaxTextureResolution,4,64));
-        int min=1<<BitOperations.Log2((uint)Math.Clamp(settings.MinTextureResolution,1,size));
-        distanceLevels=settings.DistanceBasedScaling ? BitOperations.Log2((uint)(size/min)) : 0;
+        size=settings.MaxTextureResolution;
+        distanceLevels=settings.DistanceBasedScaling ? BitOperations.Log2((uint)(size/settings.MinTextureResolution)) : 0;
         lastLevel=settings.GenerateMipmaps ? BitOperations.Log2((uint)size) : distanceLevels;
         // Atlas page seven remains available to native model UVs on large modpacks.
         enabled=settings.Enabled && settings.CacheProcessedTextures && api.BlockTextureAtlas.AtlasTextures.Count is >0 and <8;

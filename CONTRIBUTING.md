@@ -10,15 +10,15 @@ In a GitHub issue, describe what you expected, what happened and how to reproduc
 
 ## 构建与回归 / Build and test
 
-使用 .NET 10 SDK 或更新版本，设置 `VINTAGE_STORY` 指向已安装的 Vintage Story 1.22.7，并从仓库根目录运行。Release ZIP 位于 `artifacts/terravista_1.2.1.zip`。
+使用 .NET 10 SDK 或更新版本，设置 `VINTAGE_STORY` 指向已安装的 Vintage Story 1.22.7，并从仓库根目录运行。Release ZIP 位于 `artifacts/terravista_1.3.0.zip`。
 
-Use the .NET 10 SDK or later and point `VINTAGE_STORY` at a Vintage Story 1.22.7 installation. Run these commands from the repository root. The Release ZIP is written to `artifacts/terravista_1.2.1.zip`.
+Use the .NET 10 SDK or later and point `VINTAGE_STORY` at a Vintage Story 1.22.7 installation. Run these commands from the repository root. The Release ZIP is written to `artifacts/terravista_1.3.0.zip`.
 
 ```powershell
 $env:VINTAGE_STORY = 'D:\Vintagestory'
 dotnet build TerraVista.csproj -c Release
 dotnet run --project tests/GeometryChecks.csproj -c Release
-dotnet run --project tests/GeometryChecks.csproj -c Release -- --check-server-load artifacts/terravista_1.2.1.zip $env:VINTAGE_STORY
+dotnet run --project tests/GeometryChecks.csproj -c Release -- --check-server-load artifacts/terravista_1.3.0.zip $env:VINTAGE_STORY
 dotnet run --project tests/GeometryChecks.csproj -c Release -- --radius-32768
 ```
 

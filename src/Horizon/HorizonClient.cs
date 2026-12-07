@@ -10,10 +10,13 @@ namespace TerraVista;
 internal sealed class HorizonClient : IDisposable
 {
     private readonly ICoreClientAPI api;
-    private readonly TerraVistaConfig config;
+    private TerraVistaConfig config;
+    internal TerraVistaConfig Settings => config;
     private readonly ClientMain game;
     private readonly ServerPacketHandler<Packet_Server> originalChannels;
     private IClientNetworkChannel? channel;
+    private IClientNetworkChannel? settingsChannel;
+    public event Action<ServerSettingsReply>? ServerSettingsReceived;
     private readonly long tick,captureTick;
     private IEnumerator<SurfaceColumn?>? capture;
     private SurfaceColumn? captured;
@@ -33,9 +36,7 @@ internal sealed class HorizonClient : IDisposable
 
     public HorizonClient(ICoreClientAPI api, TerraVistaConfig config)
     {
-        this.api = api; this.config = config;
-        config.HorizonDistanceBlocks = Math.Clamp(config.HorizonDistanceBlocks, 256, 32768);
-        config.PreloadDistanceBlocks = Math.Clamp(config.PreloadDistanceBlocks, 0, 4096);
+        this.api = api; this.config = config.Normalized();
         // 1.22.7 closes registration when it processes the server's channel list. Handle
         // that one announcement so a client-only installation needs no unmatched channel.
         game = (ClientMain)api.World;
@@ -67,12 +68,17 @@ internal sealed class HorizonClient : IDisposable
         try
         {
             var list = packet.NetworkChannels;
-            if (!disposed && channel == null && list?.ChannelNames is {} names &&
-                Array.IndexOf(names, HorizonServer.ChannelName, 0, Math.Min(list.ChannelNamesCount, names.Length)) >= 0)
+            if (disposed || list?.ChannelNames is not {} names) return;
+            bool Advertised(string name) => Array.IndexOf(names, name, 0, Math.Min(list.ChannelNamesCount, names.Length)) >= 0;
+            if (channel == null && Advertised(HorizonServer.ChannelName))
                 channel = api.Network.RegisterChannel(HorizonServer.ChannelName)
                     .RegisterMessageType<SurfaceRequest>().RegisterMessageType<SurfaceReply>()
                     .RegisterMessageType<SurfacePatchRequest>().RegisterMessageType<SurfacePatchReply>()
                     .SetMessageHandler<SurfaceReply>(Receive).SetMessageHandler<SurfacePatchReply>(ReceivePatch);
+            if (settingsChannel == null && Advertised(HorizonServer.SettingsChannelName))
+                settingsChannel = api.Network.RegisterChannel(HorizonServer.SettingsChannelName)
+                    .RegisterMessageType<ServerSettingsRequest>().RegisterMessageType<ServerSettingsReply>()
+                    .SetMessageHandler<ServerSettingsReply>(ReceiveSettings);
         }
         finally { originalChannels(packet); }
     }
@@ -84,7 +90,7 @@ internal sealed class HorizonClient : IDisposable
         string path = SurfaceStore.DatabasePath(Path.Combine(GamePaths.Cache, "TerraVista"), api.World.SavegameIdentifier);
         var models=new VoxelModels(api);
         stream = new(path, b.MapSizeX, b.MapSizeZ, api.Logger,models);
-        renderer = new(api, stream, config.HorizonDistanceBlocks,models,config.TextureOptimization??new());
+        renderer = new(api, stream, config.HorizonDistanceBlocks,models,config.TextureOptimization);
         api.Logger.Notification("TerraVista horizon ready (radius {0} blocks).", config.HorizonDistanceBlocks);
     }
 
@@ -242,18 +248,46 @@ internal sealed class HorizonClient : IDisposable
         return enabled ? "TerraVista clear square overview enabled." : "TerraVista normal view enabled.";
     }
 
-    public string SetDistance(int blocks)
+    public TextCommandResult SetDistance(int blocks)
     {
-        ApplySettings(blocks,config.UseServerAssistance,config.PreloadDistanceBlocks);
-        return $"TerraVista horizon distance = {config.HorizonDistanceBlocks} blocks.";
+        return ApplySettings(config with { HorizonDistanceBlocks = blocks })
+            ? TextCommandResult.Success($"TerraVista horizon distance = {config.HorizonDistanceBlocks} blocks.")
+            : TextCommandResult.Error(Lang.Get("terravista:client-save-failed"));
     }
 
-    public void ApplySettings(int blocks,bool assistance,int preload)
+    public bool ApplySettings(TerraVistaConfig draft)
     {
-        config.HorizonDistanceBlocks=Math.Clamp(blocks,256,32768);
-        config.UseServerAssistance=assistance;
-        config.PreloadDistanceBlocks=Math.Clamp(preload,0,4096);
-        api.StoreModConfig(config, "terravista.json");
+        var next = draft.Normalized();
+        if (config == next) return true;
+        if (!TerraVistaSettings.TryWrite(api, "terravista.json", next)) return false;
+        bool texturesChanged = next.TextureOptimization != config.TextureOptimization;
+        config = next;
+        if (texturesChanged) renderer?.SetTextureSettings(next.TextureOptimization);
+        return true;
+    }
+
+    public bool RequestServerSettings(ServerSettingsRequest request)
+    {
+        if (settingsChannel?.Connected != true) return false;
+        settingsChannel.SendPacket(request);
+        return true;
+    }
+
+    private void ReceiveSettings(ServerSettingsReply reply)
+    {
+        if (disposed) return;
+        if (reply.Result != SettingsResult.Read)
+        {
+            string message = reply.Result switch
+            {
+                SettingsResult.Saved => reply.RestartPending ? "server-saved-restart" : "server-saved",
+                SettingsResult.Denied => "server-denied",
+                SettingsResult.Conflict => "server-conflict",
+                _ => "server-save-failed"
+            };
+            api.ShowChatMessage(Lang.Get("terravista:" + message));
+        }
+        ServerSettingsReceived?.Invoke(reply);
     }
 
     public string Statistics() => $"TerraVista | {renderer?.Statistics() ?? "waiting for world"} | " +

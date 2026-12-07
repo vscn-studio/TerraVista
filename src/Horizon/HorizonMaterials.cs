@@ -15,7 +15,8 @@ internal sealed class HorizonMaterials : IDisposable
     public const int SkyWidth=64, SkyHeight=36;
     private readonly ICoreClientAPI api;
     private readonly bool[] resolved;
-    public HorizonTextureCache Cache { get; }
+    public HorizonTextureCache Cache { get; private set; }
+    private readonly List<(int Sub, int FlagIndex, int AtlasFlags)> cacheableFaces = [];
     private readonly float[] table, row=new float[Width*4];
     private readonly HashSet<int> changed=[];
     private readonly int lookup;
@@ -146,8 +147,22 @@ internal sealed class HorizonMaterials : IDisposable
         table[k]=p.x1; table[k+1]=p.y1; table[k+2]=p.x2; table[k+3]=p.y2;
         int avg=atlas.GetAverageColor(sub);
         table[k+4]=(avg&255)/255f; table[k+5]=((avg>>8)&255)/255f; table[k+6]=((avg>>16)&255)/255f;
-        int cached=cache ? Cache.Register(sub,p,k+7) : 0;
-        table[k+7]=(p.atlasNumber+1)|flags|cached;
+        int atlasFlags = (p.atlasNumber+1) | flags;
+        if (cache) cacheableFaces.Add((sub, k+7, atlasFlags));
+        table[k+7] = atlasFlags | (cache ? Cache.Register(sub,p,k+7) : 0);
+    }
+
+    public void SetTextureSettings(TextureOptimizationSettings settings)
+    {
+        Cache.Dispose();
+        Cache = new(api, settings, PublishSprite);
+        // Resident meshes reference material IDs. Restore their original atlas flags
+        // until Prepare publishes fresh slots, including when the cache is switched off.
+        foreach (var (sub, index, atlasFlags) in cacheableFaces)
+        {
+            table[index] = atlasFlags | Cache.Register(sub, api.BlockTextureAtlas.Positions[sub], index);
+            changed.Add(index / (Width*4));
+        }
     }
     private void PublishSprite(int flagIndex,int flags)
     {

@@ -67,8 +67,13 @@ internal sealed class SurfacePatchReply
 public sealed class HorizonServer : ModSystem
 {
     internal const string ChannelName = "terravista-surface-v8";
+    internal const string SettingsChannelName = "terravista-settings-v1";
+    private const string SettingsFile = "terravista-server.json";
     private ICoreServerAPI api = null!;
     private IServerNetworkChannel channel = null!;
+    private IServerNetworkChannel settingsChannel = null!;
+    private HorizonServerConfig activeSettings = null!, savedSettings = null!;
+    private int settingsRevision;
     private readonly Dictionary<string, Queue<ColumnPos>> pending = [];
     private readonly Queue<string> players = [];
     private readonly Dictionary<ColumnPos, List<string>> running = [];
@@ -86,10 +91,14 @@ public sealed class HorizonServer : ModSystem
     public override void StartServerSide(ICoreServerAPI api)
     {
         this.api = api;
-        var config = TerraVistaSettings.Read(api, "terravista-server.json", new HorizonServerConfig());
+        var config = TerraVistaSettings.Read(api, SettingsFile, new HorizonServerConfig()).Normalized();
+        savedSettings = activeSettings = config;
+        settingsChannel = api.Network.RegisterChannel(SettingsChannelName)
+            .RegisterMessageType<ServerSettingsRequest>().RegisterMessageType<ServerSettingsReply>()
+            .SetMessageHandler<ServerSettingsRequest>(HandleSettings);
         if (!config.EnableWorldgenAssistance) return;
-        limit = Math.Clamp(config.MaxDistanceBlocks, 256, 32768);
-        concurrency = Math.Clamp(config.ConcurrentColumns, 1, 6);
+        limit = config.MaxDistanceBlocks;
+        concurrency = config.ConcurrentColumns;
         generateMissing=config.GenerateMissingColumns;
         channel = api.Network.RegisterChannel(ChannelName)
             .RegisterMessageType<SurfaceRequest>().RegisterMessageType<SurfaceReply>()
@@ -97,6 +106,33 @@ public sealed class HorizonServer : ModSystem
             .SetMessageHandler<SurfaceRequest>(Receive).SetMessageHandler<SurfacePatchRequest>(ReceivePatch);
         listener = api.Event.RegisterGameTickListener(Tick, 90);
         api.Logger.Notification("TerraVista server terrain assistance ready (radius {0}, concurrent columns {1}).", limit, concurrency);
+    }
+
+    private void HandleSettings(IServerPlayer player, ServerSettingsRequest request)
+    {
+        bool canEdit = player.HasPrivilege(Privilege.controlserver);
+        var result = SettingsResult.Read;
+        if (request.Update is {} update)
+        {
+            if (!canEdit) result = SettingsResult.Denied;
+            else if (request.Revision != settingsRevision) result = SettingsResult.Conflict;
+            else
+            {
+                update = update.Normalized();
+                if (TerraVistaSettings.TryWrite(api, SettingsFile, update))
+                {
+                    savedSettings = update;
+                    settingsRevision++;
+                    result = SettingsResult.Saved;
+                }
+                else result = SettingsResult.WriteFailed;
+            }
+        }
+        settingsChannel.SendPacket(new ServerSettingsReply
+        {
+            Id = request.Id, Config = savedSettings, Revision = settingsRevision, CanEdit = canEdit,
+            RestartPending = savedSettings != activeSettings, Result = result
+        }, player);
     }
 
     private bool InRange(IServerPlayer player, ColumnPos key,int margin=32)
@@ -263,10 +299,39 @@ public sealed class HorizonServer : ModSystem
     }
 }
 
-public sealed class HorizonServerConfig
+[ProtoContract]
+public sealed record HorizonServerConfig
 {
-    public bool EnableWorldgenAssistance { get; set; } = true;
-    public bool GenerateMissingColumns { get; set; } = true;
-    public int MaxDistanceBlocks { get; set; } = 32768;
-    public int ConcurrentColumns { get; set; } = 2;
+    // The JSON defaults are true. Include false explicitly when serializing a saved configuration.
+    [ProtoMember(1, IsRequired = true)] public bool EnableWorldgenAssistance { get; set; } = true;
+    [ProtoMember(2, IsRequired = true)] public bool GenerateMissingColumns { get; set; } = true;
+    [ProtoMember(3)] public int MaxDistanceBlocks { get; set; } = 32768;
+    [ProtoMember(4)] public int ConcurrentColumns { get; set; } = 2;
+
+    internal HorizonServerConfig Normalized() => this with
+    {
+        MaxDistanceBlocks = Math.Clamp(MaxDistanceBlocks, 256, 32768),
+        ConcurrentColumns = Math.Clamp(ConcurrentColumns, 1, 6)
+    };
+}
+
+[ProtoContract]
+internal sealed class ServerSettingsRequest
+{
+    [ProtoMember(1)] public int Id { get; set; }
+    [ProtoMember(2)] public int Revision { get; set; }
+    [ProtoMember(3)] public HorizonServerConfig? Update { get; set; }
+}
+
+internal enum SettingsResult { Read, Saved, Denied, Conflict, WriteFailed }
+
+[ProtoContract]
+internal sealed class ServerSettingsReply
+{
+    [ProtoMember(1)] public int Id { get; set; }
+    [ProtoMember(2)] public HorizonServerConfig Config { get; set; } = new();
+    [ProtoMember(3)] public int Revision { get; set; }
+    [ProtoMember(4)] public bool CanEdit { get; set; }
+    [ProtoMember(5)] public bool RestartPending { get; set; }
+    [ProtoMember(6)] public SettingsResult Result { get; set; }
 }
