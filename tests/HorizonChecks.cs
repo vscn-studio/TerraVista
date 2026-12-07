@@ -585,9 +585,17 @@ internal static class HorizonChecks
             int material=x<8 ? 1+(x&1) : x<12 ? -3 : x<16 ? 4 : 1;
             column.Set(z*32+x,80,0x909090,material);
         }
+        for (int z=24;z<32;z++)
+        for (int x=0;x<16;x++)
+        {
+            // A cliff forces a split. Smaller steps on its west side are
+            // below one pixel at stride eight and visible at stride four.
+            int height=x<4 ? 80+7*(x&1) : x<8 ? 96 : 80+(x%4==0 ? 1 : 0);
+            column.Set(z*32+x,height,0x909090,x<8 ? 1 : -3);
+        }
         var surface=FarSurface.Capture(column,64,98,(x,y,z)=>
         {
-            if (y>=80)
+            if (y>=column.Sample(x,z).Height)
             {
                 if (x==1 && z==12 && y>=90) return 5;
                 return x>=16 && z>=16 && y==85 ? 6 : 0;
@@ -611,6 +619,12 @@ internal static class HorizonChecks
             "an isolated tall canopy was lost or spread over open ground");
         var roof=FarMesher.ReadRay(surface,19,20,8,models,8);
         Require(roof.Size==8 && roof.Runs[^1].Material==6,"a homogeneous roof lost its model or failed to merge");
+        Require(FarMesher.ReadRay(surface,1,24,8,models,8).Size==4 &&
+            FarMesher.ReadRay(surface,1,24,8,models,4).Size==1,
+            "a split terrain footprint ignored projected height error or failed to restore detail on zoom");
+        for (int x=8;x<16;x++)
+            Require(FarMesher.ReadRay(surface,x,24,8,models,8).Ground.Height==column.Sample(x,24).Height,
+                "projected sampling merged water levels across a drop");
 
         using var store=new SurfaceStore(null);
         column.FarVoxels=surface;

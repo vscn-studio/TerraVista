@@ -35,7 +35,7 @@ internal sealed class FarSurface
         public readonly byte[] Indices=indices;
         public Cell At(int x,int z)=>Palette[Indices.Length==0?0:Indices[(z&7)*8+(x&7)]];
         public readonly byte[] Sizes=Footprints(indices);
-        public byte[]? LodSizes;
+        public byte[]? ProfileErrors;
 
         private static byte[] Footprints(byte[] indices)
         {
@@ -104,12 +104,18 @@ internal sealed class FarSurface
     {
         if (stride<2 || patches?[(z&31)/Unit*4+(x&31)/Unit] is not {} patch || patch.Floor<0 && Measured)
             return TryDetail(x,z,out cell,out floor,out size);
+        stride=Math.Min(stride,Unit);
         size=Unit;
         if (patch.Sizes.Length>0)
         {
-            patch.LodSizes??=ProfileSizes(patch,models);
-            int i=(z&7)*Unit+(x&7);
-            size=Math.Max(patch.Sizes[i],Math.Min(stride,patch.LodSizes[i]));
+            var errors=patch.ProfileErrors??=MeasureProfileErrors(patch,models);
+            int px=x&7,pz=z&7;
+            size=patch.Sizes[pz*Unit+px];
+            // One 8x8 node, four 4x4 nodes and sixteen 2x2 nodes. The
+            // permitted vertical error follows the projection even after a split.
+            if (stride>=8 && errors[0]<=stride) size=8;
+            else if (stride>=4 && errors[1+(pz>>2)*2+(px>>2)]<=stride) size=Math.Max(size,4);
+            else if (errors[5+(pz>>1)*4+(px>>1)]<=stride) size=Math.Max(size,2);
         }
         int sx=(x & -size)+size/2,sz=(z & -size)+size/2;
         cell=patch.At(sx,sz) with {X=sx&7,Z=sz&7};
@@ -117,10 +123,9 @@ internal sealed class FarSurface
         return true;
     }
 
-    private byte[] ProfileSizes(Patch patch,VoxelModels models)
+    private byte[] MeasureProfileErrors(Patch patch,VoxelModels models)
     {
-        var sizes=new byte[Unit*Unit];
-        Array.Fill(sizes,(byte)1);
+        var errors=new byte[21];
         Span<int> kinds=stackalloc int[patch.Palette.Length];
         Span<int> gaps=stackalloc int[patch.Palette.Length];
         Span<int> tops=stackalloc int[patch.Palette.Length];
@@ -151,29 +156,27 @@ internal sealed class FarSurface
             tops[i]=top;
             topModels[i]=topModel;
         }
-        for (int span=2;span<=Unit;span*=2)
+        int node=0;
+        for (int span=Unit;span>=2;span/=2)
         for (int z=0;z<Unit;z+=span)
-        for (int x=0;x<Unit;x+=span)
+        for (int x=0;x<Unit;x+=span,node++)
         {
-            int first=Index(x,z), kind=kinds[first];
-            if (kind==int.MinValue) continue;
-            int low=int.MaxValue,high=0,lowTop=int.MaxValue,highTop=0;
-            bool merge=true;
-            for (int dz=0;dz<span && merge;dz++)
+            int center=Index(x+span/2,z+span/2),kind=kinds[center];
+            int height=(int)patch.Palette[center].Ground.Height;
+            int error=kind==int.MinValue ? byte.MaxValue : 0;
+            for (int dz=0;dz<span && error<=Unit;dz++)
             for (int dx=0;dx<span;dx++)
             {
                 int index=Index(x+dx,z+dz);
                 int ground=(int)patch.Palette[index].Ground.Height;
-                low=Math.Min(low,ground); high=Math.Max(high,ground);
-                lowTop=Math.Min(lowTop,tops[index]); highTop=Math.Max(highTop,tops[index]);
-                if (kinds[index]!=kind || topModels[index]!=topModels[first] ||
-                    (gaps[index]>=span)!=(gaps[first]>=span) || high-low>span || highTop-lowTop>span)
-                { merge=false; break; }
+                if (kinds[index]!=kind || kind!=0 && ground!=height || topModels[index]!=topModels[center] ||
+                    (gaps[index]>=span)!=(gaps[center]>=span))
+                { error=byte.MaxValue; break; }
+                error=Math.Max(error,Math.Max(Math.Abs(ground-height),Math.Abs(tops[index]-tops[center])));
             }
-            if (merge)
-                for (int dz=0;dz<span;dz++) Array.Fill(sizes,(byte)span,(z+dz)*Unit+x,span);
+            errors[node]=(byte)Math.Min(error,byte.MaxValue);
         }
-        return sizes;
+        return errors;
 
         int Index(int x,int z)=>patch.Indices[z*Unit+x];
     }
@@ -327,7 +330,7 @@ internal sealed class FarSurface
         }
     }
 
-    // Reserve the lazy 8x8 screen-space split table in the cache budget.
+    // Include the lazy screen-space error table in the cache budget.
     private static int PatchBytes(Patch?[]? values)=>values==null?0:160+values.Sum(p=>p==null?0:208+40*p.Palette.Length+p.Indices.Length+p.Sizes.Length);
 
     // A newly surveyed archive may fill gaps in a live observation, but an
