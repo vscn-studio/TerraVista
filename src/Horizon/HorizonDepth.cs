@@ -12,7 +12,9 @@ internal sealed class HorizonDepth : IDisposable
     private readonly bool indexedBlend=GL.GetInteger(GetPName.MajorVersion)>=4;
     private static readonly float[] Clear=[float.MaxValue,0,0,0];
     private int width,height,previousFramebuffer;
-    private BlendEquationMode previousRgb,previousAlpha;
+    // The dedicated server scans every type in this assembly without OpenTK.Graphics.
+    // Keep the raw GL values here and use the enum only inside render methods.
+    private int previousRgb,previousAlpha;
     private bool previousBlend;
     public int Texture=>texture;
 
@@ -39,8 +41,8 @@ internal sealed class HorizonDepth : IDisposable
             width=w; height=h;
         }
         previousBlend=GL.IsEnabled(IndexedEnableCap.Blend,0);
-        previousRgb=(BlendEquationMode)GL.GetInteger(GetPName.BlendEquationRgb);
-        previousAlpha=(BlendEquationMode)GL.GetInteger(GetPName.BlendEquationAlpha);
+        previousRgb=GL.GetInteger(GetPName.BlendEquationRgb);
+        previousAlpha=GL.GetInteger(GetPName.BlendEquationAlpha);
         GL.Enable(IndexedEnableCap.Blend,0);
         if (indexedBlend) GL.BlendEquation(0,BlendEquationMode.Min);
         else GL.BlendEquation(BlendEquationMode.Min);
@@ -49,8 +51,10 @@ internal sealed class HorizonDepth : IDisposable
 
     public void End()
     {
-        if (indexedBlend) GL.BlendEquationSeparate(0,previousRgb,previousAlpha);
-        else GL.BlendEquationSeparate(previousRgb,previousAlpha);
+        var rgb=(BlendEquationMode)previousRgb;
+        var alpha=(BlendEquationMode)previousAlpha;
+        if (indexedBlend) GL.BlendEquationSeparate(0,rgb,alpha);
+        else GL.BlendEquationSeparate(rgb,alpha);
         if (!previousBlend) GL.Disable(IndexedEnableCap.Blend,0);
         GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer,previousFramebuffer);
     }

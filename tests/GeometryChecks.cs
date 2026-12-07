@@ -9,6 +9,12 @@ internal static class GeometryChecks
 
     private static void Main(string[] args)
     {
+        if (args.FirstOrDefault() == "--check-server-load")
+        {
+            if (args.Length != 3) throw new ArgumentException("Expected a mod ZIP and a game installation directory.");
+            ServerLoadCheck.Run(args[1], args[2]);
+            return;
+        }
         if (args.Length > 0 && args[0] is "--check-save" or "--check-west" or "--check-area")
         {
             bool area = args[0] == "--check-area";

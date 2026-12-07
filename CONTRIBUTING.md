@@ -10,20 +10,21 @@ In a GitHub issue, describe what you expected, what happened and how to reproduc
 
 ## 构建与回归 / Build and test
 
-使用 .NET 10 SDK 或更新版本，设置 `VINTAGE_STORY` 指向已安装的 Vintage Story 1.22.7，并从仓库根目录运行。Release ZIP 位于 `artifacts/terravista_1.0.0.zip`。
+使用 .NET 10 SDK 或更新版本，设置 `VINTAGE_STORY` 指向已安装的 Vintage Story 1.22.7，并从仓库根目录运行。Release ZIP 位于 `artifacts/terravista_1.0.1.zip`。
 
-Use the .NET 10 SDK or later and point `VINTAGE_STORY` at a Vintage Story 1.22.7 installation. Run these commands from the repository root. The Release ZIP is written to `artifacts/terravista_1.0.0.zip`.
+Use the .NET 10 SDK or later and point `VINTAGE_STORY` at a Vintage Story 1.22.7 installation. Run these commands from the repository root. The Release ZIP is written to `artifacts/terravista_1.0.1.zip`.
 
 ```powershell
 $env:VINTAGE_STORY = 'D:\Vintagestory'
 dotnet build TerraVista.csproj -c Release
 dotnet run --project tests/GeometryChecks.csproj -c Release
+dotnet run --project tests/GeometryChecks.csproj -c Release -- --check-server-load artifacts/terravista_1.0.1.zip $env:VINTAGE_STORY
 dotnet run --project tests/GeometryChecks.csproj -c Release -- --radius-32768
 ```
 
-第一项回归检查几何、缓存和区块交接。修改视距、边界或面积计算时，可用最后一条命令验证最大半径。渲染对比请记录相同的机位、世界和设置，并标出实际测量区域。
+第一项回归检查几何、缓存和区块交接。`--check-server-load` 检查专用服能否在缺少 `OpenTK.Graphics` 时从发布包加载服务端模组系统。修改视距、边界或面积计算时，可用最后一条命令验证最大半径。渲染对比请记录相同的机位、世界和设置，并标出实际测量区域。
 
-The first test covers geometry, caching and transitions between native chunks and LOD meshes. The last command checks the maximum radius on the CPU and is useful for changes to distance selection, boundaries or coverage. For visual comparisons, use the same camera, world and settings, and identify the area you measured.
+The first test covers geometry, caching and transitions between native chunks and LOD meshes. `--check-server-load` checks that the packaged server mod system can load without `OpenTK.Graphics`. The last command checks the maximum radius on the CPU and is useful for changes to distance selection, boundaries or coverage. For visual comparisons, use the same camera, world and settings, and identify the area you measured.
 
 ## 离线高空测试 / Offline overview test
 

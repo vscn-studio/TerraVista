@@ -4,11 +4,11 @@
 
 High-performance voxel terrain LOD rendering for Vintage Story. TerraVista draws hills, shorelines and vegetation beyond the game's view distance using chunk data from their actual world coordinates. You can adjust the terrain radius independently. The game handles collisions, entities and block interaction within its normal chunk range.
 
-**Game** Vintage Story 1.22.7 · **Version** 1.0.0 · **Author** HansJack · **Mod ID** `terravista`
+**Game** Vintage Story 1.22.7 · **Version** 1.0.1 · **Author** HansJack · **Mod ID** `terravista`
 
 ## Install and play
 
-1. The release package is `terravista_1.0.0.zip`. Get it from this repository's **Releases** when published, or build it from source below. Place the ZIP in `Mods/` under your **game data directory**, replacing any older TerraVista package. Keep the file zipped.
+1. The release package is `terravista_1.0.1.zip`. Get it from this repository's **Releases** when published, or build it from source below. Place the ZIP in `Mods/` under your **game data directory**, replacing any older TerraVista package. Keep the file zipped.
 2. Enter a world and press **V** to open **TerraVista settings**. Adjust the render radius and preload distance, then select **Apply**. You can rebind the key in the game's controls.
 3. In singleplayer, the integrated server supplies unexplored terrain by default. In multiplayer, install TerraVista and enable terrain assistance on both the client and server to see places you have yet to visit. A client-only installation draws from chunks the game has sent to that client and its local cache.
 
@@ -51,7 +51,7 @@ A separate run used a natural 25,000 × 25,000-block world, an 8 GB GPU and a re
 
 ## Build and contribute
 
-Use the .NET 10 SDK or later. Set `VINTAGE_STORY` to your Vintage Story 1.22.7 **installation directory** and run the following PowerShell commands from the repository root. The build writes `artifacts/terravista_1.0.0.zip`.
+Use the .NET 10 SDK or later. Set `VINTAGE_STORY` to your Vintage Story 1.22.7 **installation directory** and run the following PowerShell commands from the repository root. The build writes `artifacts/terravista_1.0.1.zip`.
 
 ```powershell
 $env:VINTAGE_STORY = 'D:\Vintagestory'

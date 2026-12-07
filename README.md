@@ -4,11 +4,11 @@
 
 TerraVista 是 Vintage Story 的体素地形远景（LOD）模组。在原版视距之外，它按世界坐标读取区块数据，用不同精度的网格绘制远山、海岸和植被。远景半径可以独立调整，碰撞、实体和方块交互仍由游戏按原版视距处理。
 
-**适用游戏** Vintage Story 1.22.7 · **版本** 1.0.0 · **作者** HansJack · **模组 ID** `terravista`
+**适用游戏** Vintage Story 1.22.7 · **版本** 1.0.1 · **作者** HansJack · **模组 ID** `terravista`
 
 ## 安装与使用
 
-1. 发布包名为 `terravista_1.0.0.zip`。发布后可从本仓库的 **Releases** 下载，或按下方步骤从源码构建。将 ZIP 原样放入游戏**数据目录**的 `Mods/`，替换旧版 TerraVista。
+1. 发布包名为 `terravista_1.0.1.zip`。发布后可从本仓库的 **Releases** 下载，或按下方步骤从源码构建。将 ZIP 原样放入游戏**数据目录**的 `Mods/`，替换旧版 TerraVista。
 2. 进入世界后按 **V** 打开“TerraVista 远景设置”。调整渲染半径和预加载距离，点击“应用”保存。快捷键可在游戏的按键设置中修改。
 3. 单人游戏默认由内置服务端提供未探索地形。多人游戏中，客户端和服务端都安装 TerraVista 并开启地形协作后，玩家可加载尚未到访的区域。仅客户端安装时，远景来自游戏已经发给该客户端的区块和本地缓存。
 
@@ -51,7 +51,7 @@ TerraVista 是 Vintage Story 的体素地形远景（LOD）模组。在原版视
 
 ## 构建与贡献
 
-使用 .NET 10 SDK 或更新版本，将 `VINTAGE_STORY` 指向 Vintage Story 1.22.7 的**安装目录**。在仓库根目录运行以下 PowerShell 命令，安装包会生成在 `artifacts/terravista_1.0.0.zip`。
+使用 .NET 10 SDK 或更新版本，将 `VINTAGE_STORY` 指向 Vintage Story 1.22.7 的**安装目录**。在仓库根目录运行以下 PowerShell 命令，安装包会生成在 `artifacts/terravista_1.0.1.zip`。
 
 ```powershell
 $env:VINTAGE_STORY = 'D:\Vintagestory'
