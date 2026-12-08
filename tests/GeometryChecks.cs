@@ -9,6 +9,11 @@ internal static class GeometryChecks
 
     private static void Main(string[] args)
     {
+        if(args is ["--observed-retreat"]) { ObservedRetreatChecks.Run(); return; }
+        if(args is ["--cache-fidelity"]) { CacheFidelityChecks.Run(); return; }
+        if(args is ["--plan-costs"]) { ObservedRetreatChecks.MeasurePlans(); return; }
+        if(args is ["--rectangle-scratch"]) { RectangleScratchChecks.Run(); return; }
+        if(args is ["--native-capture"]) { NativeCaptureChecks.Run(); return; }
         if(args is ["--material-matrix",var output]) { MaterialChecks.Run(output); return; }
         if (args.Length is 3 or 4 && args[0]=="--snapshot-route")
         {
@@ -66,7 +71,11 @@ internal static class GeometryChecks
         CheckLightingGradient();
         CheckUnsupportedGeometry();
         HorizonChecks.Run();
+        NativeCaptureChecks.Run();
         LoadingRegressionChecks.Run();
+        RectangleScratchChecks.Run();
+        ObservedRetreatChecks.Run();
+        CacheFidelityChecks.Run();
         Console.WriteLine("All geometry checks passed.");
     }
 

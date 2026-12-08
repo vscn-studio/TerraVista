@@ -102,6 +102,9 @@ internal sealed class FarSurface
     // shores, ice, cave mouths and sharp changes of the ground elevation.
     internal bool TryProfile(int x,int z,int stride,VoxelModels models,out Cell cell,out int floor,out int size)
     {
+        // Captured full profiles already provide lossless equality groups.
+        // Expanding a representative ray would erase terraces and enlarge trees.
+        if(AllProfilesMeasured) return TryDetail(x,z,out cell,out floor,out size);
         if (stride<2 || patches?[(z&31)/Unit*4+(x&31)/Unit] is not {} patch || patch.Floor<0 && Measured)
             return TryDetail(x,z,out cell,out floor,out size);
         stride=Math.Min(stride,Unit);

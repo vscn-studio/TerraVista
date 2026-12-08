@@ -22,6 +22,11 @@ internal sealed class RenderCosts : IDisposable
     private static RenderCosts? current;
     private readonly int depthArgument=-1;
     private readonly List<(string Phase,string Method,double Ms,int Thread)> slowWork=[];
+    private readonly System.Reflection.FieldInfo? captureAccess,batchBudget;
+    private readonly System.Reflection.PropertyInfo? captureStage,captureStageMs,batchReserved;
+    private readonly List<(string Phase,int Frame,int Records,long Reserved,long Budget)> reserveFailures=[];
+    private long reserveCalls,reserveFailed,reservedPeak,budgetSeen;
+    private int largestReservation;
     private sealed record DrawSample(int A,int B,long Start,string Phase,string Pass,int Frame);
     public RenderCosts(ICoreClientAPI api,string directory,Func<string> phase)
     {
@@ -35,11 +40,23 @@ internal sealed class RenderCosts : IDisposable
         if(batch!=null)
         {
             current=this;
+            batchBudget=AccessTools.Field(batch,"budget"); batchReserved=AccessTools.Property(batch,"ReservedBytes");
+            profiler.Patch(AccessTools.Method(batch,"Reserve"),postfix:new HarmonyMethod(typeof(RenderCosts),nameof(ReserveFinished)));
             var draw=AccessTools.Method(batch,"Draw");
             depthArgument=Array.FindIndex(draw.GetParameters(),p=>p.Name=="horizonDepth");
             profiler.Patch(draw,
                 prefix:new HarmonyMethod(typeof(RenderCosts),nameof(BeginDraw)),
                 postfix:new HarmonyMethod(typeof(RenderCosts),nameof(EndDraw)));
+        }
+        var client=AccessTools.TypeByName("TerraVista.HorizonClient");
+        if(client!=null)
+        {
+            captureAccess=AccessTools.Field(client,"captureAccess");
+            if(captureAccess!=null)
+            {
+                captureStage=AccessTools.Property(captureAccess.FieldType,"LastSlowStage");
+                captureStageMs=AccessTools.Property(captureAccess.FieldType,"LastSlowMilliseconds");
+            }
         }
         foreach(var (typeName,methodName) in new[]{("HorizonRenderer","PrepareTiles"),("HorizonRenderer","RebuildSelection"),
             ("HorizonCoverage","Upload"),("HorizonBatch","Reserve"),("HorizonBatch","SetSelection"),
@@ -53,10 +70,27 @@ internal sealed class RenderCosts : IDisposable
         }
     }
     private static void BeginWork(out long __state)=>__state=Stopwatch.GetTimestamp();
-    private static void EndWork(long __state,System.Reflection.MethodBase __originalMethod)
+    private static void EndWork(object __instance,long __state,System.Reflection.MethodBase __originalMethod)
     {
         double ms=Stopwatch.GetElapsedTime(__state).TotalMilliseconds;
-        if(ms>2 && current is {} p) p.slowWork.Add((p.phase(),__originalMethod.DeclaringType!.Name+"."+__originalMethod.Name,ms,Environment.CurrentManagedThreadId));
+        if(ms<=2 || current is not {} p) return;
+        string method=__originalMethod.DeclaringType!.Name+"."+__originalMethod.Name;
+        p.slowWork.Add((p.phase(),method,ms,Environment.CurrentManagedThreadId));
+        if(method=="HorizonClient.Capture" && p.captureAccess?.GetValue(__instance) is {} access &&
+            p.captureStage?.GetValue(access) is string stage && stage.Length>0 && p.captureStageMs?.GetValue(access) is double stageMs)
+            p.slowWork.Add((p.phase(),method+"/"+stage,stageMs,Environment.CurrentManagedThreadId));
+    }
+    private static void ReserveFinished(object __instance,int __0,object? __result)
+    {
+        if(current is not {} p) return;
+        p.reserveCalls++; p.largestReservation=Math.Max(p.largestReservation,__0);
+        long reserved=(long)(p.batchReserved?.GetValue(__instance)??0L),budget=(long)(p.batchBudget?.GetValue(__instance)??0L);
+        p.reservedPeak=Math.Max(p.reservedPeak,reserved); p.budgetSeen=budget;
+        if(__result==null)
+        {
+            p.reserveFailed++;
+            p.reserveFailures.Add((p.phase(),p.frame,__0,reserved,budget));
+        }
     }
     private static void BeginDraw(bool cull,bool transparent,object[] __args,out DrawSample? __state)
     {
@@ -117,6 +151,10 @@ internal sealed class RenderCosts : IDisposable
         using var work=File.CreateText(Path.Combine(directory,"slow-render-work.csv"));
         work.WriteLine("phase,method,ms,thread");
         foreach(var r in slowWork) work.WriteLine(FormattableString.Invariant($"{r.Phase},{r.Method},{r.Ms:F4},{r.Thread}"));
+        File.WriteAllText(Path.Combine(directory,"gpu-reservations.txt"),FormattableString.Invariant($"calls={reserveCalls} failed={reserveFailed} reserved_peak_bytes={reservedPeak} budget_bytes={budgetSeen} largest_request_records={largestReservation}\n"));
+        using var reservations=File.CreateText(Path.Combine(directory,"gpu-reservation-failures.csv"));
+        reservations.WriteLine("phase,frame,requested_records,reserved_bytes,budget_bytes");
+        foreach(var r in reserveFailures) reservations.WriteLine(FormattableString.Invariant($"{r.Phase},{r.Frame},{r.Records},{r.Reserved},{r.Budget}"));
         while(pending.TryDequeue(out var q)) { GL.DeleteQuery(q.A); GL.DeleteQuery(q.B); }
         if(a!=0) { GL.DeleteQuery(a); GL.DeleteQuery(b); a=b=0; }
     }

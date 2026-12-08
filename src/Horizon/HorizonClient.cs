@@ -38,6 +38,7 @@ internal sealed class HorizonClient : IDisposable
     public event Action<ServerSettingsReply>? ServerSettingsReceived;
     private readonly long tick,captureTick;
     private IEnumerator<SurfaceColumn?>? capture;
+    private NativeCaptureAccess? captureAccess;
     private SurfaceColumn? captured;
     private ColumnPos activeColumn;
     private SurfaceStream? stream;
@@ -112,6 +113,9 @@ internal sealed class HorizonClient : IDisposable
             Path.Combine(GamePaths.Cache,"TerraVista"),api.World.SavegameIdentifier,
             message=>api.Logger.Warning("TerraVista could not migrate its surface cache. Continuing from the previous location ({0}).",message));
         var models=new VoxelModels(api);
+        var worldGate=NativeCaptureAccess.WorldGate(game.WorldMap);
+        captureAccess=worldGate==null ? null : new(message=>api.Logger.Warning(message),worldGate);
+        if(captureAccess==null) api.Logger.Warning("TerraVista client capture paused: the native chunk lookup lock is unavailable.");
         stream = new(path, b.MapSizeX, b.MapSizeZ, api.Logger,models,WorldSurvey.VisibleBlocks(api.World.Blocks));
         renderer = new(api, stream, config.HorizonDistanceBlocks,models,config.TextureOptimization);
         renderer.SetTaau(config.TaauEnabled);
@@ -417,11 +421,18 @@ internal sealed class HorizonClient : IDisposable
 
     private void Capture(float dt)
     {
-        if (disposed || stream==null || api.World.Player?.Entity?.Pos.Dimension!=0) return;
+        if (disposed || stream==null || captureAccess==null || api.World.Player?.Entity?.Pos.Dimension!=0) return;
         var b=api.World.BlockAccessor;
         long start=Stopwatch.GetTimestamp();
+        captureAccess.BeginTick();
+        try
+        {
         do
         {
+            captureAccess.Stage("capture-queue");
+            lock(captures)
+                if(capture!=null && captures.Invalidated)
+                { capture.Dispose(); capture=null; captured=null; captures.Complete(); }
             if (capture==null && captured==null)
             {
                 ColumnPos key;
@@ -431,15 +442,16 @@ internal sealed class HorizonClient : IDisposable
                     activeColumn=key;
                 }
                 capture=SurfaceCapture.ReadSteps(b.MapSizeY,api.World.Blocks,key,b.GetMapChunk(key.X,key.Z),
-                    y=>b.GetChunk(key.X,y,key.Z),SurfaceSource.Observed,api).GetEnumerator();
+                    y=>b.GetChunk(key.X,y,key.Z),SurfaceSource.Observed,api,access:captureAccess).GetEnumerator();
             }
             if (capture!=null)
             {
-                bool advanced=capture.MoveNext();
+                if(!captureAccess.TryAdvance(capture,out bool advanced)) break;
                 captured=advanced ? capture.Current : null;
-                if (advanced && captured==null) continue;
+                if (advanced && captured==null) { if(captureAccess.Waiting) break; continue; }
                 capture.Dispose(); capture=null;
             }
+            captureAccess.Stage("publish");
             lock(captures)
             {
                 // An invalidation is independent of queue capacity and remains
@@ -453,6 +465,7 @@ internal sealed class HorizonClient : IDisposable
                 captures.Complete(); captured=null; observed++;
             }
             var patch=SurfaceClimate.Origin(activeColumn);
+            captureAccess.Stage("climate-sample");
             if (!observedClimate.Contains(patch) &&
                 SurfaceClimate.Sample(patch,b.RegionSize,(x,z)=>b.GetMapRegion(x,z)?.ClimateMap) is {} climate)
             {
@@ -460,6 +473,8 @@ internal sealed class HorizonClient : IDisposable
                 observedClimate.Add(patch);
             }
         } while (Stopwatch.GetElapsedTime(start).TotalMilliseconds<0.8);
+        }
+        finally { captureAccess.Stage(null); }
     }
 
     public string SetOverview(bool enabled)
@@ -519,6 +534,7 @@ internal sealed class HorizonClient : IDisposable
     private void Close()
     {
         capture?.Dispose(); capture=null; captured=null;
+        captureAccess?.Dispose(); captureAccess=null;
         renderer?.Dispose(); renderer = null;
         stream?.Dispose(); stream = null;
         lock (captures) captures.Clear();

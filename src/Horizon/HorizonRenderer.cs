@@ -9,20 +9,21 @@ namespace TerraVista;
 internal sealed class HorizonRenderer : IRenderer
 {
     private sealed record GpuTile(MeshRef? Ref, HorizonBatch.Slot? Slot, int MinY, int MaxY, ColumnPos Witness, int Y, bool Volume,int Bytes,bool Lightweight,bool Water,bool Transparent,int OpaqueIndices,int TransparentIndices,byte[]? SampleSteps);
-    private sealed record MeshUpload(TileGeometry Mesh,HorizonBatch.Slot Slot,int Written);
+    private sealed record MeshUpload(TileGeometry Mesh,HorizonBatch.Slot Slot,int Written,bool Retried=false);
     private MeshUpload? pendingUpload;
+    private readonly MeshRetry uploadRetry=new();
     private readonly ICoreClientAPI api;
     private readonly SurfaceStream stream;
     private readonly Dictionary<HorizonTile, GpuTile> uploaded = [];
     // A null mask is a fully sampled tile, including intentional air.
     private readonly Dictionary<HorizonTile, byte[]?> ready = [];
     private readonly Dictionary<HorizonTile,int[]> versions = [];
+    private readonly Dictionary<HorizonTile,byte[]> samples = [];
     private readonly float[] viewProjection = new float[16], horizonProjection=new float[16];
     private readonly Vec3f origin = new();
     private readonly Vec3f eyeOffset=new();
     // The platform's multi-draw API reads one pointer-sized byte offset.
     private readonly int[] indexOffset=new int[IntPtr.Size/sizeof(int)],indexCount=new int[1];
-    private readonly List<HorizonTile> drop = [];
     private IShaderProgram? shader;
     private IShaderProgram? depthShader,transparentShader;
     private IShaderProgram? modelDepthShader,modelColorShader;
@@ -40,6 +41,7 @@ internal sealed class HorizonRenderer : IRenderer
     private bool hasTransparent;
     private readonly HashSet<ColumnPos> changedRegions=[];
     private readonly HashSet<HorizonTile> waitingForSpace=[];
+    private readonly SpaceRetryQueue spaceRetries=new();
     private bool spaceFreed;
     private long tileBytes;
     private long ReservedBytes=>batch?.ReservedBytes??tileBytes;
@@ -187,6 +189,9 @@ internal sealed class HorizonRenderer : IRenderer
     {
         var r=api.Render;
         long start = Stopwatch.GetTimestamp();
+        uploadRetry.CancelObsolete(view);
+        waitingForSpace.RemoveWhere(t=>!view.Resident.Contains(t));
+        bool retryProgress=false;
         bool resolved=false;
         for (int i=0;i<12 && models.ResolveNext(out bool published);i++)
         {
@@ -198,9 +203,14 @@ internal sealed class HorizonRenderer : IRenderer
         for (int n=0;n<3 && remainingRecords>0;n++)
         {
             var transfer=pendingUpload;
+            bool retried=transfer?.Retried??false;
             TileGeometry g;
             if (transfer!=null) g=transfer.Mesh;
-            else if (!stream.TryGetMesh(out g)) break;
+            else
+            {
+                retried=uploadRetry.TryTake(Environment.TickCount64,out g);
+                if(!retried && !stream.TryGetMesh(out g)) break;
+            }
             try
             {
                 var t = g.Tile;
@@ -210,7 +220,11 @@ internal sealed class HorizonRenderer : IRenderer
                     continue;
                 }
                 uploaded.TryGetValue(t, out var old);
-                if (old is {Lightweight:false} && g.Lightweight && g.Survey && view.Refines(t))
+                // Source labels do not describe completion: an exact survey
+                // can fill previously missing columns in a former detail slot.
+                // Per-column quality/fidelity protects the existing complete
+                // model faces while admitting complete cached replacements.
+                if (old!=null && !HorizonOwnership.CanPublish(view,g,ready[t],versions.GetValueOrDefault(t),old.SampleSteps))
                 {
                     if (transfer!=null)
                     {
@@ -218,11 +232,9 @@ internal sealed class HorizonRenderer : IRenderer
                         pendingUpload=null;
                         spaceFreed=true;
                     }
+                    if(t!=uploadRetry.Mesh?.Tile) waitingForSpace.Remove(t);
                     continue;
                 }
-                if (g.Survey && transfer==null && old!=null && view.Refines(t) && ready[t]?.Contains((byte)2)==true) continue;
-                if (transfer==null && old!=null && !HorizonOwnership.CanReplace(ready[t],versions.GetValueOrDefault(t),
-                    g.ColumnCoverage,g.Revisions,g.SurfaceTriangles>0,allowCoarser:!view.Refines(t))) continue;
                 if (g.SurfaceTriangles > 0)
                 {
                     var packed=g.Packed;
@@ -243,9 +255,11 @@ internal sealed class HorizonRenderer : IRenderer
                     if (batch!=null ? slot==null : tileBytes-(old?.Bytes??0)+bytes>geometryBudget)
                     {
                         stream.Reduce(t);
-                        if (g.Lightweight) waitingForSpace.Add(t);
-                        foreach (var other in uploaded.Where(e=>!e.Value.Lightweight && e.Value.Bytes>32768)
-                            .OrderByDescending(e=>e.Value.Bytes).Take(4)) stream.Reduce(other.Key);
+                        if(waitingForSpace.Add(t)) coverageChanged=true;
+                        bool fillsGap=old==null;
+                        if(!fillsGap && ready[t] is {} oldMask && g.ColumnCoverage is {} nextMask)
+                            for(int i=0;i<oldMask.Length;i++) fillsGap|=oldMask[i]==0 && nextMask[i]>0;
+                        uploadRetry.Keep(g,view,fillsGap,Environment.TickCount64);
                         continue;
                     }
                     if (packed!=null)
@@ -256,7 +270,7 @@ internal sealed class HorizonRenderer : IRenderer
                         remainingRecords-=count;
                         if (first+count<packed.Records)
                         {
-                            pendingUpload=new(g,slot,first+count);
+                            pendingUpload=new(g,slot,first+count,retried);
                             break;
                         }
                         HorizonBatch.Publish(slot,packed);
@@ -281,17 +295,20 @@ internal sealed class HorizonRenderer : IRenderer
                     if (old!=null) spaceFreed=true;
                 }
                 waitingForSpace.Remove(t);
+                retryProgress|=retried || uploadRetry.Mesh?.Tile==t;
+                uploadRetry.Published(view,g);
                 old?.Ref?.Dispose(); tileBytes-=old?.Bytes??0;
                 coverageChanged = true;
                 changedRegions.Add(HorizonOwnership.Region(t));
                 ready[t] = g.ColumnCoverage;
+                if(g.SampleSteps!=null) samples[t]=g.SampleSteps; else samples.Remove(t);
                 coverage.SetHeights(t,g.ColumnHeights);
                 if (g.Revisions!=null) versions[t]=g.Revisions; else versions.Remove(t);
                 if (Stopwatch.GetElapsedTime(start).TotalMilliseconds >= budgetMs) break;
             }
             finally
             {
-                if (!ReferenceEquals(pendingUpload?.Mesh,g)) g.Packed?.Dispose();
+                if (!ReferenceEquals(pendingUpload?.Mesh,g) && !uploadRetry.Holds(g)) g.Packed?.Dispose();
             }
         }
         bool climateChanged=false;
@@ -307,11 +324,13 @@ internal sealed class HorizonRenderer : IRenderer
         }
         else if (climateChanged) coverage.Upload(ownership,changedRegions);
         previousView = view;
-        if (spaceFreed && waitingForSpace.Count>0)
+        if ((spaceFreed || retryProgress) && waitingForSpace.Count>0)
         {
-            foreach (var t in waitingForSpace) if (view.Resident.Contains(t)) stream.Retry(t);
-            waitingForSpace.Clear();
+            uploadRetry.Nudge();
+            spaceRetries.Reclaimed(view,waitingForSpace);
         }
+        for(int retries=0;retries<4 && spaceRetries.TryTake(view,waitingForSpace,uploadRetry.Mesh?.Tile,pendingUpload?.Mesh.Tile,out var tile);retries++)
+            stream.Retry(tile);
         spaceFreed=false;
         materials.Prepare(budgetMs>0.3 && Stopwatch.GetElapsedTime(start).TotalMilliseconds<budgetMs);
     }
@@ -532,20 +551,8 @@ internal sealed class HorizonRenderer : IRenderer
 
     private void RebuildSelection(HorizonView view)
     {
-        if (!view.Overview)
-        {
-            drop.Clear();
-            foreach (var (t,mask) in ready)
-            {
-                var parent=view.SurveyTile(ColumnPos.At(t.X,t.Z));
-                if (t.Size>=parent.Size || view.Refines(t) ||
-                    previousView?.Selected==view.Selected && !changedRegions.Contains(HorizonOwnership.Region(t))) continue;
-                if (uploaded.ContainsKey(parent) && ready.TryGetValue(parent,out var broad) && broad!=null &&
-                    HorizonOwnership.CanHandOff(t,mask,versions.GetValueOrDefault(t),broad,versions.GetValueOrDefault(parent))) drop.Add(t);
-            }
-            foreach (var t in drop) { changedRegions.Add(HorizonOwnership.Region(t)); Release(t); }
-        }
-        var changed=ownership.Select(view,ready,versions,changedRegions);
+        var changed=ownership.SelectRenderable(view,ready,versions,samples,uploaded.ContainsKey,changedRegions,
+            previousView?.Selected!=view.Selected,waitingForSpace.Count>0,Release);
         drawList.Clear();
         foreach (var tile in ownership.Owners)
             if (uploaded.ContainsKey(tile)) drawList.Add(tile);
@@ -553,18 +560,14 @@ internal sealed class HorizonRenderer : IRenderer
         // fallback path, allowing early depth testing to suppress overdraw.
         drawList.Sort((a,b)=>a.DistanceSquared(view.CenterX,view.CenterZ).CompareTo(b.DistanceSquared(view.CenterX,view.CenterZ)));
         hasTransparent=drawList.Any(t=>uploaded[t].Transparent);
-        drop.Clear();
-        foreach (var t in ready.Keys)
-            if (!ownership.Owners.Contains(t) && (!view.Resident.Contains(t) ||
-                waitingForSpace.Count>0 && !view.Selected.Contains(t) &&
-                t!=view.SurveyTile(ColumnPos.At(t.X,t.Z)))) drop.Add(t);
-        foreach (var t in drop) Release(t);
         void Release(HorizonTile t)
         {
             ready.Remove(t);
             coverage.SetHeights(t,null);
             versions.Remove(t);
+            samples.Remove(t);
             if (!uploaded.Remove(t,out var g)) return;
+            stream.Evicted(t);
             spaceFreed=true;
             tileBytes-=g.Bytes;
             g.Ref?.Dispose();
@@ -641,6 +644,7 @@ internal sealed class HorizonRenderer : IRenderer
         foreach (var mesh in uploaded.Values) mesh.Ref?.Dispose();
         pendingUpload?.Mesh.Packed?.Dispose();
         pendingUpload=null;
+        uploadRetry.Dispose();
         uploaded.Clear(); batch?.Dispose(); nativeSections.Dispose(); coverage.Dispose(); depth.Dispose(); models.UseSprite=null; materials.Dispose(); shader?.Dispose();
         depthShader?.Dispose(); transparentShader?.Dispose();
         modelDepthShader?.Dispose(); modelColorShader?.Dispose();

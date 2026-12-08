@@ -13,9 +13,13 @@ internal sealed class SurveyVoxels
     internal const int MaxPayload = 8 * 1024 * 1024;
     public readonly int Step, Floor, MinY, MaxY;
     public readonly bool MeasuredHeights;
+    // Coarse profiles certify the sampled heights, not every block in the
+    // footprint. Only measured unit profiles preserve complete spatial shape.
+    public bool ExactShape=>Step==1 && Floor>=0 && MeasuredHeights;
     private readonly record struct RayRange(int First, int Count);
     private readonly RayRange[] rays;
     private readonly Run[] intervals;
+    private byte[]? footprints;
     [ThreadStatic] private static ArrayBufferWriter<Run>? work;
     public int RayCount => rays.Length;
     public ReadOnlySpan<Run> Ray(int index) => intervals.AsSpan(rays[index].First, rays[index].Count);
@@ -38,7 +42,40 @@ internal sealed class SurveyVoxels
         }
         MinY=low==int.MaxValue ? floor : low;
         MaxY=high==int.MinValue ? floor : high;
-        ResidentBytes=104L+rays.Length*8L+intervals.Length*8L;
+        // Reserve the lazy equality-group table as part of the cache budget.
+        ResidentBytes=136L+rays.Length*9L+intervals.Length*8L;
+    }
+
+    public int Footprint(int x,int z)
+    {
+        var sizes=footprints;
+        if(sizes==null)
+        {
+            int n=32/Step;
+            sizes=new byte[rays.Length];
+            Array.Fill(sizes,(byte)Step);
+            for(int size=Step*2;size<=32;size*=2)
+            {
+                int half=size/2, cells=size/Step, h=half/Step;
+                for(int rz=0;rz<n;rz+=cells)
+                for(int rx=0;rx<n;rx+=cells)
+                {
+                    int first=rz*n+rx;
+                    bool same=true;
+                    for(int dz=0;dz<=h && same;dz+=h)
+                    for(int dx=0;dx<=h;dx+=h)
+                    {
+                        int at=(rz+dz)*n+rx+dx;
+                        if(sizes[at]<half || rays[at]!=rays[first] && !Ray(at).SequenceEqual(Ray(first)))
+                        { same=false; break; }
+                    }
+                    if(same)
+                        for(int dz=0;dz<cells;dz++) Array.Fill(sizes,(byte)size,(rz+dz)*n+rx,cells);
+                }
+            }
+            footprints=sizes;
+        }
+        return sizes[((z&31)/Step)*(32/Step)+(x&31)/Step];
     }
 
     private static ArrayBufferWriter<Run> Buffer()

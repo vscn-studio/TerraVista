@@ -7,8 +7,26 @@ namespace TerraVista;
 internal readonly record struct ViewRequest(int X, int Z, int Radius, int Native, int Heading, bool Assist, int ServerLimit,
     float FineModelDistance,int Altitude,bool Overview,int Pitch,int HeightAboveGround,int Preload,float FarModelDistance,int ProjectionScale,bool SurveyAssistance,int CameraHeight,bool FullWorldLoad);
 
+internal readonly record struct SurveyMeshQuality(double Scale,int MinY,int MaxY,bool Exact,bool ModelDetail,bool MixedModelDetail=false);
+
 internal sealed class SurfaceStream : IDisposable
 {
+    internal static bool NeedsSurveyQualityUpdate(HorizonView view,HorizonTile tile,SurveyMeshQuality previous)
+    {
+        var current=SurveyQuality(view,tile,previous.MinY,previous.MaxY,previous.Exact);
+        if(previous.Exact) return previous.MixedModelDetail || current.MixedModelDetail || current.ModelDetail!=previous.ModelDetail;
+        return current.Scale>previous.Scale*1.25 || current.Scale<previous.Scale/1.5;
+    }
+    internal static SurveyMeshQuality SurveyQuality(HorizonView view,HorizonTile tile,int minY,int maxY,bool exact)
+    {
+        double scale=view.ProjectedPixels(1,view.SurfaceDistance(tile.X,tile.Z,tile.Size,minY,maxY));
+        double dx=Math.Max(Math.Abs((double)tile.X-view.CenterX),Math.Abs((double)tile.X+tile.Size-view.CenterX));
+        double dz=Math.Max(Math.Abs((double)tile.Z-view.CenterZ),Math.Abs((double)tile.Z+tile.Size-view.CenterZ));
+        double dy=view.CameraHeight==int.MinValue ? view.Altitude :
+            Math.Max(Math.Abs((double)minY-view.CameraHeight),Math.Abs((double)maxY-view.CameraHeight));
+        bool mixed=scale>=2 && view.ProjectedPixels(1,Math.Sqrt(dx*dx+dy*dy+dz*dz))<2;
+        return new(scale,minY,maxY,exact,scale>=2,mixed);
+    }
     private readonly ILogger log;
     private readonly int mapX, mapZ;
     private readonly string path;
@@ -28,9 +46,10 @@ internal sealed class SurfaceStream : IDisposable
     public long CacheBytes=>Interlocked.Read(ref cacheBytes);
     private readonly Queue<ColumnPos> order = [];
     private readonly ConcurrentQueue<TileGeometry> meshes = new();
-    private readonly ConcurrentQueue<HorizonTile> reduce=new(),retry=new();
+    private readonly ConcurrentQueue<HorizonTile> reduce=new(),retry=new(),evicted=new();
     public void Reduce(HorizonTile tile) { reduce.Enqueue(tile); wake.Set(); }
     public void Retry(HorizonTile tile) { retry.Enqueue(tile); wake.Set(); }
+    public void Evicted(HorizonTile tile) { evicted.Enqueue(tile); wake.Set(); }
     private readonly record struct ColumnRequest(ColumnPos Pos,double Priority);
     private readonly ConcurrentQueue<ColumnRequest> requests = new();
     private readonly ConcurrentQueue<ColumnPos> patchRequests=new();
@@ -144,17 +163,32 @@ internal sealed class SurfaceStream : IDisposable
     {
         MeshData? buildBuffer=null;
         var dirty = new HashSet<HorizonTile>();
-        var surveyDirty=new HashSet<HorizonTile>();
-        var surveyQueue=new PriorityQueue<HorizonTile,double>();
-        var surveyUpdates=new PriorityQueue<HorizonTile,double>();
+        var surveyDirty=new Dictionary<HorizonTile,(long Ticket,bool Coverage)>();
+        var surveyQueue=new PriorityQueue<(HorizonTile Tile,long Ticket),double>();
+        var surveyUpdates=new PriorityQueue<(HorizonTile Tile,long Ticket),double>();
         var surveyDrawn=new HashSet<HorizonTile>();
+        var surveyCoverage=new Dictionary<HorizonTile,byte[]?>();
+        long surveyTicket=0;
         var changedColumns=new HashSet<ColumnPos>();
         bool surveyUpdateTurn=false;
-        var surveyQuality=new Dictionary<HorizonTile,(double Scale,int MinY,int MaxY)>();
-        void QueueSurvey(HorizonTile t)
+        var surveyQuality=new Dictionary<HorizonTile,SurveyMeshQuality>();
+        void QueueSurvey(HorizonTile t,ColumnPos? arriving=null)
         {
-            if (view is {SurveyAssistance:true} && view.Resident.Contains(t) && surveyDirty.Add(t))
-                (surveyDrawn.Contains(t) ? surveyUpdates : surveyQueue).Enqueue(t,view.Priority(t.X+t.Size/2,t.Z+t.Size/2));
+            if(view is not {SurveyRendering:true} || !view.Resident.Contains(t)) return;
+            bool coverage=!surveyDrawn.Contains(t);
+            if(!coverage && arriving is {} p && surveyCoverage.TryGetValue(t,out var mask) && mask!=null)
+            {
+                int x=p.X-(t.X>>5),z=p.Z-(t.Z>>5),span=t.Size>>5;
+                coverage=(uint)x<span && (uint)z<span && mask[z*span+x]==0;
+            }
+            if(surveyDirty.TryGetValue(t,out var pending) && (pending.Coverage || !coverage)) return;
+            // New data in an undrawn column is first coverage, even when a
+            // neighbouring column of the same tile already has a GPU mesh.
+            // Promotion leaves an obsolete update entry; its ticket must not
+            // consume a later invalidation when it reaches the queue head.
+            long ticket=++surveyTicket;
+            surveyDirty[t]=(ticket,coverage);
+            (coverage ? surveyQueue : surveyUpdates).Enqueue((t,ticket),view.Priority(t.X+t.Size/2,t.Z+t.Size/2));
         }
         var built = new HashSet<HorizonTile>();
         var reduced=new HashSet<HorizonTile>();
@@ -201,7 +235,7 @@ internal sealed class SurfaceStream : IDisposable
                 var t=new HorizonTile(x & -size,z & -size,size);
                 if (!view.Overview || view.FullWorldLoad)
                 {
-                    QueueSurvey(view.SurveyTile(new(cx,cz)));
+                    QueueSurvey(view.SurveyTile(new(cx,cz)),key);
                     if (size==WorldSurvey.Size || !view.Refines(t)) return;
                 }
                 dirty.Add(t);
@@ -260,6 +294,15 @@ internal sealed class SurfaceStream : IDisposable
         long nextPass=0,lastExpiry=0,nextRefinement=0;
         while (true)
         {
+            // Release only GPU completion state. Cached source data remains;
+            // process this before planning so a newly required parent rebuilds.
+            // Do not immediately refill an unused duplicate under pressure.
+            while(evicted.TryDequeue(out var retired))
+            {
+                built.Remove(retired); dirty.Remove(retired); queued.Remove(retired);
+                surveyDirty.Remove(retired); surveyDrawn.Remove(retired);
+                surveyCoverage.Remove(retired); surveyQuality.Remove(retired);
+            }
             ViewRequest? next;
             lock (gate) { next = nextView; nextView = null; }
             if (!closing && next is {} v)
@@ -297,14 +340,16 @@ internal sealed class SurfaceStream : IDisposable
                 {
                     surveyQueue.Clear();
                     surveyUpdates.Clear();
-                    foreach (var tile in surveyDirty)
-                        (surveyDrawn.Contains(tile) ? surveyUpdates : surveyQueue)
-                            .Enqueue(tile,plan.Priority(tile.X+tile.Size/2,tile.Z+tile.Size/2));
+                    foreach (var (tile,pending) in surveyDirty)
+                        (pending.Coverage ? surveyQueue : surveyUpdates)
+                            .Enqueue((tile,pending.Ticket),plan.Priority(tile.X+tile.Size/2,tile.Z+tile.Size/2));
                 }
                 if (!sameLayout || previous!.ProjectionScale!=plan.ProjectionScale || previous.CameraHeight!=plan.CameraHeight ||
                     previous.CenterX!=plan.CenterX || previous.CenterZ!=plan.CenterZ)
                 {
                     surveyDrawn.IntersectWith(plan.Resident);
+                    foreach(var tile in surveyCoverage.Keys)
+                        if(!plan.Resident.Contains(tile)) surveyCoverage.Remove(tile);
                     foreach (var page in surveyQuality.Keys)
                         if (!plan.Resident.Contains(page)) surveyQuality.Remove(page);
                     foreach (var page in plan.SurveyTiles)
@@ -312,16 +357,14 @@ internal sealed class SurfaceStream : IDisposable
                         bool qualityChanged=false;
                         if (surveyQuality.TryGetValue(page,out var quality))
                         {
-                            double scale=plan.ProjectedPixels(1,plan.SurfaceDistance(page.X,page.Z,page.Size,quality.MinY,quality.MaxY));
-                            // Compare against the built mesh so small movements
-                            // accumulate. A wider coarsening band avoids oscillation.
-                            qualityChanged=scale>quality.Scale*1.25 || scale<quality.Scale/1.5;
+                            qualityChanged=NeedsSurveyQualityUpdate(plan,page,quality);
                         }
                         // Resident includes every ancestor even when it has never
                         // been meshed. A newly selected parent needs a build when
                         // retreating, just as a newly selected child does on approach.
-                        if (previous==null || previous.Overview || !previous.SurveySelected.Contains(page) || qualityChanged ||
-                            surveyDrawn.Contains(page) && (previous.SurveyStride(page)!=plan.SurveyStride(page) ||
+                        if (previous==null || previous.Overview || !previous.SurveySelected.Contains(page) ||
+                            !surveyDrawn.Contains(page) && !plan.Refines(page) || qualityChanged ||
+                            !quality.Exact && surveyDrawn.Contains(page) && (previous.SurveyStride(page)!=plan.SurveyStride(page) ||
                                 previous.SurveyResolution(page)!=plan.SurveyResolution(page))) QueueSurvey(page);
                     }
                 }
@@ -346,7 +389,7 @@ internal sealed class SurfaceStream : IDisposable
                     foreach (var p in changedColumns)
                     {
                         var t=view.SurveyTile(p);
-                        QueueSurvey(t);
+                        QueueSurvey(t,p);
                         foreach (var (dx,dz) in SurveyNeighbours)
                         {
                             var other=view.SurveyTile(new(p.X+dx,p.Z+dz));
@@ -418,7 +461,7 @@ internal sealed class SurfaceStream : IDisposable
 
             long now = Environment.TickCount64;
             while (retry.TryDequeue(out var again))
-                if (view is {SurveyAssistance:true} && again==view.SurveyTile(ColumnPos.At(again.X,again.Z))) QueueSurvey(again);
+                if (view is {SurveyRendering:true} && again==view.SurveyTile(ColumnPos.At(again.X,again.Z))) QueueSurvey(again);
                 else if (view?.Selected.Contains(again)==true && view.Refines(again)) dirty.Add(again);
             while (reduce.TryDequeue(out var smaller))
                 if (view?.Selected.Contains(smaller)==true && smaller!=view.SurveyTile(ColumnPos.At(smaller.X,smaller.Z)) && view.Refines(smaller) && reduced.Add(smaller))
@@ -516,14 +559,16 @@ internal sealed class SurfaceStream : IDisposable
             {
                 bool canRefine=!UnderFramePressure || now>=nextRefinement;
                 var nextQueue=canRefine && (surveyUpdateTurn && surveyUpdates.Count>0 || surveyQueue.Count==0) ? surveyUpdates : surveyQueue;
-                if (!nextQueue.TryDequeue(out var pageTile,out _)) break;
+                if (!nextQueue.TryDequeue(out var scheduledSurvey,out _)) break;
                 surveyUpdateTurn=nextQueue==surveyQueue;
+                var pageTile=scheduledSurvey.Tile;
+                if(!surveyDirty.TryGetValue(pageTile,out var pending) || pending.Ticket!=scheduledSurvey.Ticket) continue;
                 surveyDirty.Remove(pageTile);
-                if (view is not {SurveyAssistance:true} || !view.Resident.Contains(pageTile) || view.SurveyTile(ColumnPos.At(pageTile.X,pageTile.Z))!=pageTile) continue;
+                if (view is not {SurveyRendering:true} || !view.Resident.Contains(pageTile) || view.SurveyTile(ColumnPos.At(pageTile.X,pageTile.Z))!=pageTile) continue;
                 if (!store.Survey.HasPage(WorldSurvey.Tile(ColumnPos.At(pageTile.X,pageTile.Z))) && !surveyDrawn.Contains(pageTile)) continue;
                 // Share the refinement allowance with detailed meshes while the
                 // render thread is under pressure. First coverage still proceeds.
-                if (surveyDrawn.Contains(pageTile)) nextRefinement=now+50;
+                if (!pending.Coverage) nextRefinement=now+50;
                 bool pack=PackGpuMeshes;
                 var buffer=pack ? buildBuffer??=new MeshData(128,192,withUv:true,withRgba:true,withFlags:true) : null;
                 var mesh=SurveyMesher.Build(store.Survey,pageTile,mapX,mapZ,models,pack,view.SurveyStride(pageTile),view.SurveyResolution(pageTile),view,buffer);
@@ -531,11 +576,14 @@ internal sealed class SurfaceStream : IDisposable
                 if (mesh.SurfaceTriangles>0)
                 {
                     surveyDrawn.Add(pageTile);
-                    surveyQuality[pageTile]=(view.ProjectedPixels(1,view.SurfaceDistance(pageTile.X,pageTile.Z,pageTile.Size,mesh.MinY,mesh.MaxY)),mesh.MinY,mesh.MaxY);
+                    surveyCoverage[pageTile]=mesh.ColumnCoverage;
+                    bool exact=mesh.SampleSteps!=null && mesh.SampleSteps.All(s=>s is 0 or 1);
+                    surveyQuality[pageTile]=SurveyQuality(view,pageTile,mesh.MinY,mesh.MaxY,exact);
                     if (!pack) mesh=mesh with {DrawData=TileDrawData.Prepare(mesh.Mesh,models)};
                 }
                 else
                 {
+                    surveyCoverage.Remove(pageTile);
                     surveyQuality.Remove(pageTile);
                     if (!surveyDrawn.Remove(pageTile)) continue;
                 }

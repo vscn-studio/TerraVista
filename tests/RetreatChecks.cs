@@ -51,7 +51,9 @@ internal static class RetreatChecks
         }
         finally { root.Delete(true); }
         Check(!HorizonOwnership.CanReplace([2],[7],[1],[7],true) &&
-            HorizonOwnership.CanReplace([2],[7],[1],[7],true,allowCoarser:true) &&
+            !HorizonOwnership.CanReplace([2],[7],[1],[7],true,allowCoarser:true) &&
+            HorizonOwnership.CanReplace([2],[7],[2],[7],true,allowCoarser:true) &&
+            HorizonOwnership.CanReplace([2],[7],[1],[8],true,allowCoarser:true) &&
             !HorizonOwnership.CanReplace([2],[7],[1],[6],true,allowCoarser:true) &&
             !HorizonOwnership.CanReplace([2],[7],[1],[7],false,allowCoarser:true),
             "coarsening accepted missing/stale geometry or blocked a complete distant replacement");

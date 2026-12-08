@@ -1,5 +1,43 @@
 # TerraVista changes / 更新日志
 
+## 1.0.0-rc.1 · 2026-12-09 · Preserve measured shapes while retreating
+
+### 中文
+
+- 修复远离时从精细数据选取单条纵向采样并扩成宽柱的问题。优先使用已有最高精度轮廓，只合并完全一致的纵向占用和共面面片；保留台阶、悬空结构、细小凸起以及树叶、冰的原版模型位置，不把已知模型扩成大方块。
+- 新采集的完整地形按逐方块精度写入远景缓存。旧缓存若已有完整数据，会首次转换并保存精细远景记录，避免反复解码、转换；无需清空 `.TerraVista`。只有粗采样的旧数据无法凭空恢复原始细节。
+- 本地远景网格生成与服务端协作开关分离，修复未启用服务端协作时，新采集地形离开近处细化范围就缺少远景网格的路径。补齐完整体素网格的精度标记；替换和释放同时检查版本、覆盖及实际精度，保留可用旧网格，并阻止同版本旧缓存恢复已删除的地形。
+- 将单个远景网格任务限制在 256×256 范围，近处继续使用较小任务。精确轮廓缓存相同区域的合并结果；当距离变化不影响原版模型细节档位时复用现有几何，减少重复重建，跨档位的区域继续更新。
+- 已显示部分地形的网格收到空白列数据时，进入首次覆盖队列，不再与画质升级一起等待节流。逐列区分完整模型与待烘焙模型，完整缓存可以补齐旧网格的缺口，未齐全的替换继续保留旧网格。
+- GPU 空间暂时不足时保留一份已完成 CPU 网格并退避重试，允许其他较小网格继续上传；回收不参与显示的重复网格，并分帧恢复等待队列。正在显示的旧网格保留到替换上传完成，回收后清除后台完成标记以支持后续重新调入，不提高显存预算。
+- 矩形材质映射表使用有容量上限的线程工作缓冲，支持嵌套构建并清理旧属性。相同几何的分配微基准从 8,351,872 降至 94,848 字节（约 98.9%）；这不是整体内存或帧率提升比例，不修改全局 GC 设置。
+- 客户端采集改为非阻塞获取原版全局区块索引、方块、光照及压缩锁；繁忙时保留请求并退让，解包交给最多一个后台任务。每次采集切片结束即释放索引锁，颜色读取已烘焙图集，避免颜色回调再次查询或解包区块。深层补读也使用分段私有快照；关闭世界不等待解包任务。
+- 增加真实后台采集—远离 2304 格—返回回归，以及冷缓存、精细数据持久化、覆盖交接和近远形状一致性检查。飞行测试改为持续朝向刚探索的地形，使用实际 GPU 深度核对远处表面；零目标或没有足够远处样本不能通过。
+
+验证：完整 CPU 回归、Release 零警告/错误、无 OpenTK.Graphics 的专服类型发现通过。最终包 SHA256：`F0CF17BCE4F98D8BCE031558865DC9CFF16A907529519F24E56AF76D99D58E6D`。未导入 Voxy 代码或依赖。
+
+实测环境为 Vintage Story 1.23.0-pre.3 / .NET 10.0.15、RTX 4070 Laptop / i7-12800HX / 16 GB、1080p、双级阴影、TAAU。原版视距 128 的 180 秒飞行约 3,780 格，334 个新采集列，10,117 次 GPU 地形采样中缺面及 CPU 覆盖缺失均为 **0**，其中 4,934 次在 512 格以外。采集最长游戏耗时由前次诊断的 557.733 ms 降为本次 10.584 ms。普通/放大/宽 FOV/返回平均 **237.3 / 151.9 / 98.6 / 105.5 FPS**；宽 FOV 的 P95/P99 仍为 **23.536 / 35.745 ms**，两次长帧 **1474.828 / 1038.190 ms** 主要为 GC 暂停。原版加载墙指标仍有 1.480 秒，**全程稳定 60 FPS 尚未达标**。增加空间分簇的实验在真实路线中降低性能，已撤回。
+
+同包新世界行走 60 秒、原版视距 32：约 138 格、自动跳跃成功 35 次、涉水 0；1,135 次附近面核对缺面为 **0**。平均 **92.2 FPS**，P99 **16.057 ms**；仍有 41 帧超预算，最慢 **1484.809 ms**，其中 **1474.218 ms** 为 GC 暂停。以上是有限路线、单台机器结果，不代表整张地图、GTX 1650 或所有水面及第三方模型。既有远端 survey 删除/撤回语义限制尚未修复；本地更新回归不能证明远端删除正确。
+
+### English
+
+- Stop expanding a single selected vertical ray into a wide pillar when exact terrain is already available. Prefer the finest cached contours and merge only identical occupied profiles and coplanar faces. Preserve terraces, overhangs, small outcrops and original tree/ice model positions.
+- Persist complete new observations at one-block spacing. Promote older complete surface data to reusable exact survey rows on first access, avoiding repeated decoding and conversion. Existing `.TerraVista` caches remain usable; coarse-only data cannot reconstruct discarded detail.
+- Separate local distant-mesh production from server assistance. Locally captured terrain now has a distant rendering path even without server assistance. Mark complete voxel meshes with their measured fidelity; replacement and retirement compare revision, coverage and fidelity, retain usable geometry, and prevent same-revision stale caches from resurrecting withdrawn terrain.
+- Bound distant mesh jobs to 256×256 patches, retaining smaller nearby jobs. Cache equal-profile groups and reuse exact geometry when camera distance does not change model detail; patches crossing detail thresholds still update.
+- Promote newly filled columns in partially displayed tiles to the first-coverage queue instead of throttling them as quality upgrades. Per-column model completion admits complete cached replacements while retaining existing geometry when replacement models are still pending.
+- Retain one completed CPU mesh across temporary GPU allocation failure, retry with backoff and allow smaller uploads to continue. Reclaim duplicate meshes that own no visible coverage and resume waiting requests across frames. Keep visible fallback geometry until replacements finish uploading and invalidate worker completion markers after eviction so later views can restore it, without increasing the GPU budget.
+- Reuse bounded per-thread rectangle material tables with nested-builder isolation and stale-attribute checks. An identical-geometry allocation microbenchmark drops from 8,351,872 to 94,848 bytes (98.9%); this is not an overall memory or FPS improvement percentage. Global GC settings are unchanged.
+- Acquire native world-index, block, light and compression locks without waiting on the client thread. Busy observations retain their retry; at most one background task performs native unpacking. Release the world-index lease after every capture slice and read baked atlas colours rather than callbacks that can look up or unpack live chunks. Deeper reads use sliced private snapshots too, and world shutdown does not join the unpack worker.
+- Add actual background ingestion, 2,304-block retreat/return, cold-cache persistence, ownership handoff and shape invariance checks. The flight probe faces newly explored terrain and checks GPU depth; empty or insufficient distant samples cannot pass.
+
+Validation: full CPU regressions, a Release build with zero warnings/errors, and dedicated-server type discovery without OpenTK.Graphics pass. Final ZIP SHA256: `F0CF17BCE4F98D8BCE031558865DC9CFF16A907529519F24E56AF76D99D58E6D`. No Voxy code or dependency was imported.
+
+Runtime: Vintage Story 1.23.0-pre.3 / .NET 10.0.15, RTX 4070 Laptop / i7-12800HX / 16 GB, 1080p, shadow quality 2 and TAAU. A 180-second collision-enabled flight at native distance 128 covered about 3,780 blocks and 334 new observations. All **10,117 GPU ground samples** had zero missing pixels or CPU ownership gaps, including 4,934 samples beyond 512 blocks. The longest gameplay capture sample fell from 557.733 ms in the preceding diagnostic run to 10.584 ms. Normal/zoom/wide/return phases averaged **237.3 / 151.9 / 98.6 / 105.5 FPS**, but wide FOV p95/p99 remain **23.536 / 35.745 ms**. Two **1474.828 / 1038.190 ms** frames were dominated by GC pauses. Native loading-wall telemetry still totals 1.480 seconds; **stable 60 FPS throughout loading remains unmet**. Extra spatial clustering regressed the real route and was reverted.
+
+A fresh 60-second walk with the same package at native distance 32 covered about 138 blocks, completed 35 automatic jumps and never entered water. All **1,135 nearby face comparisons** had zero missing candidates. Average **92.2 FPS**, **16.057 ms P99**; 41 frames exceeded the budget, with a **1484.809 ms** maximum including **1474.218 ms GC pause**. These finite, single-machine routes do not validate a full map, GTX 1650, all liquids or third-party models. Existing remote-survey deletion/withdrawal limitations remain; local update checks do not establish remote deletion correctness.
+
 ## 1.0.0-rc.1 · 2026-12-09 · Measured boundaries and bounded streaming
 
 ### 中文

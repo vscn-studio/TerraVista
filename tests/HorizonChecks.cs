@@ -66,6 +66,7 @@ internal static class HorizonChecks
         CheckSurveySurface();
         CheckProjectedTerrain();
         CheckProjectedProfiles();
+        ShapeFidelityChecks.Run();
         CheckDistantBlockFaces();
         CheckOffGridDetail();
         CheckExactVolumeFaces();
@@ -648,6 +649,8 @@ internal static class HorizonChecks
         var child=new HorizonTile(32,32,32); var parentMask=new byte[WorldSurvey.Count];
         Require(!HorizonOwnership.CanHandOff(child,null,null,parentMask,null),"missing coarse column evicted detail");
         parentMask[WorldSurvey.Columns+1]=1;
+        Require(!HorizonOwnership.CanHandOff(child,null,null,parentMask,null),"incomplete parent evicted completed detail");
+        parentMask[WorldSurvey.Columns+1]=2;
         Require(HorizonOwnership.CanHandOff(child,null,null,parentMask,null) &&
             !HorizonOwnership.CanHandOff(child,null,[5],parentMask,null),"hand-off discarded a newer edit");
         Require(view.SurveyStride(new(0,0,1024))==8 && view.SurveyStride(new(24576,24576,1024))==128 &&
@@ -791,7 +794,7 @@ internal static class HorizonChecks
                 "reduction cache reused another column or changed the finest source");
             var patch=SurveyMesher.Build(exactStore.Survey,new(0,0,256),2048,2048,models,false,1,1);
             var detail=patch.Mesh;
-            Require(patch.ColumnCoverage!.Length==64 && patch.ColumnCoverage[7]==1,
+            Require(patch.ColumnCoverage!.Length==64 && patch.ColumnCoverage[7]==2,
                 "render patch used the network page footprint");
             Require(Enumerable.Range(0,detail.VerticesCount/4).Any(q=>detail.Uv[q*8]==3 && detail.Uv[q*8+1]==0 &&
                 detail.xyz[q*12+1]==66 && detail.xyz[(q*4+2)*3]-detail.xyz[q*12]==1),
@@ -808,7 +811,7 @@ internal static class HorizonChecks
             Require(packedPatch.SourceMesh==null && emptyPatch.SourceMesh==null && emptyPatch.SurfaceTriangles==0 &&
                 records.AsSpan().SequenceEqual(packedPatch.Packed.Geometry),
                 "reusing a survey buffer retained mutable mesh data or changed completed GPU records");
-            var patchMask=new byte[64]; patchMask[63]=1;
+            var patchMask=new byte[64]; patchMask[63]=2;
             Require(HorizonOwnership.CanHandOff(new(224,224,32),null,null,patchMask,null) &&
                 !HorizonOwnership.CanHandOff(new(192,224,32),null,null,patchMask,null),
                 "render patch handoff indexed the network page mask");
@@ -852,8 +855,8 @@ internal static class HorizonChecks
             projectionScale:768,surveyAssistance:true,cameraHeight:128);
         var farColumn=new ColumnPos(300,300);
         var farPage=WorldSurvey.Tile(farColumn);
-        Require(wide.SurveyTile(farColumn)==farPage && wide.SurveyTiles.Count(t=>t.Intersects(farPage.X+1,
-            farPage.Z+1,farPage.X+farPage.Size-1,farPage.Z+farPage.Size-1))==1,"duplicate meshes for subpixel survey profiles");
+        Require(wide.SurveyTile(farColumn).Size==WorldSurvey.MeshSize && wide.SurveyTiles.Count(t=>t.Intersects(farPage.X+1,
+            farPage.Z+1,farPage.X+farPage.Size-1,farPage.Z+farPage.Size-1))==16,"distant survey meshes did not retain bounded disjoint build footprints");
         var onlyBroad=new SurveyVoxels?[WorldSurvey.Count];
         onlyBroad[1]=bridge.Coarsen(16);
         using (var cold=new SurfaceStore(null,voxelPriorities:priority))
@@ -967,8 +970,8 @@ internal static class HorizonChecks
         }
         finally { File.Delete(path); }
 
-        // Read the stored level whose projected voxels are sufficient. A far
-        // patch must not decode the dense native column before coarsening it.
+        // Retain exact cached contours on retreat; a previously stored coarse
+        // profile cannot overwrite the measured one-block shape.
         try
         {
             var native=Column(1,(x,y,z)=>y<32 && (y&1)==0 ? ((x+z)&1)==0 ? 1 : 3 : 0);
@@ -1010,12 +1013,13 @@ internal static class HorizonChecks
             using var restored=new SurfaceStore(path,voxelPriorities:priority);
             var far=SurveyMesher.Build(restored.Survey,new(0,0,32),32,32,models,false,
                 view:Camera(28000,28000,1536));
-            Require(far.SurfaceTriangles>0 && restored.Survey.ResidentBytes<native.ResidentBytes/4,
-                "distant LOD decoded the dense native column instead of the cached coarse level");
+            Require(far.SurfaceTriangles>0 && far.SampleSteps is [1] &&
+                native.SameAs(restored.Survey.ReadVoxel(new(0,0),1)),
+                "retreat selected the coarse cache over exact measured contours");
             var close=SurveyMesher.Build(restored.Survey,new(0,0,32),32,32,models,false,
                 view:Camera(16,16,1536,16));
-            Require(close.SurfaceTriangles>far.SurfaceTriangles && native.SameAs(restored.Survey.ReadVoxel(new(0,0),1)),
-                "screen-space refinement failed to restore the exact saved voxels");
+            Require(close.SurfaceTriangles==far.SurfaceTriangles && native.SameAs(restored.Survey.ReadVoxel(new(0,0),1)),
+                "moving closer changed the occupied shape of exact saved voxels");
         }
         finally { File.Delete(path); }
 
@@ -1334,7 +1338,7 @@ internal static class HorizonChecks
             return Math.Abs(column.Sample(x,z).Material);
         });
         var sampled=FarMesher.ReadRay(surface,0,0,8,models,8);
-        Require(sampled.Size==8 && sampled.Ground.Material==column.Sample(sampled.X,sampled.Z).Material &&
+        Require(sampled.Size==1 && sampled.Ground.Material==column.Sample(sampled.X,sampled.Z).Material &&
             FarMesher.ReadRay(surface,0,0,8,models).Size==1,"representative ray lost its world coordinate or full-resolution data");
         for (int x=8;x<16;x++)
         {
@@ -1348,10 +1352,10 @@ internal static class HorizonChecks
         Require(crown is {Size:1,X:1,Z:12} && crown.Runs[^1].Material==5 && crown.Runs[^1].Top==98,
             "an isolated tall canopy was lost or spread over open ground");
         var roof=FarMesher.ReadRay(surface,19,20,8,models,8);
-        Require(roof.Size==8 && roof.Runs[^1].Material==6,"a homogeneous roof lost its model or failed to merge");
-        Require(FarMesher.ReadRay(surface,1,24,8,models,8).Size==4 &&
+        Require(roof.Size==1 && roof.Runs[^1].Material==6,"a homogeneous roof lost its authored model origin");
+        Require(FarMesher.ReadRay(surface,1,24,8,models,8).Size==1 &&
             FarMesher.ReadRay(surface,1,24,8,models,4).Size==1,
-            "a split terrain footprint ignored projected height error or failed to restore detail on zoom");
+            "distant sampling stretched a measured terrace over its adjacent air");
         for (int x=8;x<16;x++)
             Require(FarMesher.ReadRay(surface,x,24,8,models,8).Ground.Height==column.Sample(x,24).Height,
                 "projected sampling merged water levels across a drop");
@@ -1391,7 +1395,27 @@ internal static class HorizonChecks
             foreach (var c in data.Clusters)
             {
                 bool model=c.FirstRecord<0;
-                int start=model ? ~c.FirstRecord : c.FirstRecord;
+                bool shared=model && ((~c.FirstRecord)&GpuGeometry.TemplateFlag)!=0;
+                int start=model ? GpuGeometry.ModelStart(c.FirstRecord) : c.FirstRecord;
+                if(shared)
+                {
+                    for(int q=0;q<c.Count/6;q++)
+                    {
+                        int at=start+q*2;
+                        var instance=data.Geometry[at]; var attributes=data.Geometry[at+1];
+                        for(int corner=0;corner<4;corner++)
+                        {
+                            int encoded=corner switch {0=>attributes.A,1=>attributes.B,2=>attributes.C,_=>attributes.D};
+                            var vertex=data.Geometry[at+instance.D+corner];
+                            int Add(int a,int b)=>BitConverter.SingleToInt32Bits(BitConverter.Int32BitsToSingle(a)+BitConverter.Int32BitsToSingle(b));
+                            var face=new GeometryTexel(Add(vertex.A,instance.A),Add(vertex.B,instance.B),Add(vertex.C,instance.C),encoded&31);
+                            var attribute=data.Attributes[at+1+(encoded>>5)-data.Geometry.Length];
+                            var key=(c.Direction,face,attribute);
+                            records[key]=records.GetValueOrDefault(key)+1;
+                        }
+                    }
+                    continue;
+                }
                 int count=c.Count/6*(model?4:1);
                 for (int i=start;i<start+count;i++)
                 {

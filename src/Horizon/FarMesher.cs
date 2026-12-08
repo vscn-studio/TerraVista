@@ -28,10 +28,11 @@ internal static class FarMesher
         { cell=column.Select(x,z,step,out size,out sx,out sz); floor=column.Floor; }
         // Equal occupied profiles can share cube faces. Each native model
         // still has its own origin, random transform and neighbouring blocks.
-        if (size>1 && models!=null && profileStride==0)
+        bool exact=column.AllProfilesMeasured && floor>=0;
+        if (size>1 && models!=null && (profileStride==0 || exact))
             foreach (var run in column.Runs(cell))
                 if (models.Info(run.Material).Model) { size=1; sx=x; sz=z; break; }
-        return new(column,cell,null,floor,sx,sz,size,column.Data[0]>=4 && floor>=0 && profileStride<=1);
+        return new(column,cell,null,floor,sx,sz,size,exact);
     }
 
     internal static int Occupant(Ray ray,int y,VoxelModels models)
@@ -201,7 +202,7 @@ internal static class FarMesher
         {
             if (!ray.Known || (x&(ray.Size-1))!=0 || (z&(ray.Size-1))!=0) return;
             ref byte sample=ref sampleSteps[(z>>5)*cols+(x>>5)];
-            sample=Math.Max(sample,(byte)ray.Size);
+            sample=Math.Max(sample,ray.Exact ? (byte)1 : ray.Floor<0 || ray.Size==1 ? byte.MaxValue : (byte)ray.Size);
             int ex=Math.Min(width,x+ray.Size),ez=Math.Min(depth,z+ray.Size);
             var runs=ray.Runs;
             for (int i=0;i<runs.Length;i++)
@@ -213,7 +214,7 @@ internal static class FarMesher
                     (info.SkipAtLod2 || info.Cutout && run.Bottom>=ray.Ground.Height)) continue;
                 int rgb=Math.Abs(ray.Ground.Material)==run.Material ? ray.Ground.Rgb : info.Color;
                 int color=Color(rgb);
-                if (info.Model && !(profileStride>0 && (info.Leaves || info.FarIceCube)))
+                if (info.Model && (ray.Exact || !(profileStride>0 && (info.Leaves || info.FarIceCube))))
                 {
                     AddInstance(ray,run,color,info);
                     continue;
@@ -353,7 +354,7 @@ internal static class FarMesher
                 if (models!.Shape(run.Material,tile,ray.X,y,ray.Z)==null) { Quality(x,z,1); return; }
                 // The bounded far canopy is visited across spatially
                 // distributed columns. Buildings and terrain retain all faces.
-                if (!fine && info.Cutout && modelVertices>=modelBudget) break;
+                if (!ray.Exact && !fine && info.Cutout && modelVertices>=modelBudget) break;
                 int occupied=0,blockers=0;
                 bool enclosed=farModels && info.HideEnclosedFoliage;
                 for (int side=0;side<6;side++)

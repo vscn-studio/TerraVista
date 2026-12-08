@@ -11,6 +11,8 @@ internal static class BoundaryChecks
         CheckMeasuredEdges();
         CheckPendingModelMeshes();
         CheckPendingOwnership();
+        CheckWithdrawalFidelity();
+        CheckModelFallbackFidelity();
         CheckExteriorScratch();
         AttributePoolChecks.Run();
         Console.WriteLine("Measured streaming boundaries and explicit withdrawal ownership passed.");
@@ -106,7 +108,8 @@ internal static class BoundaryChecks
 
     private static void CheckPendingModelMeshes()
     {
-        var infos=new VoxelModels.BlockInfo[]{new(true,false,false,false,false,0),new(false,true,false,false,false,0x999999)};
+        var infos=new VoxelModels.BlockInfo[]{new(true,false,false,false,false,0),new(false,true,false,false,false,0x999999),
+            new(false,false,true,false,false,0x999999)};
         var pending=new VoxelModels(infos,[]);
         using var store=new SurfaceStore(null,voxelPriorities:pending.VoxelPriorities);
         var tile=new HorizonTile(96,96,32);
@@ -128,6 +131,95 @@ internal static class BoundaryChecks
         foreach (var mesh in Build(baked))
             Check(mesh.SurfaceTriangles>0 && (mesh.ColumnCoverage?[0]??2)>0,
                 "completed model did not restore drawable ownership");
+        Check(Build(baked)[2].ColumnCoverage is [2],"exact baked survey column did not claim complete coverage");
+
+        // A partially drawable column must retain its old complete fallback
+        // until the authored model is ready, even when solid ground is present.
+        ids[(7*32+16)*32+16]=2;
+        var mixed=new SurfaceColumn(SurfaceSource.Observed) {Volume=new(2,[VoxelVolume.Section.Pack(ids)])};
+        mixed.Set(16*32+16,73,0x999999,1);
+        Check(store.Put(new(3,3),mixed),"mixed model fixture did not update the observed source");
+        var partial=Build(pending)[2];
+        Check(partial.SurfaceTriangles>0 && partial.ColumnCoverage is [1],
+            "ground beneath a pending model falsely claimed complete survey coverage");
+        Check(Build(baked)[2].ColumnCoverage is [2],"model completion failed to promote mixed survey coverage");
+        var adjacentIds=new int[32768]; adjacentIds[(7*32+16)*32+16]=2;
+        var adjacent=new SurfaceColumn(SurfaceSource.Observed) {Volume=new(2,[VoxelVolume.Section.Pack(adjacentIds)])};
+        adjacent.Set(16*32+16,72,0x999999,2);
+        store.Put(new(4,3),adjacent);
+        Check(SurveyMesher.Build(store.Survey,new(96,96,64),2048,2048,pending,false,2,1,view)
+            .ColumnCoverage is [1,2,0,0],"pending model status leaked into a neighbouring complete column");
+    }
+
+    private static void CheckWithdrawalFidelity()
+    {
+        var view=new HorizonView(2048,2048,1536,128,0,1,4096,4096,false);
+        var parent=view.Tiles.First(t=>t.Size==64);
+        var child=new HorizonTile(parent.X,parent.Z,32);
+        var pos=ColumnPos.At(child.X,child.Z);
+        var ready=new Dictionary<HorizonTile,byte[]?> {[child]=[2],[parent]=[2,0,0,0]};
+        var versions=new Dictionary<HorizonTile,int[]> {[child]=[4],[parent]=[-4,0,0,0]};
+        var samples=new Dictionary<HorizonTile,byte[]> {[child]=[1],[parent]=[1,0,0,0]};
+        var owner=new HorizonOwnership();
+        owner.Select(view,ready,versions,samples:samples);
+        Check(!owner.Covers(pos),"exact fallback resurrected a same-revision selected withdrawal");
+        versions[parent]=[4,0,0,0]; versions[child]=[-4];
+        owner.Select(view,ready,versions,samples:samples);
+        Check(!owner.Covers(pos),"fallback withdrawal lost to same-revision selected exact geometry");
+        versions[parent]=[-4,0,0,0]; versions[child]=[5];
+        owner.Select(view,ready,versions,samples:samples);
+        Check(owner.Covers(pos) && owner.Owners.Contains(child),"newer exact fallback did not restore withdrawn terrain");
+        versions[parent]=[5,0,0,0]; versions[child]=[-4];
+        owner.Select(view,ready,versions,samples:samples);
+        Check(owner.Covers(pos) && owner.Owners.Contains(parent),"older fallback withdrawal erased newer selected exact terrain");
+    }
+
+    private static void CheckModelFallbackFidelity()
+    {
+        var infos=new VoxelModels.BlockInfo[]{new(true,false,false,false,false,0),new(false,true,false,false,false,0x999999),
+            new(false,false,true,false,false,0x999999)};
+        var pending=new VoxelModels(infos,[]);
+        VoxelModels.ModelVertex Vertex(float x,float z)=>new(new(x,.5f,z),new(x,z));
+        var baked=new VoxelModels(infos,new(){[1]=[new([Vertex(0,0),Vertex(0,1),Vertex(1,1),Vertex(1,0)],VoxelModels.ModelFlag,-1)]});
+        var view=new HorizonView(2048,2048,1536,128,0,1,4096,4096,false);
+        var parent=view.Tiles.First(t=>t.Size==64);
+        var child=new HorizonTile(parent.X,parent.Z,32);
+        var pos=ColumnPos.At(child.X,child.Z);
+        using var store=new SurfaceStore(null,voxelPriorities:pending.VoxelPriorities);
+        var ids=new int[32768]; ids[(7*32+16)*32+16]=2; ids[(8*32+16)*32+16]=1;
+        var col=new SurfaceColumn(SurfaceSource.Observed) {Volume=new(2,[VoxelVolume.Section.Pack(ids)])};
+        col.Set(16*32+16,73,0x999999,1); store.Put(pos,col);
+        var exactChild=SurfaceMesher.Build(store,child,4096,4096,null,baked);
+        var exactParent=SurfaceMesher.Build(store,parent,4096,4096,null,baked);
+        var pendingChild=SurveyMesher.Build(store.Survey,child,4096,4096,pending,false,2,1);
+        var pendingParent=SurveyMesher.Build(store.Survey,parent,4096,4096,pending,false,2,1);
+        Check(exactChild.Complete && exactChild.SampleSteps is [1] && exactParent.SampleSteps is [1,0,0,0],
+            "complete or partially populated measured voxel mesh lost unit sampling fidelity");
+        Check(pendingChild.ColumnCoverage is [1] && pendingParent.ColumnCoverage is [1,0,0,0],
+            "model fallback fixture did not retain pending model status");
+        var ready=new Dictionary<HorizonTile,byte[]?> {[child]=exactChild.ColumnCoverage,[parent]=pendingParent.ColumnCoverage};
+        var versions=new Dictionary<HorizonTile,int[]> {[child]=[7],[parent]=[7,0,0,0]};
+        var samples=new Dictionary<HorizonTile,byte[]> {[child]=exactChild.SampleSteps!,[parent]=pendingParent.SampleSteps!};
+        var owner=new HorizonOwnership();
+        owner.Select(view,ready,versions,samples:samples);
+        Check(owner.Covers(pos) && owner.Owners.Contains(child) && !owner.Owners.Contains(parent),
+            "selected pending survey hid complete voxel fallback model faces");
+        ready[child]=pendingChild.ColumnCoverage; ready[parent]=exactParent.ColumnCoverage;
+        samples[child]=pendingChild.SampleSteps!; samples[parent]=exactParent.SampleSteps!;
+        owner.Select(view,ready,versions,samples:samples);
+        Check(owner.Covers(pos) && owner.Owners.Contains(parent) && !owner.Owners.Contains(child),
+            "pending fallback hid complete selected voxel model faces");
+        samples[parent]=[16,0,0,0];
+        owner.Select(view,ready,versions,samples:samples);
+        Check(owner.Owners.Contains(parent) && !owner.Owners.Contains(child),
+            "finer sampling bypassed model completion and erased complete fallback geometry");
+        var far=new HorizonView(8192,8192,16384,128,0,1,32768,32768,false,projectionScale:256,cameraHeight:80);
+        var distantPending=pendingChild with {Revisions=[7]};
+        Check(!far.Refines(child) && !HorizonOwnership.CanPublish(far,distantPending,
+            exactChild.ColumnCoverage,[7],exactChild.SampleSteps),
+            "distant same-slot pending survey erased complete models before ownership selection");
+        Check(HorizonOwnership.CanPublish(far,distantPending with {Revisions=[8]},
+            exactChild.ColumnCoverage,[7],exactChild.SampleSteps),"newer legitimate distant edit was rejected by same-revision protection");
     }
 
     private static void CheckExteriorScratch()

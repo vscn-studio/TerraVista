@@ -164,6 +164,30 @@ internal sealed class GpuGeometry : IDisposable
     // faces need a four-vertex MeshData on the worker's indirect-draw path.
     internal sealed class Rectangles(HorizonTile tile,VoxelModels models) : IDisposable
     {
+        private sealed class Scratch
+        {
+            public readonly Dictionary<GeometryTexel,int> Palette=[];
+            public readonly HashSet<int> Materials=[];
+        }
+        [ThreadStatic] private static Scratch? availableScratch;
+        private static Scratch TakeScratch()
+        {
+            var result=availableScratch;
+            // A nested builder must never clear or append to a live builder's
+            // palette. Keep at most one idle scratch per meshing thread.
+            availableScratch=null;
+            return result??new();
+        }
+        private static void ReturnScratch(Scratch scratch)
+        {
+            int capacity=scratch.Palette.EnsureCapacity(0);
+            // Bound retained backing arrays, not just Count after Clear. A
+            // high-entropy tile must not permanently grow worker scratch.
+            if(capacity>65536 || scratch.Materials.EnsureCapacity(0)>4096) return;
+            scratch.Palette.Clear(); scratch.Materials.Clear();
+            if(availableScratch==null || capacity>availableScratch.Palette.EnsureCapacity(0))
+                availableScratch=scratch;
+        }
         private sealed class Chunk(int direction)
         {
             public readonly int Direction=direction;
@@ -175,12 +199,12 @@ internal sealed class GpuGeometry : IDisposable
         private readonly List<Chunk> chunks=[];
         private readonly int regions=tile.Size>=128 ? 16 : 1;
         private readonly Chunk?[] active=new Chunk?[9*(tile.Size>=128 ? 16 : 1)];
-        private readonly Dictionary<GeometryTexel,int> palette=[];
-        private readonly HashSet<int> materials=[];
+        private Scratch? scratch=TakeScratch();
         public int Count { get; private set; }
 
         public void Add(int x0,float y0,int z0,int x1,float y1,int z1,int material,int axis,int color,int extraFlags=0)
         {
+            var palette=scratch!.Palette;
             int id=Math.Abs(material),flags=models.FaceFlags(id,axis)|extraFlags;
             int direction=(flags&VoxelModels.TransparentFlag)!=0 ? 8 : (flags&(1<<18))!=0 ? axis%6 : 6;
             int bin=direction*regions;
@@ -196,13 +220,15 @@ internal sealed class GpuGeometry : IDisposable
             chunk.Min=Vector3.Min(chunk.Min,new(x0,Math.Min(y0,y1),z0));
             chunk.Max=Vector3.Max(chunk.Max,new(x1,Math.Max(y0,y1),z1));
             chunk.Water|=(flags&(1<<17))!=0 && axis==0;
-            materials.Add(id);
+            scratch.Materials.Add(id);
             Count++;
         }
 
         public GpuGeometry Finish(TileGeometry tileMesh)
         {
             if (Count==0) return Pack(tileMesh,models);
+            var palette=scratch!.Palette;
+            var materials=scratch.Materials;
             // Reserve the rectangle prefix in the final allocation. Model records
             // already address their final attribute table and cluster positions.
             var result=Pack(tileMesh,models,Count,palette.Count,chunks.Count);
@@ -234,7 +260,12 @@ internal sealed class GpuGeometry : IDisposable
 
         public void Dispose()
         {
+            var returned=scratch;
+            if(returned==null) return;
+            scratch=null;
             foreach (var c in chunks) ArrayPool<GeometryTexel>.Shared.Return(c.Faces);
+            chunks.Clear(); Array.Clear(active);
+            ReturnScratch(returned);
         }
     }
 

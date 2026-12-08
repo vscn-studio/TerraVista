@@ -1,10 +1,16 @@
 using System.Globalization;
+using System.Diagnostics;
+using System.Runtime;
+using System.Runtime.InteropServices;
 
 namespace TerraVista.Tests;
 
 internal sealed class FrameTimings
 {
     private readonly List<(double End, double Ms, string Phase,double GcMs)> frames = new(16384);
+    private readonly List<string> memory=[];
+    private readonly Process process=Process.GetCurrentProcess();
+    private double nextMemory;
 
     private TimeSpan previousGc=GC.GetTotalPauseDuration();
     public void Add(double seconds,double ms,string phase)
@@ -12,10 +18,24 @@ internal sealed class FrameTimings
         var gc=GC.GetTotalPauseDuration();
         frames.Add((seconds,ms,phase,frames.Count==0 ? 0 : (gc-previousGc).TotalMilliseconds));
         previousGc=gc;
+        if(seconds>=nextMemory || ms>100)
+        {
+            nextMemory=seconds+1;
+            var info=GC.GetGCMemoryInfo();
+            process.Refresh();
+            memory.Add(FormattableString.Invariant($"{seconds:F5},{ms:F4},{phase},{(ms>100 ? "slow-frame" : "periodic")},{GC.GetTotalAllocatedBytes()},{GC.CollectionCount(0)},{GC.CollectionCount(1)},{GC.CollectionCount(2)},{info.HeapSizeBytes},{info.TotalCommittedBytes},{info.FragmentedBytes},{info.MemoryLoadBytes},{info.HighMemoryLoadThresholdBytes},{info.TotalAvailableMemoryBytes},{process.WorkingSet64},{process.PrivateMemorySize64},{gc.TotalMilliseconds:F4},{info.Index},{info.Generation},{info.Compacted},{info.Concurrent},{GCSettings.LatencyMode}"));
+        }
     }
 
     public void Write(string directory)
     {
+        File.WriteAllLines(Path.Combine(directory,"gc-memory.csv"),new[]{"end_s,frame_ms,phase,reason,total_allocated_bytes,gen0_collections,gen1_collections,gen2_collections,heap_bytes,committed_bytes,fragmented_bytes,memory_load_bytes,high_memory_threshold_bytes,total_available_bytes,process_working_bytes,process_private_bytes,gc_pause_total_ms,last_gc_index,last_gc_generation,compacted,concurrent,latency_mode"}.Concat(memory));
+        File.WriteAllText(Path.Combine(directory,"gc-settings.json"),System.Text.Json.JsonSerializer.Serialize(new {
+            Runtime=RuntimeInformation.FrameworkDescription,GCSettings.IsServerGC,LatencyMode=GCSettings.LatencyMode.ToString(),
+            Sampling="Once per second and frames above 100 ms; Process object reused; process-wide counters include integrated server and probe.",
+            HeapInfo="GetGCMemoryInfo describes the most recent GC, not the instantaneous allocation rate."},
+            new System.Text.Json.JsonSerializerOptions {WriteIndented=true}));
+        process.Dispose();
         using var csv = File.CreateText(Path.Combine(directory, "frames.csv"));
         csv.WriteLine("end_s,frame_ms,phase,gc_pause_ms");
         foreach (var f in frames)

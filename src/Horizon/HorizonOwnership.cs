@@ -8,6 +8,7 @@ internal sealed class HorizonOwnership
     private byte[] wanted = [];
     private int[] revisions = [];
     private byte[] quality = [];
+    private byte[] fidelity = [];
     private readonly List<HorizonTile> fallback = [];
     private readonly Dictionary<HorizonTile,int> counts = [];
     public byte[] Steps { get; private set; } = [];
@@ -45,9 +46,10 @@ internal sealed class HorizonOwnership
 
     // Upload replaces one entire GPU tile, even when only a single column
     // changed. Preserve its usable cells until the replacements are ready.
-    internal static bool CanReplace(byte[]? oldMask,int[]? oldVersions,byte[]? nextMask,int[]? nextVersions,bool hasFaces,bool allowCoarser=false)
+    internal static bool CanReplace(byte[]? oldMask,int[]? oldVersions,byte[]? nextMask,int[]? nextVersions,bool hasFaces,bool allowCoarser=false,
+        byte[]? oldSamples=null,byte[]? nextSamples=null)
     {
-        int count=nextMask?.Length??nextVersions?.Length??oldMask?.Length??oldVersions?.Length??0;
+        int count=nextMask?.Length??nextVersions?.Length??oldMask?.Length??oldVersions?.Length??nextSamples?.Length??oldSamples?.Length??0;
         for (int i=0;i<count;i++)
         {
             int oldVersion=oldVersions?[i]??0,nextVersion=nextVersions?[i]??0;
@@ -62,13 +64,16 @@ internal sealed class HorizonOwnership
             // Only an explicit withdrawal is allowed to erase old geometry.
             if (nextQuality==0) { if (oldQuality>0 || oldVersion<0) return false; continue; }
             if (nextVersion<Math.Abs(oldVersion) || oldVersion<0 && nextVersion==Math.Abs(oldVersion)) return false;
+            if(oldQuality>0 && nextVersion==oldVersion &&
+                (nextQuality<oldQuality || LosesFidelity(oldSamples?[i]??0,nextSamples?[i]??0))) return false;
             if (oldQuality==0 || nextQuality==2) continue;
             if (!hasFaces || oldQuality==2 && !allowCoarser) return false;
         }
         return true;
     }
 
-    internal static bool CanHandOff(HorizonTile child,byte[]? childMask,int[]? childVersions,byte[] parentMask,int[]? parentVersions)
+    internal static bool CanHandOff(HorizonTile child,byte[]? childMask,int[]? childVersions,byte[] parentMask,int[]? parentVersions,
+        byte[]? childSamples=null,byte[]? parentSamples=null)
     {
         int parentSpan=(int)Math.Sqrt(parentMask.Length);
         int span=child.Size/32,x0=child.X/32&(parentSpan-1),z0=child.Z/32&(parentSpan-1);
@@ -80,12 +85,46 @@ internal sealed class HorizonOwnership
             if ((childCovered || childVersion<0) && parentMask[p]==0 && parentVersion>=0 ||
                 Math.Abs(childVersion)>Math.Abs(parentVersion) ||
                 childVersion<0 && parentVersion>=0 && -childVersion==parentVersion) return false;
+            if(childCovered && childVersion==parentVersion && parentMask[p]<(childMask?[i]??2)) return false;
+            if(childCovered && childVersion==parentVersion && LosesFidelity(childSamples?[i]??0,parentSamples?[p]??0)) return false;
         }
         return true;
     }
 
+    private static bool LosesFidelity(byte previous,byte next)=>previous>0 && (next==0 || next>previous);
+
+    internal static bool CanPublish(HorizonView view,TileGeometry next,byte[]? previousMask,int[]? previousVersions,byte[]? previousSamples)=>
+        CanReplace(previousMask,previousVersions,next.ColumnCoverage,next.Revisions,next.SurfaceTriangles>0,
+            allowCoarser:!view.Refines(next.Tile),oldSamples:previousSamples,nextSamples:next.SampleSteps);
+
+    // Shared by the renderer and the streaming regression harness. GPU-backed
+    // parents must be published before any child is retired; ownership is then
+    // selected before dropping unused resources under memory pressure.
+    public HashSet<ColumnPos>? SelectRenderable(HorizonView view,Dictionary<HorizonTile,byte[]?> ready,
+        Dictionary<HorizonTile,int[]> versions,Dictionary<HorizonTile,byte[]> samples,
+        Func<HorizonTile,bool> uploaded,HashSet<ColumnPos> changed,bool layoutChanged,bool needsSpace,Action<HorizonTile> release)
+    {
+        fallback.Clear();
+        if(!view.Overview)
+            foreach(var (tile,mask) in ready)
+            {
+                var parent=view.SurveyTile(ColumnPos.At(tile.X,tile.Z));
+                if(tile.Size>=parent.Size || view.Refines(tile) || !layoutChanged && !changed.Contains(Region(tile))) continue;
+                if(uploaded(parent) && ready.TryGetValue(parent,out var broad) && broad!=null &&
+                    CanHandOff(tile,mask,versions.GetValueOrDefault(tile),broad,versions.GetValueOrDefault(parent),
+                        samples.GetValueOrDefault(tile),samples.GetValueOrDefault(parent))) fallback.Add(tile);
+            }
+        foreach(var tile in fallback) { changed.Add(Region(tile)); release(tile); }
+        var updates=Select(view,ready,versions,changed,samples);
+        fallback.Clear();
+        foreach(var tile in ready.Keys)
+            if(!Owners.Contains(tile) && (!view.Resident.Contains(tile) || needsSpace)) fallback.Add(tile);
+        foreach(var tile in fallback) release(tile);
+        return updates;
+    }
+
     public HashSet<ColumnPos>? Select(HorizonView view, Dictionary<HorizonTile, byte[]?> ready, Dictionary<HorizonTile,int[]> versions,
-        HashSet<ColumnPos>? changed=null)
+        HashSet<ColumnPos>? changed=null,Dictionary<HorizonTile,byte[]>? samples=null)
     {
         // Allocate coverage for available geometry, not an empty radius of
         // millions of columns. Root alignment amortizes streaming growth.
@@ -105,6 +144,7 @@ internal sealed class HorizonOwnership
                 Steps = new byte[wanted.Length];
                 revisions = new int[wanted.Length];
                 quality = new byte[wanted.Length];
+                fidelity = new byte[wanted.Length];
             }
             else if (changed==null) Array.Clear(wanted);
             if (changed!=null)
@@ -125,7 +165,7 @@ internal sealed class HorizonOwnership
 
         if (changed==null)
         {
-            Array.Clear(Steps); Array.Clear(revisions); Array.Clear(quality);
+            Array.Clear(Steps); Array.Clear(revisions); Array.Clear(quality); Array.Clear(fidelity);
             Owners.Clear(); counts.Clear();
         }
         else
@@ -137,7 +177,7 @@ internal sealed class HorizonOwnership
                 for (int z=Math.Max(0,z0);z<Math.Min(Height,z0+64);z++)
                 {
                     int i=z*Width+start;
-                    Array.Clear(Steps,i,end-start); Array.Clear(revisions,i,end-start); Array.Clear(quality,i,end-start);
+                    Array.Clear(Steps,i,end-start); Array.Clear(revisions,i,end-start); Array.Clear(quality,i,end-start); Array.Clear(fidelity,i,end-start);
                 }
             }
             foreach (var t in counts.Keys)
@@ -147,11 +187,11 @@ internal sealed class HorizonOwnership
         foreach (var (tile, mask) in ready)
         {
             if (changed!=null && !changed.Contains(Region(tile))) continue;
-            if (view.Selected.Contains(tile)) Claim(tile, mask, versions.GetValueOrDefault(tile));
+            if (view.Selected.Contains(tile)) Claim(tile, mask, versions.GetValueOrDefault(tile),samples?.GetValueOrDefault(tile));
             else fallback.Add(tile);
         }
         fallback.Sort(static (a, b) => a.Size.CompareTo(b.Size));
-        foreach (var t in fallback) Claim(t, ready[t],versions.GetValueOrDefault(t));
+        foreach (var t in fallback) Claim(t, ready[t],versions.GetValueOrDefault(t),samples?.GetValueOrDefault(t));
         foreach (var (tile, count) in counts)
             if (count>0) Owners.Add(tile);
         Revision++;
@@ -185,7 +225,7 @@ internal sealed class HorizonOwnership
         return (x0,z0,(x1-x0)/32,(z1-z0)/32);
     }
 
-    private void Claim(HorizonTile tile, byte[]? mask,int[]? versions)
+    private void Claim(HorizonTile tile, byte[]? mask,int[]? versions,byte[]? samples)
     {
         int x0 = (tile.X - X) >> 5, z0 = (tile.Z - Z) >> 5, span = tile.Size / 32;
         int x1 = Math.Min(Width, x0 + span), z1 = Math.Min(Height, z0 + span);
@@ -200,10 +240,14 @@ internal sealed class HorizonOwnership
             int revision=Math.Abs(version);
             byte available=mask?[local]??2; // 1 has ground but is waiting for native models.
             bool covered=available!=0 && version>=0;
+            byte sample=samples?[local]??0;
             if (!covered && version>=0) continue;
             // Only a source withdrawal can erase an older mesh. Missing models
             // and partial remeshes retain the previous drawable coverage.
-            if (covered ? revision<revisions[i] || revision==revisions[i] && available<=quality[i]
+            bool finer=sample>0 && (fidelity[i]==0 || sample<fidelity[i]);
+            if (covered ? revision<revisions[i] || revision==revisions[i] &&
+                            (quality[i]==byte.MaxValue || available<quality[i] || LosesFidelity(fidelity[i],sample) ||
+                                !finer && available==quality[i])
                         : revision==0 || revision<revisions[i] || revision==revisions[i] && quality[i]==byte.MaxValue) continue;
             if (Steps[i]!=0)
             {
@@ -214,6 +258,7 @@ internal sealed class HorizonOwnership
             revisions[i]=revision;
             // A withdrawal wins ties over any stale covered tile.
             quality[i]=covered ? available : byte.MaxValue;
+            fidelity[i]=covered ? sample : (byte)0;
             if (covered) owned++;
         }
         if (owned>0) counts[tile]=owned;

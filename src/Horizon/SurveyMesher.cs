@@ -6,9 +6,8 @@ namespace TerraVista;
 
 internal static class SurveyMesher
 {
-    private readonly record struct Profile(SurveyVoxels Column, int Index)
+    private readonly record struct Profile(SurveyVoxels Column, int Index,int Step)
     {
-        public int Step => Column.Step;
         public ReadOnlySpan<Run> Runs => Column.Ray(Index);
     }
     private readonly record struct Face(int Axis, int Plane, int Material, int Color, int SurfaceTop, int U0, int U1, int V0, int V1,float BottomInset=0);
@@ -37,24 +36,9 @@ internal static class SurveyMesher
             if (columns.TryGetValue(p, out var found)) return found;
             var page = Tile(p);
             int index = Index(p);
-            SurveyVoxels? source = null;
-            int preferred = Math.Min(16, Math.Max(WorldSurvey.MinStep, stride / 2));
-            if (view is { ProjectionScale: > 0 })
-            {
-                // The horizontal distance is a conservative lower bound until
-                // the column's actual height range has been decoded.
-                double distance = view.SurfaceDistance(p.X * 32, p.Z * 32, 32, 0, ushort.MaxValue);
-                preferred = WorldSurvey.MinStep;
-                while (preferred < 16 && view.ProjectedPixels(preferred * 2, distance) <= VoxelPixels) preferred *= 2;
-            }
-            for (int s = preferred; s >= WorldSurvey.MinStep; s /= 2)
-            {
-                if (survey.ReadVoxel(p, s) is not { } candidate) continue;
-                source = candidate;
-                break;
-            }
-            for (int s = preferred * 2; source == null && s <= 16; s *= 2)
-                source = survey.ReadVoxel(p, s);
+            // Receding terrain keeps its finest cached contours. Distance may
+            // change material/model detail and batch size, not its occupied X/Z.
+            SurveyVoxels? source=survey.ReadFinest(p);
             if (source is {Step:>1} && view is {ProjectionScale:>0})
             {
                 double distance=view.SurfaceDistance(p.X*32,p.Z*32,32,source.MinY,source.MaxY);
@@ -99,20 +83,6 @@ internal static class SurveyMesher
                 source=survey.ReadMeasured(p) ??
                     (source is {MeasuredHeights:false} or {Step:>1} ? null : source);
             }
-            if (source != null && source.Floor >= 0)
-            {
-                int target = source.Step;
-                if (view is { ProjectionScale: > 0 })
-                {
-                    double distance = view.SurfaceDistance(p.X * 32, p.Z * 32, 32, source.MinY, source.MaxY);
-                    while (target < 32 && view.ProjectedPixels(target * 2, distance) <= VoxelPixels) target *= 2;
-                }
-                else target = Math.Max(target, Math.Min(32, Math.Max(WorldSurvey.MinStep, stride / 2)));
-                // Distant projection may accept fewer samples, but it must not
-                // replace measured block contours with cubes wider than 16 blocks.
-                target = Math.Min(target, 16);
-                source = survey.Coarsen(source,target);
-            }
             columns.Add(p, source);
             return source;
         }
@@ -121,7 +91,7 @@ internal static class SurveyMesher
         {
             if (Column(tile.X + x, tile.Z + z) is not { } column) return null;
             int step = column.Step, n = 32 / step;
-            return new(column, ((z & 31) / step) * n + (x & 31) / step);
+            return new(column, ((z & 31) / step) * n + (x & 31) / step,column.Footprint(x,z));
         }
         bool Culls(int other, int material)
         {
@@ -149,9 +119,9 @@ internal static class SurveyMesher
             if (u0 >= u1 || v0-bottomInset >= v1-topInset) return;
             if(axis is 0 or 5)
             {
-                if(u1-u0==1 && v1-v0==1 && !VisibleAir(u0,v0,axis==0?plane:plane-1,axis==0?plane+1:plane)) return;
+                if(!VisibleAir(u0,v0,axis==0?plane:plane-1,axis==0?plane+1:plane)) return;
             }
-            else if(u1-u0==1 && bottomInset==0 && !VisibleAir(axis<=2 ? plane-(axis==1?1:0) : u0,
+            else if(bottomInset==0 && !VisibleAir(axis<=2 ? plane-(axis==1?1:0) : u0,
                 axis<=2 ? u0 : plane-(axis==3?1:0),v0,v1)) return;
             int rgb = models.Info(material).Color;
             int color = unchecked((int)0xff000000) | (rgb & 255) << 16 | (rgb & 0xff00) | rgb >> 16;
@@ -168,7 +138,7 @@ internal static class SurveyMesher
             faces.Clear();
             if (Column(tile.X + cx, tile.Z + cz) is not { } column) continue;
             int beforeFaces=mesh.IndicesCount+(rectangles?.Count??0)+flatWater.Count;
-            bool hasFaces = false;
+            bool hasFaces = false, unresolvedModels = false;
             // A leaf-level tile can still carry coarse voxel profiles. Those
             // profiles are suitable for distant silhouette, but using box
             // faces for visible model blocks creates conspicuous cubes.
@@ -179,6 +149,7 @@ internal static class SurveyMesher
             for (int x = cx; x < Math.Min(width, cx + 32); x += column.Step)
             {
                 var profile = At(x, z)!.Value;
+                if((x&(profile.Step-1))!=0 || (z&(profile.Step-1))!=0) continue;
                 int ex = Math.Min(width, x + profile.Step), ez = Math.Min(depth, z + profile.Step);
                 var runs = profile.Runs;
                 for (int i = 0; i < runs.Length; i++)
@@ -191,7 +162,11 @@ internal static class SurveyMesher
                     if (witnessY == 0) { witness = ColumnPos.At(tile.X + x, tile.Z + z); witnessY = run.Top; }
                     if (readableModels && models.Info(run.Material).Model)
                     {
-                        AddModels(x,z,run,modelDetail);
+                        // Equal solid profiles can share face rectangles. Native
+                        // authored models still keep every original block origin.
+                        for(int mz=z;mz<ez;mz++)
+                        for(int mx=x;mx<ex;mx++)
+                            if(!AddModels(mx,mz,run,modelDetail)) unresolvedModels=true;
                         continue;
                     }
                     int upper = i + 1 < runs.Length && runs[i + 1].Bottom == run.Top ? runs[i + 1].Material : 0;
@@ -255,8 +230,10 @@ internal static class SurveyMesher
             if (hasFaces && mesh.IndicesCount+(rectangles?.Count??0)+flatWater.Count>beforeFaces)
             {
                 int index=(cz/32)*span+cx/32;
-                mask[index]=1;
-                sampleSteps[index]=(byte)column.Step;
+                // An exact cached column is a complete replacement only when
+                // every visible authored model has also finished baking.
+                mask[index]=column.ExactShape && !unresolvedModels ? (byte)2 : (byte)1;
+                sampleSteps[index]=column.ExactShape ? (byte)1 : column.Step==1 ? byte.MaxValue : (byte)column.Step;
                 var center=column.Ray((16/column.Step)*(32/column.Step)+16/column.Step);
                 if (!center.IsEmpty) heights[index]=(ushort)center[^1].Top;
             }
@@ -272,9 +249,9 @@ internal static class SurveyMesher
             SourceMesh = null
         };
 
-        void AddModels(int x,int z,Run run,bool detail)
+        bool AddModels(int x,int z,Run run,bool detail)
         {
-            if(!VisibleAir(x,z,run.Bottom,run.Top)) return;
+            if(!VisibleAir(x,z,run.Bottom,run.Top)) return true;
             var info=models.Info(run.Material);
             int rgb=info.Color;
             int color=unchecked((int)0xff000000)|(rgb&255)<<16|(rgb&0xff00)|rgb>>16;
@@ -301,9 +278,10 @@ internal static class SurveyMesher
                 if (enclosed || occupied==63) continue;
                 int shade=info.Cutout ? VoxelModels.CanopyLight(run.Top-y-1,blockers) : 255;
                 if (!models.Append(mesh,tile,run.Material,x,y,z,occupied,detail,shade,color,
-                    blockers:info.Cutout?blockers:0,bounded:false)) break;
+                    blockers:info.Cutout?blockers:0,bounded:false)) return false;
                 low=Math.Min(low,y-1); high=Math.Max(high,y+2);
             }
+            return true;
         }
 
         void Emit(List<Face> group,bool collectWater)

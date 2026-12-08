@@ -9,6 +9,8 @@ param(
     [Nullable[int]]$Seed,
     [int[]]$FlightStart,
     [switch]$StreamingFlight,
+    [switch]$RetreatFlight,
+    [Nullable[double]]$FlightHeading,
     [ValidateRange(1,1000000)][int]$CameraAltitude,
     [ValidateRange(20,600)][int]$Seconds=60,
     [ValidateRange(1,1440)][int]$TimeoutMinutes=15,
@@ -24,6 +26,8 @@ param(
     [string]$ModPackage
 )
 $ErrorActionPreference='Stop'
+if ($RetreatFlight) { $StreamingFlight=$true }
+if ($null -ne $FlightHeading -and $Route -ne 'Flight') { throw '-FlightHeading applies only to Flight.' }
 if ($null -ne $Seed -and $Route -ne 'Walk') { throw '-Seed applies only to a fresh Walk world.' }
 if($StreamingFlight -and ($Route -ne 'Flight' -or !$FlightStart)) { throw 'StreamingFlight requires Flight and an explicit dry FlightStart.' }
 if (($Route -eq 'Walk' -and ($Save -or $CacheRoot)) -or ($Route -ne 'Walk' -and !$Save)) {
@@ -80,6 +84,8 @@ if ($Route -eq 'Overview') {
     if($CaptureTransitions) { $variables.TERRAVISTA_CAPTURE_TRANSITIONS='1' }
     if($TaauCheck) { $variables.TERRAVISTA_TAAU_CHECK='1' }
     if($StreamingFlight) { $variables.TERRAVISTA_STREAMING_FLIGHT='1' }
+    if($RetreatFlight) { $variables.TERRAVISTA_RETREAT_FLIGHT='1' }
+    if($null -ne $FlightHeading) { $variables.TERRAVISTA_FLIGHT_HEADING=$FlightHeading.ToString([Globalization.CultureInfo]::InvariantCulture) }
     if($TemporalAudit) { $variables.TERRAVISTA_TEMPORAL_AUDIT='1' }
     if ($FlightStart) { $variables.TERRAVISTA_FLIGHT_START=$FlightStart -join ',' }
     & "$PSScriptRoot/Invoke-Probe.ps1" -ProfilePath $directory -GameDir $game -RunnerPath $runner -World route `
@@ -92,6 +98,12 @@ if ($Route -eq 'Overview') {
         }
     }
     $results=$directory
+}
+if ($RetreatFlight) {
+    $retreatResult=Get-Content -LiteralPath "$results/result.txt" -Raw
+    if ($retreatResult -notmatch '(?:^|\s)missing_pixels=0(?:\s|$)') {
+        throw "Retreat flight contained missing terrain pixels or lacked coverage evidence. See $results/retreat-pixels.csv"
+    }
 }
 $timings=Import-Csv -LiteralPath "$results/timings.csv"
 $timings | Format-Table phase,frames,avg_fps,p95_ms,p99_ms,max_ms,over_16_67ms,all_frames_60fps | Out-Host

@@ -289,6 +289,30 @@ internal sealed class SurveyCache(SqliteConnection db,SurfaceStore store,bool[]?
         LoadColumn(page,tile,step,index);
         return page.Voxels?[index];
     }
+    // Distance selects draw/material budgets, not permission to discard an
+    // already measured contour. Old coarse pages may coexist with exact data.
+    public SurveyVoxels? ReadFinest(ColumnPos p)
+    {
+        var fine=ReadVoxel(p,WorldSurvey.MinStep);
+        if (fine is {Step:1,MeasuredHeights:true,Floor:>=0}) return fine;
+        if (store.HasCoverage(p) && ReadMeasured(p) is {} measured)
+        {
+            // Older surface caches can contain complete profiles without a
+            // unit-resolution survey row. Promote once, so eviction/restart
+            // does not repeatedly decode the volume and rebuild FarSurface.
+            var tile=WorldSurvey.Tile(p);
+            var page=Get(tile,WorldSurvey.MinStep);
+            int index=WorldSurvey.Index(p);
+            SetColumn(page,index,measured);
+            page.Loaded.Add(index);
+            page.Changed.Add(index);
+            Mark((tile,WorldSurvey.MinStep),page);
+            return measured;
+        }
+        for (int step=2;step<=16;step*=2)
+            if (ReadVoxel(p,step) is {} available) return available;
+        return fine;
+    }
     public SurveyVoxels? ReadMeasured(ColumnPos p)
     {
         if (store.GetFar(p) is not {AllProfilesMeasured:true} surface) return null;
@@ -370,8 +394,11 @@ internal sealed class SurveyCache(SqliteConnection db,SurfaceStore store,bool[]?
     public void Observe(ColumnPos p,SurfaceColumn? col)
     {
         var t=WorldSurvey.Tile(p);
-        int finest=16;
-        for (int step=WorldSurvey.MinStep;step<16;step*=2)
+        // Persist complete local observations at their original block spacing.
+        // Previously a new column with no fine page was written only at step16;
+        // retreat then selected that lossy page even though capture was exact.
+        int finest=col?.Volume!=null || col?.FarVoxels is {AllProfilesMeasured:true} ? 1 : 16;
+        for (int step=WorldSurvey.MinStep;finest!=1 && step<16;step*=2)
         {
             var page=Get(t,step);
             if (ReadVoxel(p,step)!=null || page.Data!=null) { finest=step; break; }
@@ -382,7 +409,7 @@ internal sealed class SurveyCache(SqliteConnection db,SurfaceStore store,bool[]?
         {
             var page=Get(t,step);
             LoadColumn(page,t,step,WorldSurvey.Index(p));
-            if (step!=16 && page.Data==null && page.Voxels==null && !page.HasColumns) return;
+            if (step!=finest && step!=16 && page.Data==null && page.Voxels==null && !page.HasColumns) return;
             bool changed=false;
             if (step==16 || page.Data!=null)
             {

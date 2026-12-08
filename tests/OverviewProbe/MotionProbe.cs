@@ -63,6 +63,10 @@ public sealed class MotionProbe : ModSystem
     private bool auditStarted,auditDone;
     private bool zoomImageSaved,wideImageSaved;
     private bool streamingFlight;
+    private bool retreatFlight,backward;
+    private RetreatFlightChecks? retreatChecks;
+    private RetreatFlightChecks.Anchor? retreatAnchor;
+    private double retreatMaximum,returnMinimum=double.PositiveInfinity;
     private readonly Dictionary<(int X,int Z),double> seenColumns=[];
     private readonly List<(double Time,int Seen,int Retreating,int Missing)> residency=[];
     private int lostRetreatSamples;
@@ -83,6 +87,8 @@ public sealed class MotionProbe : ModSystem
         clock.Start();
         flight=Environment.GetEnvironmentVariable("TERRAVISTA_MOTION_ROUTE")=="Flight";
         streamingFlight=flight && Environment.GetEnvironmentVariable("TERRAVISTA_STREAMING_FLIGHT")=="1";
+        retreatFlight=streamingFlight && Environment.GetEnvironmentVariable("TERRAVISTA_RETREAT_FLIGHT")=="1";
+        if(retreatFlight) retreatChecks=new(api,()=>clock.Elapsed.TotalSeconds);
         seconds=int.Parse(Environment.GetEnvironmentVariable("TERRAVISTA_TEST_SECONDS")??"60");
         telemetry.EnsureCapacity(Math.Min(32768,seconds*(flight?12:250)));
         oldFov=api.Settings.Int["fieldOfView"];
@@ -196,6 +202,9 @@ public sealed class MotionProbe : ModSystem
                 flightStart.Y=Math.Max(flightStart.Y,streamingFlight ? api.World.SeaLevel+48 : api.World.BlockAccessor.MapSizeY+128);
                 yaw=MathF.Atan2(api.World.BlockAccessor.MapSizeX/2f-(float)flightStart.X,
                     api.World.BlockAccessor.MapSizeZ/2f-(float)flightStart.Z);
+                if(double.TryParse(Environment.GetEnvironmentVariable("TERRAVISTA_FLIGHT_HEADING"),
+                    System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out double heading))
+                    yaw=(float)(heading*Math.PI/180);
                 Teleport();
             }
         }
@@ -213,6 +222,9 @@ public sealed class MotionProbe : ModSystem
                 return;
             }
             var data=api.World.Player.WorldData;
+            // Saved worlds may already have Y-locked flight. Speed must not
+            // depend on entering the lock-command branch below.
+            data.MoveSpeedMultiplier=retreatFlight ? 2 : streamingFlight ? 6 : 2;
             if(streamingFlight)
             {
                 data.FreeMove=true;
@@ -222,7 +234,6 @@ public sealed class MotionProbe : ModSystem
             {
                 if (now>=nextFlightMode)
                 {
-                    data.MoveSpeedMultiplier=streamingFlight ? 6 : 2;
                     api.ChatCommands.ExecuteUnparsed(".lockfly 2",new TextCommandCallingArgs {
                         Caller=Caller.FromPlayer(api.World.Player,privileges:["*"]) });
                     nextFlightMode=now+2;
@@ -266,6 +277,8 @@ public sealed class MotionProbe : ModSystem
                 while (rows.Read()) cachedColumns.Add((rows.GetInt32(0),rows.GetInt32(1)));
             }
             initialCacheHits=cacheHits;
+            if(flight) File.WriteAllText(Path.Combine(output,"flight-movement-settings.txt"),
+                $"world_speed_multiplier={api.World.Player.WorldData.MoveSpeedMultiplier} control_speed_multiplier={player.Controls.MovespeedMultiplier} free_move={api.World.Player.WorldData.FreeMove} no_clip={api.World.Player.WorldData.NoClip} plane_lock={api.World.Player.WorldData.FreeMovePlaneLock} runtime={Environment.Version}\n");
             if (!flight && api.World.Player.WorldData.CurrentGameMode!=EnumGameMode.Survival)
                 throw new InvalidDataException("The fresh walk world must use survival movement.");
         }
@@ -280,27 +293,31 @@ public sealed class MotionProbe : ModSystem
         double moved=Math.Sqrt(dx*dx+dz*dz);
         if(streamingFlight)
         {
-            if(!forward || moved>.005) flightProgressAt=now;
+            if(!(forward||backward) || moved>.005) flightProgressAt=now;
             else flightBlockedSeconds=Math.Max(flightBlockedSeconds,now-flightProgressAt);
             if(frame%12==0)
             {
                 bool Loaded(double bx,double bz)=>api.World.BlockAccessor.GetChunk((int)Math.Floor(bx)>>5,
                     (int)Math.Floor(pos.Y)>>5,(int)Math.Floor(bz)>>5)!=null;
-                bool loaded=Loaded(pos.X,pos.Z),aheadLoaded=Loaded(pos.X+Math.Sin(yaw)*40,pos.Z+Math.Cos(yaw)*40);
+                int direction=backward ? -1 : 1;
+                bool loaded=Loaded(pos.X,pos.Z),aheadLoaded=Loaded(pos.X+direction*Math.Sin(yaw)*40,pos.Z+direction*Math.Cos(yaw)*40);
                 if(!loaded || !aheadLoaded) unloadedFlightSamples++;
                 flightWalls.Add((now,moved,loaded,aheadLoaded,player.CollidedHorizontally));
             }
         }
-        if (forward && moved<32) distance+=moved;
+        if ((forward||backward) && moved<32) distance+=moved;
         x=pos.X; z=pos.Z;
         if (player.OnGround) groundFrames++;
         double t=(now-start)/seconds;
-        string nextPhase=flight ? t<.30 ? "fly-normal" : t<.56 ? "zoom-hold" : t<.80 ? "fly-zoom" : "fly-wide" : "walk";
+        string nextPhase=retreatFlight ? t<.30 ? "explore-outbound" : t<.52 ? "retreat-normal" :
+            t<.64 ? "retreat-zoom" : t<.80 ? "retreat-wide" : "explore-return" :
+            flight ? t<.30 ? "fly-normal" : t<.56 ? "zoom-hold" : t<.80 ? "fly-zoom" : "fly-wide" : "walk";
         if (nextPhase!=phase)
         {
             phase=nextPhase;
             if (phase=="zoom-hold") { pickTargets=true; stoppedAt=now; }
             if (phase=="fly-wide") { widenedAt=now; api.Settings.Int["fieldOfView"]=95; }
+            if(retreatFlight) api.Settings.Int["fieldOfView"]=phase=="retreat-zoom" ? 25 : phase=="retreat-wide" ? 95 : 70;
         }
         if (applyZoom)
         {
@@ -313,15 +330,47 @@ public sealed class MotionProbe : ModSystem
         // looking along the horizon produces sky-only captures and invalidates
         // the terrain detail checks.
         float flightLookDown=flight ? 1.20f : 0f;
+        if(retreatFlight)
+        {
+            retreatChecks!.Drain();
+            flightLookDown=.20f;
+            if(t>=.30 && retreatAnchor==null)
+            {
+                retreatAnchor=retreatChecks.ChooseAnchor(player.CameraPos,yaw);
+                if(retreatAnchor==null) { Finish(false,"No newly observed opaque surface ahead for the retreat route; no pixel coverage claim is possible."); return; }
+                var a=retreatAnchor.Value;
+                File.WriteAllText(Path.Combine(output,"retreat-anchor.txt"),
+                    FormattableString.Invariant($"column={a.ColumnX},{a.ColumnZ} world={a.X+.5:F1},{a.Y:F1},{a.Z+.5:F1} new={a.New}\n"));
+            }
+            if(retreatAnchor is {} anchor)
+            {
+                var camera=player.CameraPos;
+                double ax=anchor.X+.5-camera.X,az=anchor.Z+.5-camera.Z,range=Math.Sqrt(ax*ax+az*az);
+                yaw=(float)Math.Atan2(ax,az);
+                flightLookDown=(float)Math.Atan2(camera.Y-anchor.Y,range);
+                if(phase.StartsWith("retreat-",StringComparison.Ordinal)) retreatMaximum=Math.Max(retreatMaximum,range);
+                if(phase=="explore-return") returnMinimum=Math.Min(returnMinimum,range);
+            }
+        }
         api.Input.MousePitch=player.Pos.Pitch=MathF.PI+(flight ? flightLookDown : .015f);
         api.Input.MouseYaw=player.Pos.Yaw=yaw;
-        SetForward(flight ? phase!="zoom-hold" : canWalk && now>=holdUntil);
+        bool retreating=retreatFlight && phase.StartsWith("retreat-",StringComparison.Ordinal);
+        SetForward(flight ? phase!="zoom-hold" && !retreating : canWalk && now>=holdUntil);
+        SetKey(GlKeys.S,retreating,ref backward);
         if (t>=1)
         {
             string result=FormattableString.Invariant($"world={api.World.SavegameIdentifier} client_seed={api.World.Seed} map={api.World.BlockAccessor.MapSizeX}x{api.World.BlockAccessor.MapSizeZ} framebuffer={width}x{height} shadows={api.Settings.Int["shadowMapQuality"]} launch_to_ready_s={launchToProbe+readyAt:F2} launch_to_motion_s={launchToProbe+start:F2} path_blocks={distance:F1} ground_frames={groundFrames} frames={frame}");
             result+=FormattableString.Invariant($" wet_frames={wetFrames} min_feet_y={lowestY:F2} max_feet_y={highestY:F2}");
             bool ok=distance>=(flight ? 64 : 8);
-            if (flight)
+            if(retreatFlight)
+            {
+                var c=retreatChecks!.Write(output);
+                result+=FormattableString.Invariant($" retreat=True observed_columns={c.Observed} new_observed_columns={c.New} pixel_samples={c.Compared} far_pixel_samples={c.FarCompared} far_matches={c.Matched} missing_pixels={c.Missing} repeated_missing={c.Repeated} cpu_missing={c.CpuMissing} max_pixel_distance={c.MaximumDistance:F1} max_retreat_distance={retreatMaximum:F1} return_distance={returnMinimum:F1} loading_stall_s={flightBlockedSeconds:F3}");
+                ok &= c.New>=16 && c.FarCompared>=50 && c.Matched>=25 && c.Missing==0 && c.Repeated==0 && c.MaximumDistance>=768 &&
+                    retreatMaximum>=768 && returnMinimum<retreatMaximum-128 && flightBlockedSeconds<2 &&
+                    !player.Controls.NoClip && player.Controls.IsFlying && highestY-lowestY<.75;
+            }
+            else if (flight)
             {
                 double latestRefinement=refined.Count==0 ? 0 : refined.Values.Max();
                 result+=FormattableString.Invariant($" initial_cache_reads={initialCacheHits} cache_reads={readCache()} focal_normal={normalScale:F0} focal_zoom={zoomScale:F0} focal_wide={wideScale:F0} sampled_targets={targets.Count} initially_finest={initiallyFinest.Count} refined_in_hold={refined.Count} latest_refinement_s={latestRefinement:F4} lost_in_hold={lostInHold.Count} projection_change_s={projectionLatency:F4}");
@@ -441,6 +490,13 @@ public sealed class MotionProbe : ModSystem
                 -0.25*focal*rot[4]/(rot[5]*proj[0]),fb.Height,entity.OnGround,jumpDown),fb.Width);
             nearCoverage??=new(api);
             nearCoverage.Capture(frame,now,fb.FboId,fb.Width,fb.Height,cam,rot,proj,api.Settings.Int["viewDistance"]);
+        }
+        if(retreatChecks!=null)
+        {
+            var depth=Field(renderer,"depth")!;
+            int texture=(int)depth.GetType().GetProperty("Texture")!.GetValue(depth)!;
+            retreatChecks.Capture(frame,now,phase,cam,rot,proj,fb.FboId,texture,fb.Width,fb.Height,
+                api.Settings.Int["viewDistance"],detail,renderer!);
         }
         if (pickTargets && now-stoppedAt>=.5)
         {
@@ -565,7 +621,8 @@ public sealed class MotionProbe : ModSystem
     private void Finish(bool ok,string message)
     {
         if (finished) return;
-        finished=true; SetForward(false); SetKey(GlKeys.Space,false,ref jumpDown);
+        finished=true; SetForward(false); SetKey(GlKeys.S,false,ref backward); SetKey(GlKeys.Space,false,ref jumpDown);
+        if(retreatChecks!=null) { retreatChecks.Write(output); retreatChecks.Dispose(); retreatChecks=null; }
         var pressure=typeof(MotionProbe).Assembly.GetType("TerraVista.WorldgenBackpressure")??
             AppDomain.CurrentDomain.GetAssemblies().Select(a=>a.GetType("TerraVista.WorldgenBackpressure")).FirstOrDefault(t=>t!=null);
         if(pressure!=null)

@@ -37,6 +37,9 @@ internal sealed class HorizonView
     public readonly HorizonTile[] SurveyTiles;
     public readonly HashSet<HorizonTile> SurveySelected;
     public readonly bool SurveyAssistance;
+    // Cached observations need the same distant mesh path without a server
+    // survey channel. Assistance controls network requests, not local display.
+    public readonly bool SurveyRendering;
     public readonly HashSet<HorizonTile> Resident;
     public readonly ColumnPos[] Requests;
     public readonly int CenterX, CenterZ, Native, MapX, MapZ, Altitude, CullRadius, Heading, Pitch;
@@ -137,18 +140,10 @@ internal sealed class HorizonView
     }
     // Fine columns can arrive independently. Keep their upload and rebuild
     // footprint small, while distant patches continue to batch many columns.
-    // Once a 16-block footprint is at most two pixels wide, batch the same
-    // profile meshes by save page. Geometry and sampled heights stay identical.
-    private bool DrawSurveyPage(HorizonTile page)
-    {
-        double limit=Math.Max(4096,8d*ProjectionScale);
-        return ProjectionScale>0 && page.DistanceSquared(CenterX,CenterZ,CameraMargin)+(double)Altitude*Altitude>=limit*limit;
-    }
-
     public HorizonTile SurveyTile(ColumnPos p)
     {
         var page=WorldSurvey.Tile(p);
-        if (!SurveyAssistance || DrawSurveyPage(page)) return page;
+        if (!SurveyRendering) return page;
         var patch=WorldSurvey.MeshTile(p);
         int size=SurveyResolution(patch)<=2 ? 64 : patch.Size;
         return new(p.X*32 & -size,p.Z*32 & -size,size);
@@ -187,7 +182,7 @@ internal sealed class HorizonView
     // Elsewhere the survey parent remains the owner until a leaf is in this band.
     public bool Refines(HorizonTile t)
     {
-        if (!SurveyAssistance && (Overview || halfWidth<RefinementRadius)) return true;
+        if (!SurveyRendering && (Overview || halfWidth<RefinementRadius)) return true;
         double near=t.DistanceSquared(CenterX,CenterZ);
         double dx=Math.Max(Math.Abs(t.X-CenterX),Math.Abs(t.X+t.Size-CenterX));
         double dz=Math.Max(Math.Abs(t.Z-CenterZ),Math.Abs(t.Z+t.Size-CenterZ));
@@ -237,6 +232,7 @@ internal sealed class HorizonView
         // supplies finer-than-tile geometry beyond this bounded model band.
         DetailRadius=Math.Max(native+128,projectionScale>0 ? (Math.Clamp(projectionScale/4,128,512)+63)&-64 : 0);
         SurveyAssistance=surveyAssistance && assistance && (!overview || fullWorldLoad);
+        SurveyRendering=!overview || fullWorldLoad;
         this.forwardX=forwardX;
         this.forwardZ=forwardZ;
         double horizontal=Math.Max(0,Math.Cos(pitch));
@@ -261,7 +257,7 @@ internal sealed class HorizonView
             bool projectedSplit=projectionScale>0 ? ProjectedPixels(t.Step,near)>8 : near<t.Size*2.5;
             // A survey parent and a partially ready native-model tile must
             // have different GPU slots for per-column coverage to select both.
-            bool sharesSurveySlot=SurveyAssistance && t.Size<=WorldSurvey.MeshSize &&
+            bool sharesSurveySlot=SurveyRendering && t.Size<=WorldSurvey.MeshSize &&
                 t.Size==SurveyTile(ColumnPos.At(t.X,t.Z)).Size && Refines(t);
             if (!surveyLeaf && t.Size > HorizonTile.MinSize && (sharesSurveySlot || t.Size>512 || (projectedSplit && (handoff || t.Size>256)) ||
                 handoff && t.Size>128 && near<=VolumeRange ||
@@ -314,14 +310,9 @@ internal sealed class HorizonView
             SurveyPages=overview && !fullWorldLoad ? [] : Resident.Where(t=>t.Size==WorldSurvey.Size).ToArray();
             Array.Sort(SurveyPages,(a,b)=>WorldSurvey.PageOrder(a,b,x,z));
             var surveyTiles=new List<HorizonTile>();
-            if (SurveyAssistance)
+            if (SurveyRendering)
                 foreach (var page in SurveyPages)
                 {
-                    if (DrawSurveyPage(page))
-                    {
-                        surveyTiles.Add(page);
-                        continue;
-                    }
                     for (int dz=0;dz<WorldSurvey.Size;dz+=WorldSurvey.MeshSize)
                     for (int dx=0;dx<WorldSurvey.Size;dx+=WorldSurvey.MeshSize)
                     {
@@ -338,7 +329,7 @@ internal sealed class HorizonView
                         }
                     }
                 }
-            SurveyTiles=SurveyAssistance ? surveyTiles.OrderBy(t=>t.DistanceSquared(x,z)).ToArray() : SurveyPages;
+            SurveyTiles=SurveyRendering ? surveyTiles.OrderBy(t=>t.DistanceSquared(x,z)).ToArray() : SurveyPages;
             BuildOrder=Tiles.Where(t=>(overview || t.Size!=WorldSurvey.Size) && Refines(t))
                 .OrderBy(t=>Priority(t.X+t.Size/2,t.Z+t.Size/2)).ToArray();
         }
