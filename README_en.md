@@ -22,11 +22,13 @@ Press **V** in a world. You can switch tabs while editing. Select **Apply** to s
 | --- | --- | --- |
 | Terrain | Render radius (256–36,864 blocks), preload distance (0–4,096 blocks), server requests, full-map loading | In the current world |
 | Textures | Distant texture optimization, caching, maximum and minimum resolution, screen-space scaling, mipmap filtering | In the current world |
-| Server | Terrain assistance, missing column generation, maximum request distance, concurrent column requests | After restarting the server or reopening a singleplayer world |
+| Server | Terrain assistance, missing-column generation policy, maximum request distance, concurrent column requests | After restarting the server or reopening a singleplayer world |
 
 Under **V → Textures**, enable distant texture optimization, caching and screen-space scaling. Set the minimum to **1×1**, the maximum to **Native**, then select **Apply**. These are the defaults. Readable faces use native textures and distant surfaces progressively use each material's own color. Foliage, ice and water retain native alpha, with separate colors for grass tops and sides. A fixed **1×1** maximum uses the material palette and skips the detail atlas.
 
 Client settings are saved in `ModConfig/terravista.json`. The Server tab reads `ModConfig/terravista-server.json` from the connected server. Players with the `controlserver` privilege can edit it. Older servers and servers without TerraVista show an availability notice.
+
+Under **V → Server → Map pregeneration**, enter **0** for the full map or a radius in blocks for a square around the map centre. **Start / resume** and **Pause** take effect immediately. The progress bar shows completed columns and the number in flight. All players can view progress. Admins can control the task, which continues when the window closes.
 
 ## Commands
 

@@ -1,3 +1,4 @@
+using System.Globalization;
 using Vintagestory.API.Client;
 using Vintagestory.API.Config;
 
@@ -22,6 +23,9 @@ internal sealed class TerraVistaSettingsDialog : GuiDialog
     private HorizonServerConfig? serverDraft;
     private int requestId;
     private string serverStatus = "";
+    private string preloadRadius = "0";
+    private long preloadListener, nextPreloadRead;
+    private bool preloadActionPending;
     private GuiElementToggleButton? pressedPage;
 
     public TerraVistaSettingsDialog(ICoreClientAPI api, HorizonClient horizon) : base(api)
@@ -30,7 +34,7 @@ internal sealed class TerraVistaSettingsDialog : GuiDialog
         this.horizon = horizon;
     }
 
-    private static string T(string key) => Lang.Get("terravista:" + key);
+    private static string T(string key, params object[] args) => Lang.Get("terravista:" + key, args);
 
     public override void OnGuiOpened()
     {
@@ -38,7 +42,10 @@ internal sealed class TerraVistaSettingsDialog : GuiDialog
         client = horizon.Settings.Normalized();
         server = null;
         serverDraft = null;
+        preloadRadius = "0";
+        preloadActionPending = false;
         horizon.ServerSettingsReceived += ReceiveServerSettings;
+        preloadListener = api.Event.RegisterGameTickListener(_ => PollPreload(), 1000);
         ComposePage();
         base.OnGuiOpened();
     }
@@ -46,6 +53,7 @@ internal sealed class TerraVistaSettingsDialog : GuiDialog
     public override void OnGuiClosed()
     {
         horizon.ServerSettingsReceived -= ReceiveServerSettings;
+        api.Event.UnregisterGameTickListener(preloadListener);
         requestId++; // A delayed read belongs to the dialog session that requested it.
         pressedPage = null;
         ClearComposers();
@@ -55,20 +63,57 @@ internal sealed class TerraVistaSettingsDialog : GuiDialog
     private void SelectPage(int index)
     {
         page = (Page)index;
-        if (page == Page.Server && server == null)
-        {
-            bool requested = horizon.RequestServerSettings(new() { Id = ++requestId });
-            serverStatus = requested ? "server-loading" : "server-unavailable";
-        }
+        if (page == Page.Server && !preloadActionPending && (server == null || server.Preload != null))
+            RequestPreload(PreloadAction.Status);
         ComposePage();
+    }
+
+    private void PollPreload()
+    {
+        if (page != Page.Server || Environment.TickCount64 < nextPreloadRead) return;
+        if (server?.Preload != null || server == null && serverStatus == "server-loading")
+            RequestPreload(PreloadAction.Status);
+    }
+
+    private void RequestPreload(PreloadAction action, int radius = 0)
+    {
+        var request = new ServerSettingsRequest { Id = ++requestId, PreloadAction = action, RadiusBlocks = radius };
+        bool sent = horizon.RequestServerSettings(request);
+        serverStatus = sent ? "server-loading" : "server-unavailable";
+        preloadActionPending = sent && action != PreloadAction.Status;
+        // Allow one outstanding read. A lost action acknowledgement is recovered with a status read.
+        nextPreloadRead = Environment.TickCount64 + (action == PreloadAction.Status ? 1200 : 10000);
+        if (page == Page.Server && SingleComposer?.GetElement("preload-bar") != null)
+            UpdatePreload(SingleComposer);
     }
 
     private void ReceiveServerSettings(ServerSettingsReply reply)
     {
         if (reply.Id != requestId || reply.Result != SettingsResult.Read) return;
-        server = reply;
-        serverDraft = reply.Config with {};
-        if (page == Page.Server) ComposePage();
+        var old = server?.Preload;
+        bool rebuild = server == null || server.CanEdit != reply.CanEdit || (old == null) != (reply.Preload == null);
+        if (server == null)
+        {
+            server = reply;
+            serverDraft = reply.Config with {};
+        }
+        else
+        {
+            // Keep the revision against which the user's configuration draft was edited.
+            server.CanEdit = reply.CanEdit;
+            server.Preload = reply.Preload;
+        }
+        if (reply.Preload is {} p && (old?.RadiusBlocks != p.RadiusBlocks ||
+            p.State == PreloadState.Running && old?.State != p.State))
+            preloadRadius = p.RadiusBlocks.ToString(CultureInfo.InvariantCulture);
+        preloadActionPending = false;
+        serverStatus = "";
+        nextPreloadRead = Environment.TickCount64 + 1000;
+        if (page != Page.Server) return;
+        if (rebuild) ComposePage();
+        else if (reply.Preload != null) UpdatePreload(SingleComposer);
+        if (reply.Preload?.Error is { Length: > 0 } error)
+            capi.TriggerIngameError(this, Hotkey, T(error));
     }
 
     private bool Apply()
@@ -122,8 +167,9 @@ internal sealed class TerraVistaSettingsDialog : GuiDialog
                 AddServer(composer);
                 break;
         }
-        composer.AddSmallButton(Lang.Get("Cancel"), TryClose, ElementBounds.Fixed(0, ContentY(335), 100, 28), key: "cancel")
-            .AddSmallButton(T("apply"), Apply, ElementBounds.Fixed(Width-100, ContentY(335), 100, 28), key: "apply")
+        int footer = page == Page.Server && server != null ? (server.Preload == null ? 370 : 433) : 335;
+        composer.AddSmallButton(Lang.Get("Cancel"), TryClose, ElementBounds.Fixed(0, ContentY(footer), 100, 28), key: "cancel")
+            .AddSmallButton(T("apply"), Apply, ElementBounds.Fixed(Width-100, ContentY(footer), 100, 28), key: "apply")
             .EndChildElements();
         composer.OnComposed += () =>
         {
@@ -131,6 +177,7 @@ internal sealed class TerraVistaSettingsDialog : GuiDialog
                 composer.GetToggleButton(PageButtons[i]).SetValue((int)page == i);
         };
         SingleComposer = composer.Compose();
+        if (page == Page.Server && server?.Preload != null) UpdatePreload(composer, initial: true);
     }
 
     public override void OnMouseDown(MouseEvent args)
@@ -240,6 +287,8 @@ internal sealed class TerraVistaSettingsDialog : GuiDialog
             AddNote(composer, T("server-readonly"), 228, "server-access");
         }
         AddNote(composer, T(server.RestartPending ? "server-pending" : "server-restart"), 281, "server-status");
+        if (server.Preload == null) AddNote(composer, T("preload-unsupported"), 324, "preload-unavailable");
+        else AddPreload(composer);
 
         void AddValue(string key, int y, string value)
         {
@@ -247,6 +296,81 @@ internal sealed class TerraVistaSettingsDialog : GuiDialog
             AddHoverLabel(composer, key, ElementBounds.Fixed(0, ContentY(y), Width-115, 27));
             composer.AddStaticText(value, font, ElementBounds.Fixed(Width-115, ContentY(y), 115, 27), key: key + "-value");
         }
+    }
+
+    private void AddPreload(GuiComposer composer)
+    {
+        const int right = 132;
+        AddHoverLabel(composer, "server-preload", ElementBounds.Fixed(0, ContentY(326), 175, 25));
+        AddHoverLabel(composer, "preload-area", ElementBounds.Fixed(188, ContentY(326), 200, 25));
+        composer.AddNumberInput(ElementBounds.Fixed(Width-90, ContentY(322), 90, 27), text =>
+        {
+            if (preloadRadius == text) return;
+            preloadRadius = text;
+            if (SingleComposer == composer) UpdatePreload(composer);
+        }, CairoFont.WhiteSmallText(), "preload-area-input");
+        var input = composer.GetNumberInput("preload-area-input");
+        input.IntMode = true;
+        input.Interval = 32;
+        input.SetValue(preloadRadius);
+
+        composer.AddSmallButton(T("preload-start"), () => ControlPreload(PreloadAction.Start),
+                ElementBounds.Fixed(0, ContentY(356), right-12, 27), key: "preload-start")
+            .AddSmallButton(T("preload-pause"), () => ControlPreload(PreloadAction.Pause),
+                ElementBounds.Fixed(0, ContentY(389), right-12, 27), key: "preload-pause")
+            .AddDynamicText("", CairoFont.WhiteSmallText(), ElementBounds.Fixed(right, ContentY(355), Width-right, 24), "preload-state")
+            .AddStatbar(ElementBounds.Fixed(right, ContentY(381), Width-right, 11), [0.40, 0.67, 0.37], "preload-bar")
+            .AddDynamicText("", CairoFont.WhiteDetailText(), ElementBounds.Fixed(right, ContentY(396), Width-right, 24), "preload-counts");
+        var bar = composer.GetStatbar("preload-bar");
+        bar.SetLineInterval(float.MaxValue);
+        bar.ShowValueOnHover = false;
+    }
+
+    private bool ControlPreload(PreloadAction action)
+    {
+        if (server is not { CanEdit: true, Preload: {} } || preloadActionPending) return true;
+        int radius = 0;
+        if (action == PreloadAction.Start && !int.TryParse(preloadRadius, NumberStyles.None, CultureInfo.InvariantCulture, out radius))
+            return true;
+        RequestPreload(action, radius);
+        return true;
+    }
+
+    private void UpdatePreload(GuiComposer composer, bool initial = false)
+    {
+        var progress = server!.Preload!;
+        var input = composer.GetNumberInput("preload-area-input");
+        if (input.GetText() != preloadRadius) input.SetValue(preloadRadius);
+        bool online = serverStatus != "server-unavailable";
+        bool canManage = online && server.CanEdit && !preloadActionPending;
+        bool running = progress.State == PreloadState.Running;
+        bool valid = int.TryParse(preloadRadius, NumberStyles.None, CultureInfo.InvariantCulture, out int radius);
+        bool sameArea = ((long)radius + 31) / 32 == ((long)progress.RadiusBlocks + 31) / 32;
+        input.Enabled = canManage && !running;
+        composer.GetButton("preload-start").Enabled = canManage && !running && valid && progress.GenerationEnabled &&
+            (progress.State != PreloadState.Complete || !sameArea);
+        composer.GetButton("preload-pause").Enabled = canManage && running;
+
+        double percent = progress.Total > 0 ? 100d * progress.Completed / progress.Total : 0;
+        string state = progress.State switch
+        {
+            PreloadState.Running => "preload-running",
+            PreloadState.Paused => "preload-paused",
+            PreloadState.Complete => "preload-complete",
+            _ => "preload-idle"
+        };
+        string percentText = percent is > 0 and < 0.1 ? $"<{0.1:0.0}" : (Math.Floor(percent * 10) / 10).ToString("0.#");
+        string caption = T(state, percentText);
+        if (!online) caption = T("server-unavailable");
+        else if (!progress.GenerationEnabled) caption = progress.State == PreloadState.Idle
+            ? T("preload-disabled") : T("preload-disabled-state", caption);
+        else if (!valid && input.Enabled) caption = T("preload-invalid-radius");
+        composer.GetDynamicText("preload-state").SetNewText(caption);
+        composer.GetDynamicText("preload-counts").SetNewText(progress.State == PreloadState.Idle
+            ? T("preload-map-columns", progress.Total)
+            : T("preload-counts", progress.Completed, progress.Total, progress.InFlight));
+        var bar = composer.GetStatbar("preload-bar");
+        if (initial || bar.GetValue() != (float)percent) bar.SetValues((float)percent, 0, 100);
     }
 
     private static void AddNote(GuiComposer composer, string text, int y, string? key = null) =>

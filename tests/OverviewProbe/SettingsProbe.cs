@@ -30,10 +30,11 @@ public sealed class SettingsProbe : ModSystem
     public override void StartClientSide(ICoreClientAPI client)
     {
         mode = Environment.GetEnvironmentVariable("TERRAVISTA_SETTINGS_TEST") ?? "";
-        if (mode is not ("admin" or "readonly" or "unavailable")) return;
+        if (mode is not ("admin" or "readonly" or "unavailable" or "preload" or "preload-readonly" or "preload-disabled" or "preload-legacy")) return;
         api = client;
         game = (ClientMain)api.World;
-        var steps = Exercise().GetEnumerator();
+        bool testPreload = mode.StartsWith("preload", StringComparison.Ordinal);
+        var steps = (testPreload ? ExercisePreload() : Exercise()).GetEnumerator();
         var elapsed = Stopwatch.StartNew();
         bool done = false;
         api.Event.RegisterRenderer(new DummyRenderer { RenderOrder = 2.04, RenderRange = 100000, action = _ =>
@@ -60,7 +61,8 @@ public sealed class SettingsProbe : ModSystem
             catch (Exception e) { result = "FAIL " + e; }
             done = true;
             steps.Dispose();
-            OverviewProbe.ExitAfterSave(game, () => File.WriteAllText(Path.Combine(GamePaths.DataPath, "settings-result.txt"), result));
+            string file = testPreload ? "result.txt" : "settings-result.txt";
+            OverviewProbe.ExitAfterSave(game, () => File.WriteAllText(Path.Combine(GamePaths.DataPath, file), result));
         }, 150);
     }
 
@@ -77,22 +79,122 @@ public sealed class SettingsProbe : ModSystem
         element.OnFocusGained();
         element.OnKeyDown(api, new KeyEvent { KeyCode = (int)button });
     }
-    private void Tab(int index)
+    private void Click(string key)
     {
-        var dialog = api.Gui.OpenedGuis.Single(d => d.GetType().FullName == "TerraVista.TerraVistaSettingsDialog");
-        var button = Window.GetToggleButton(index switch
-        {
-            0 => "tab-terrain-button",
-            1 => "tab-textures-button",
-            _ => "tab-server-button"
-        });
-        int x = (int)(button.Bounds.renderX + button.Bounds.OuterWidth / 2);
-        int y = (int)(button.Bounds.renderY + button.Bounds.OuterHeight / 2);
-        dialog.OnMouseDown(new MouseEvent(x, y, EnumMouseButton.Left, 0));
-        dialog.OnMouseUp(new MouseEvent(x, y, EnumMouseButton.Left, 0));
+        var bounds = Window.GetElement(key).Bounds;
+        int x = (int)(bounds.renderX + bounds.OuterWidth / 2);
+        int y = (int)(bounds.renderY + bounds.OuterHeight / 2);
+        SettingsDialog.OnMouseDown(new MouseEvent(x, y, EnumMouseButton.Left, 0));
+        SettingsDialog.OnMouseUp(new MouseEvent(x, y, EnumMouseButton.Left, 0));
     }
+    private void Tab(int index) => Click(index switch { 0 => "tab-terrain-button", 1 => "tab-textures-button", _ => "tab-server-button" });
     private string Message(string key) => Window.GetStaticText(key).GetText();
     private void Log(string value) => File.AppendAllText(Path.Combine(GamePaths.DataPath, "settings-test.txt"), value + Environment.NewLine);
+
+    private IEnumerable<int> ExercisePreload()
+    {
+        OpenSettings(); Tab(2);
+        while (Message("server-status") == Lang.Get("terravista:server-loading")) yield return 0;
+        if (mode == "preload-legacy")
+        {
+            Check(Window.GetElement("server-radius") != null && Window.GetElement("preload-start") == null &&
+                Message("preload-unavailable") == Lang.Get("terravista:preload-unsupported"), "Legacy settings server lost its config or exposed an unsupported control");
+            CloseSettings();
+            yield break;
+        }
+        Check(Window.GetElement("preload-bar") != null, "Missing progress bar");
+        var initial = File.ReadAllText(Config("terravista-server"));
+        var blocks = api.World.BlockAccessor;
+        long full = (long)(blocks.MapSizeX / 32) * (blocks.MapSizeZ / 32);
+        string Counts() => Window.GetDynamicText("preload-counts").GetText();
+        float Percent() => Window.GetStatbar("preload-bar").GetValue();
+        bool Enabled(string key) => Window.GetButton(key).Enabled;
+        void Radius(string value) => Window.GetNumberInput("preload-area-input").SetValue(value);
+        if (mode is "preload-readonly" or "preload-disabled")
+        {
+            bool readOnly = mode == "preload-readonly";
+            Check(!Enabled("preload-start") && !Enabled("preload-pause"), "Unavailable actions must be disabled");
+            if (readOnly) Check(!Window.GetNumberInput("preload-area-input").Enabled && Window.GetElement("server-access") != null, "Read-only access");
+            else Check(Window.GetDynamicText("preload-state").GetText() == Lang.Get("terravista:preload-disabled"), "Server did not show the active generation policy");
+            // Exercise the server's permission/config check even when the UI blocks the action.
+            var system = api.ModLoader.Systems.Single(s => s.GetType().FullName == "TerraVista.TerraVistaSystem");
+            var horizon = Field(system, "horizon")!;
+            var send = horizon.GetType().GetMethod("RequestServerSettings")!;
+            var type = send.GetParameters()[0].ParameterType;
+            var request = Activator.CreateInstance(type, nonPublic: true)!;
+            type.GetProperty("Id")!.SetValue(request, Field(SettingsDialog,"requestId"));
+            var action = type.GetProperty("PreloadAction")!;
+            action.SetValue(request, Enum.Parse(action.PropertyType, "Start"));
+            Check((bool)send.Invoke(horizon, [request])!, "Settings channel disconnected");
+            while (true)
+            {
+                var reply = Field(SettingsDialog, "server")!;
+                var live = reply.GetType().GetProperty("Preload")!.GetValue(reply)!;
+                if (live.GetType().GetProperty("Error")!.GetValue(live) is string error)
+                {
+                    Check(error == (readOnly ? "preload-denied" : "preload-disabled") &&
+                        live.GetType().GetProperty("State")!.GetValue(live)!.ToString() == "Idle", "Server accepted a prohibited start");
+                    break;
+                }
+                yield return 0;
+            }
+            CloseSettings();
+            yield break;
+        }
+        Check(Enabled("preload-start") && !Enabled("preload-pause") && Percent() == 0 &&
+            Counts() == Lang.Get("terravista:preload-map-columns", full), "Idle map count and controls");
+        var bar = Window.GetStatbar("preload-bar").Bounds;
+        foreach (string key in new[] {"preload-start","preload-pause"})
+        {
+            var button = Window.GetButton(key).Bounds;
+            Check(button.renderX + button.OuterWidth <= bar.renderX, "The action buttons must be left of the bar");
+        }
+        Radius("-1"); Check(!Enabled("preload-start"), "Invalid radius enabled Start");
+        Radius("192");
+        Press("server-columns", GlKeys.Right);
+        int draft = Window.GetSlider("server-columns").GetValue();
+        var composer = Window;
+        Click("preload-start");
+        while (!Enabled("preload-pause") || Percent() == 0) yield return 0;
+        Check(ReferenceEquals(Window, composer) && Window.GetSlider("server-columns").GetValue() == draft &&
+            !Window.GetNumberInput("preload-area-input").Enabled && !Enabled("preload-start"), "Polling replaced the draft or running controls");
+        Log("Running " + Counts());
+        screenshot = "settings-preload-running";
+        while (screenshot != null) yield return 0;
+        Click("preload-pause");
+        while (!Enabled("preload-start")) yield return 0;
+        float paused = Percent();
+        Check(!Enabled("preload-pause") && paused is > 0 and < 100, "Pause did not preserve partial progress");
+        Log("Paused " + Counts());
+        Tab(0); Tab(2);
+        Check(Window.GetNumberInput("preload-area-input").GetText() == "192" && Window.GetSlider("server-columns").GetValue() == draft,
+            "Scope or draft lost after switching pages");
+        Click("preload-start");
+        while (!Enabled("preload-pause") || Percent() <= paused) yield return 0;
+        api.SendChatMessage("/terravista preload stop");
+        while (!Enabled("preload-start")) yield return 0;
+        Log("Resumed in the window and paused via chat " + Counts());
+        api.SendChatMessage("/terravista preload start 32");
+        while (Percent() != 100) yield return 0;
+        Check(Counts() == Lang.Get("terravista:preload-counts",9,9,0) &&
+            Window.GetNumberInput("preload-area-input").GetText() == "32" && !Enabled("preload-start"), "Chat job and UI completion disagree");
+        CloseSettings(); OpenSettings(); Tab(2);
+        while (Window.GetElement("preload-bar") == null) yield return 0;
+        Check(Percent() == 100 && initial == File.ReadAllText(Config("terravista-server")), "Reopening lost progress or wrote the settings draft");
+        Radius("0"); Click("preload-start");
+        while (!Enabled("preload-pause")) yield return 0;
+        CloseSettings();
+        for (int i=0;i<12;i++) yield return 0;
+        OpenSettings(); Tab(2);
+        while (Window.GetElement("preload-bar") == null || !Enabled("preload-pause") || Percent() <= 0) yield return 0;
+        Click("preload-pause");
+        while (!Enabled("preload-start")) yield return 0;
+        var snapshot = Field(SettingsDialog, "server")!;
+        var progress = snapshot.GetType().GetProperty("Preload")!.GetValue(snapshot)!;
+        Check((long)progress.GetType().GetProperty("Total")!.GetValue(progress)! == full, "Zero radius did not select the whole world");
+        Log("Full map, progress retained while closed " + Counts());
+        CloseSettings();
+    }
 
     private IEnumerable<int> Exercise()
     {

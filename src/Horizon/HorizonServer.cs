@@ -158,7 +158,8 @@ public sealed class HorizonServer : ModSystem
         settingsChannel.SendPacket(new ServerSettingsReply
         {
             Id = request.Id, Config = savedSettings, Revision = settingsRevision, CanEdit = canEdit,
-            RestartPending = savedSettings != activeSettings, Result = result
+            RestartPending = savedSettings != activeSettings, Result = result,
+            Preload = request.Update == null ? preload?.Handle(request.PreloadAction, request.RadiusBlocks, canEdit) : null
         }, player);
     }
 
@@ -477,6 +478,8 @@ internal sealed class ServerSettingsRequest
     [ProtoMember(1)] public int Id { get; set; }
     [ProtoMember(2)] public int Revision { get; set; }
     [ProtoMember(3)] public HorizonServerConfig? Update { get; set; }
+    [ProtoMember(4)] public PreloadAction PreloadAction { get; set; }
+    [ProtoMember(5)] public int RadiusBlocks { get; set; }
 }
 
 internal enum SettingsResult { Read, Saved, Denied, Conflict, WriteFailed }
@@ -490,4 +493,5 @@ internal sealed class ServerSettingsReply
     [ProtoMember(4)] public bool CanEdit { get; set; }
     [ProtoMember(5)] public bool RestartPending { get; set; }
     [ProtoMember(6)] public SettingsResult Result { get; set; }
+    [ProtoMember(7)] public PreloadProgress? Preload { get; set; }
 }

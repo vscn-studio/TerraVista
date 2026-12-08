@@ -1,3 +1,4 @@
+using ProtoBuf;
 using Vintagestory.API.Common;
 using Vintagestory.API.Server;
 
@@ -62,8 +63,34 @@ internal sealed class ServerPreload(ICoreServerAPI api,HorizonServerConfig confi
         if (area!=null) { area.Active=false; Save(); }
         return Status();
     }
+    private PreloadState State => area == null ? PreloadState.Idle : area.Completed == area.Total ? PreloadState.Complete :
+        area.Active ? PreloadState.Running : PreloadState.Paused;
+
     private TextCommandResult Status() => TextCommandResult.Success(area==null ? "TerraVista preload idle." :
-        $"TerraVista preload {(area.Completed==area.Total ? "complete" : area.Active ? "running" : "paused")}: {area.Completed}/{area.Total} columns, {pending.Count} in flight.");
+        $"TerraVista preload {State.ToString().ToLowerInvariant()}: {area.Completed}/{area.Total} columns, {pending.Count} in flight.");
+
+    internal PreloadProgress Handle(PreloadAction action, int radiusBlocks, bool canManage)
+    {
+        string? error = null;
+        if (action != PreloadAction.Status)
+        {
+            if (!canManage) error = "preload-denied";
+            else if (action is not (PreloadAction.Start or PreloadAction.Pause)) error = "preload-unsupported";
+            else if (action == PreloadAction.Start && !config.GenerateMissingColumns) error = "preload-disabled";
+            else if (action == PreloadAction.Start && radiusBlocks < 0) error = "preload-invalid-radius";
+            else if (action == PreloadAction.Start && area?.Active == true &&
+                (long)((radiusBlocks + 31L) / 32) != area.Radius) error = "preload-busy";
+            else if (action == PreloadAction.Start) Start(radiusBlocks);
+            else Pause();
+        }
+        return new PreloadProgress
+        {
+            State = State, Completed = area?.Completed ?? 0,
+            Total = area?.Total ?? (long)(api.WorldManager.MapSizeX / 32) * (api.WorldManager.MapSizeZ / 32),
+            InFlight = pending.Count, RadiusBlocks = (int)Math.Min(int.MaxValue, (area?.Radius ?? 0) * 32L),
+            GenerationEnabled = config.GenerateMissingColumns, Error = error
+        };
+    }
 
     public void Tick(long now,int available)
     {
@@ -103,4 +130,19 @@ internal sealed class ServerPreload(ICoreServerAPI api,HorizonServerConfig confi
             world.LoadChunkColumn(p.X,p.Z,false);
         }
     }
+}
+
+internal enum PreloadAction { Status, Start, Pause }
+internal enum PreloadState { Idle, Running, Paused, Complete }
+
+[ProtoContract]
+internal sealed class PreloadProgress
+{
+    [ProtoMember(1)] public PreloadState State { get; set; }
+    [ProtoMember(2)] public long Completed { get; set; }
+    [ProtoMember(3)] public long Total { get; set; }
+    [ProtoMember(4)] public int InFlight { get; set; }
+    [ProtoMember(5)] public int RadiusBlocks { get; set; }
+    [ProtoMember(6)] public bool GenerationEnabled { get; set; }
+    [ProtoMember(7)] public string? Error { get; set; }
 }
