@@ -4,6 +4,7 @@ namespace TerraVista;
 
 internal static class VoxelMesher
 {
+    [ThreadStatic] private static Face[]? faceScratch;
     // Side ordering is shared with the surface shader.
     private static readonly (int X,int Y,int Z)[] Offsets = [(0,1,0),(-1,0,0),(1,0,0),(0,0,-1),(0,0,1),(0,-1,0)];
     private static int Color(int rgb) => unchecked((int)0xff000000) | ((rgb & 255)<<16) | (rgb & 0xff00) | (rgb>>16);
@@ -18,7 +19,9 @@ internal static class VoxelMesher
         bool fineModels=view?.NeedsFineModels(tile)??true;
         bool farModels=view?.UsesFarModels(tile)??false;
         var mesh=buffer?.Clear()??new MeshData(256,384,withUv:true,withRgba:true,withFlags:true);
-        var faces=new Face[6*1024];
+        var faces=faceScratch??=new Face[6*1024];
+        // Also clear after a previous build aborted at its geometry budget.
+        Array.Clear(faces);
         int min=int.MaxValue,max=0,witness=0,count=0;
         byte[]? quality=null;
         var heights=new ushort[cols*cols];

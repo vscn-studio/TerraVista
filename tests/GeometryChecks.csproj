@@ -16,6 +16,7 @@
     <Compile Include="../src/Horizon/WorldSurvey.cs;../src/Horizon/SurveyMesher.cs" />
     <Compile Include="../src/Horizon/SurveyVoxels.cs" />
     <Compile Include="../src/Horizon/ExteriorAir.cs" />
+    <Compile Include="../src/Horizon/GenerationBudget.cs" />
     <Compile Include="../src/Horizon/ModelSpriteIndex.cs" />
     <Compile Include="../src/Horizon/SurfaceMap.cs" />
     <Compile Include="../src/Horizon/IncompleteColumns.cs" />

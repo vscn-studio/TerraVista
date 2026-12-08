@@ -6,6 +6,7 @@ internal static class LoadingRegressionChecks
     private static void Check(bool value,string message) { if(!value) throw new Exception(message); }
     public static void Run()
     {
+        RetreatChecks.Run();
         var models=new VoxelModels([new(true,false,false,false,false,0),
             new(false,false,false,false,false,0x416e88,LiquidInset:.125f,Water:true),
             new(false,false,false,false,false,0x416e88,LiquidInset:.625f,Water:true)],[]);

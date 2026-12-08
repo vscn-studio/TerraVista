@@ -61,6 +61,10 @@ public sealed class MotionProbe : ModSystem
     private IEnumerator<bool>? materialAudit;
     private bool auditStarted,auditDone;
     private bool zoomImageSaved,wideImageSaved;
+    private bool streamingFlight;
+    private readonly Dictionary<(int X,int Z),double> seenColumns=[];
+    private readonly List<(double Time,int Seen,int Retreating,int Missing)> residency=[];
+    private int lostRetreatSamples;
     private readonly TaauChecks taauChecks=new();
     private const BindingFlags Members=BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic;
     private static object? Field(object? o,string name)=>o?.GetType().GetField(name,Members)?.GetValue(o);
@@ -74,6 +78,7 @@ public sealed class MotionProbe : ModSystem
         launchToProbe=(DateTime.UtcNow-process.StartTime.ToUniversalTime()).TotalSeconds;
         clock.Start();
         flight=Environment.GetEnvironmentVariable("TERRAVISTA_MOTION_ROUTE")=="Flight";
+        streamingFlight=flight && Environment.GetEnvironmentVariable("TERRAVISTA_STREAMING_FLIGHT")=="1";
         seconds=int.Parse(Environment.GetEnvironmentVariable("TERRAVISTA_TEST_SECONDS")??"60");
         telemetry.EnsureCapacity(Math.Min(32768,seconds*(flight?12:250)));
         oldFov=api.Settings.Int["fieldOfView"];
@@ -184,7 +189,7 @@ public sealed class MotionProbe : ModSystem
                     flightStart=CachedFlightStart(Math.Max(cam.Y,api.World.SeaLevel)+72) ??
                         new(cam.X,Math.Max(cam.Y,api.World.SeaLevel)+72,cam.Z);
                 }
-                flightStart.Y=Math.Max(flightStart.Y,api.World.BlockAccessor.MapSizeY+128);
+                flightStart.Y=Math.Max(flightStart.Y,streamingFlight ? api.World.SeaLevel+48 : api.World.BlockAccessor.MapSizeY+128);
                 yaw=MathF.Atan2(api.World.BlockAccessor.MapSizeX/2f-(float)flightStart.X,
                     api.World.BlockAccessor.MapSizeZ/2f-(float)flightStart.Z);
                 Teleport();
@@ -208,7 +213,7 @@ public sealed class MotionProbe : ModSystem
             {
                 if (now>=nextFlightMode)
                 {
-                    data.MoveSpeedMultiplier=2;
+                    data.MoveSpeedMultiplier=streamingFlight ? 6 : 2;
                     api.ChatCommands.ExecuteUnparsed(".lockfly 2",new TextCommandCallingArgs {
                         Caller=Caller.FromPlayer(api.World.Player,privileges:["*"]) });
                     nextFlightMode=now+2;
@@ -293,10 +298,11 @@ public sealed class MotionProbe : ModSystem
                 result+=FormattableString.Invariant($" initial_cache_reads={initialCacheHits} cache_reads={readCache()} focal_normal={normalScale:F0} focal_zoom={zoomScale:F0} focal_wide={wideScale:F0} sampled_targets={targets.Count} initially_finest={initiallyFinest.Count} refined_in_hold={refined.Count} latest_refinement_s={latestRefinement:F4} lost_in_hold={lostInHold.Count} projection_change_s={projectionLatency:F4}");
                 double wideLatency=wideReady.Values.DefaultIfEmpty(-1).Max();
                 result+=FormattableString.Invariant($" wide_new_cached={wideTargets.Count} wide_ready={wideReady.Count} wide_latest_s={wideLatency:F4}");
-                ok &= initialCacheHits>0 && targets.Count+initiallyFinest.Count>0 && zoomScale>1.6*normalScale && wideScale<.85*normalScale &&
+                result+=$" streaming={streamingFlight} tracked_cached={seenColumns.Count} retreat_missing_samples={lostRetreatSamples}";
+                ok &= initialCacheHits>0 && lostRetreatSamples==0 && (streamingFlight || targets.Count+initiallyFinest.Count>0) && zoomScale>1.6*normalScale && wideScale<.85*normalScale &&
                     projectionLatency>=0 && lostInHold.Count==0 && refined.Count==targets.Count && latestRefinement<=2.0 &&
-                    wideTargets.Count>0 && wideReady.Count==wideTargets.Count && wideLatency<=2.0 &&
-                    highestY-lowestY<.75 && lowestY>=api.World.BlockAccessor.MapSizeY+1;
+                    (streamingFlight || wideTargets.Count>0) && wideReady.Count==wideTargets.Count && wideLatency<=2.0 &&
+                    highestY-lowestY<.75 && lowestY>=(streamingFlight ? api.World.SeaLevel+48 : api.World.BlockAccessor.MapSizeY+1);
             }
             else
             {
@@ -434,6 +440,21 @@ public sealed class MotionProbe : ModSystem
             }
         }
         if (flight && now<nextTelemetry) return;
+        if(flight)
+        {
+            int retreating=0,missing=0;
+            foreach(var p in cachedColumns)
+            {
+                double distance=Math.Sqrt(Math.Pow(p.X*32+16-cam.X,2)+Math.Pow(p.Z*32+16-cam.Z,2));
+                var actual=detail(p.X,p.Z);
+                if(actual.TileStep>0 && (!seenColumns.TryGetValue(p,out double nearest) || distance<nearest)) seenColumns[p]=distance;
+                if(!seenColumns.TryGetValue(p,out double first) || distance<first+128 || distance<api.Settings.Int["viewDistance"]+128 || distance>16000) continue;
+                retreating++;
+                if(actual.TileStep==0) missing++;
+            }
+            lostRetreatSamples+=missing;
+            residency.Add((now,seenColumns.Count,retreating,missing));
+        }
         if (now>=nextTelemetry) { cacheHits=readCache(); nextTelemetry=now+.1; }
         telemetry.Add(new(frame,now,phase,entity.Pos.X,entity.Pos.Y,entity.Pos.Z,cam.Y,entity.Pos.Pitch,entity.Pos.Yaw,
             entity.OnGround,entity.Controls.Forward,api.Settings.Int["fieldOfView"],focal,cacheHits,distance,jumpDown,entity.Controls.Jump,
@@ -523,6 +544,11 @@ public sealed class MotionProbe : ModSystem
         renderCosts?.Dispose(); renderCosts=null;
         temporalFrames?.Dispose(); temporalFrames=null;
         timings.Write(output);
+        using(var outputResidency=File.CreateText(Path.Combine(output,"retreat-coverage.csv")))
+        {
+            outputResidency.WriteLine("t_s,seen_cached_columns,retreating_columns,missing_columns");
+            foreach(var row in residency) outputResidency.WriteLine(FormattableString.Invariant($"{row.Time:F4},{row.Seen},{row.Retreating},{row.Missing}"));
+        }
         using (var csv=File.CreateText(Path.Combine(output,"movement.csv")))
         {
             csv.WriteLine("frame,t_s,phase,feet_x,feet_y,feet_z,camera_y,pitch,yaw,on_ground,forward,fov_setting,projection_y_px,cache_reads,path_blocks,jump_key,jump_control,hit_wall,jump_attempts,jump_takeoffs,avoidance_turns,feet_in_liquid,swimming,shoreline_turns");

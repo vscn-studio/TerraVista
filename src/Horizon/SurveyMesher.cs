@@ -167,6 +167,7 @@ internal static class SurveyMesher
             // expanding occupied voxels or erasing measured air gaps.
             faces.Clear();
             if (Column(tile.X + cx, tile.Z + cz) is not { } column) continue;
+            int beforeFaces=mesh.IndicesCount+(rectangles?.Count??0)+flatWater.Count;
             bool hasFaces = false;
             // A leaf-level tile can still carry coarse voxel profiles. Those
             // profiles are suitable for distant silhouette, but using box
@@ -245,7 +246,11 @@ internal static class SurveyMesher
                     }
                 }
             }
-            if (hasFaces)
+            Emit(faces,true);
+            // A column containing only unresolved/hidden models is not a
+            // drawable replacement for its previous mesh. Data presence alone
+            // must not claim ownership and punch a hole in the fallback.
+            if (hasFaces && mesh.IndicesCount+(rectangles?.Count??0)+flatWater.Count>beforeFaces)
             {
                 int index=(cz/32)*span+cx/32;
                 mask[index]=1;
@@ -253,7 +258,6 @@ internal static class SurveyMesher
                 var center=column.Ray((16/column.Step)*(32/column.Step)+16/column.Step);
                 if (!center.IsEmpty) heights[index]=(ushort)center[^1].Top;
             }
-            Emit(faces,true);
         }
         Emit(flatWater,false);
 

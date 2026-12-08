@@ -75,7 +75,13 @@ internal sealed class GpuGeometry : IDisposable
     // arrays across producer/render threads rather than allocating LOH buffers
     // for every replacement mesh. Published GPU data no longer needs these.
     private static readonly object bufferLock=new();
-    private static readonly Dictionary<int,Stack<GeometryTexel[]>> buffers=[];
+    private sealed class BufferGroup
+    {
+        public readonly Stack<GeometryTexel[]> Arrays=new();
+        public long Touched;
+    }
+    private static readonly Dictionary<int,BufferGroup> buffers=[];
+    private static long bufferClock;
     private static long retained;
     private bool disposed;
     private static GeometryTexel[] Rent(int count,bool bucket=false)
@@ -89,12 +95,21 @@ internal sealed class GpuGeometry : IDisposable
             count=(count+quantum-1)&-quantum;
         }
         lock (bufferLock)
-            if (buffers.TryGetValue(count,out var group) && group.TryPop(out var data))
+        {
+            int length=count;
+            // Closely sized geometry can share a staging allocation. Attribute
+            // tables require an exact size because rectangles occupy their tail.
+            if(bucket && !buffers.ContainsKey(length))
+                foreach(int available in buffers.Keys)
+                    if(available>=count && available<=count+count/8 && (length==count || available<length)) length=available;
+            if (buffers.TryGetValue(length,out var group) && group.Arrays.TryPop(out var data))
             {
-                retained-=count*(long)GeometryTexel.Bytes;
-                if (group.Count==0) buffers.Remove(count);
+                retained-=length*(long)GeometryTexel.Bytes;
+                group.Touched=++bufferClock;
+                if (group.Arrays.Count==0) buffers.Remove(length);
                 return data;
             }
+        }
         return new GeometryTexel[count];
     }
     private static void Return(GeometryTexel[] data)
@@ -103,10 +118,19 @@ internal sealed class GpuGeometry : IDisposable
         if (bytes<16384 || bytes>(16L<<20)) return;
         lock (bufferLock)
         {
-            if (retained+bytes>(32L<<20)) { buffers.Clear(); retained=0; }
+            if(buffers.TryGetValue(data.Length,out var existing) && existing.Arrays.Count>=2) return;
+            // Evict only the oldest idle allocation, not the entire hot pool.
+            while(retained+bytes>(32L<<20))
+            {
+                int oldest=0; long stamp=long.MaxValue;
+                foreach(var entry in buffers)
+                    if(entry.Value.Touched<stamp) { oldest=entry.Key; stamp=entry.Value.Touched; }
+                var cold=buffers[oldest];
+                cold.Arrays.Pop(); retained-=oldest*(long)GeometryTexel.Bytes;
+                if(cold.Arrays.Count==0) buffers.Remove(oldest);
+            }
             if (!buffers.TryGetValue(data.Length,out var group)) buffers.Add(data.Length,group=new());
-            if (group.Count>=2) return;
-            group.Push(data); retained+=bytes;
+            group.Arrays.Push(data); group.Touched=++bufferClock; retained+=bytes;
         }
     }
     public void Dispose()

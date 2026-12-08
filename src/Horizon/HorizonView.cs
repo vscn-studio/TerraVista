@@ -35,6 +35,7 @@ internal sealed class HorizonView
     public readonly HorizonTile[] SurveyPages;
     public readonly HorizonTile[] DetailPages;
     public readonly HorizonTile[] SurveyTiles;
+    public readonly HashSet<HorizonTile> SurveySelected;
     public readonly bool SurveyAssistance;
     public readonly HashSet<HorizonTile> Resident;
     public readonly ColumnPos[] Requests;
@@ -341,6 +342,7 @@ internal sealed class HorizonView
             BuildOrder=Tiles.Where(t=>(overview || t.Size!=WorldSurvey.Size) && Refines(t))
                 .OrderBy(t=>Priority(t.X+t.Size/2,t.Z+t.Size/2)).ToArray();
         }
+        SurveySelected=previous?.SurveyTiles==SurveyTiles ? previous.SurveySelected : [..SurveyTiles];
         DetailPages=!SurveyAssistance ? [] :
             previous?.SurveyPages==SurveyPages && previous.SamePriorityOrder(this) && previous.ProjectionScale==ProjectionScale
                 ? previous.DetailPages : SurveyPages.Where(t=>SurveyResolution(t)<16)

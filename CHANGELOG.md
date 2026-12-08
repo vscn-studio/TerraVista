@@ -1,5 +1,37 @@
 # TerraVista changes / 更新日志
 
+## 1.0.0-rc.1 · 2026-12-09 · Retreat LOD and streaming pressure
+
+### 中文
+
+- 修复远离时漏排粗 LOD 网格：祖先区域存在于驻留集合，不再被误认为该区域已生成可接替的网格。新增独立的概览选择集合，切换到父级时从现有缓存安排构建。
+- 接替网格必须有实际可绘制的面；只有未就绪模型、没有任何面输出的列不再占据覆盖归属。释放细网格前确认父级已经上传，保留未完成交接的旧网格。
+- 允许远离后的完整轻量网格替换旧精细网格，修正原先一律拒绝轻量替换、令资源难以回收的分支；继续检查覆盖完整性与数据版本。近景原版模型仍受保护。
+- 服务端远景补生成改用普通区块队列。在线时等待原版生成队列空闲 750 ms，再最多追加一列；预生成共享此预算。已保存地形的读取继续进行，离线预生成保留较高并发。此策略减少竞争，不取消原版未加载区块的移动限制；连续跑图时远景补生成会主动延后。
+- 32 MiB 几何暂存池满时逐项淘汰旧数组，保留热数组，并复用相近大小的几何缓冲；体素网格面缓存改为每线程复用。未复制 Voxy 代码或增加其依赖。
+- 增加冷缓存靠近—远离交接、空模型覆盖、旧版本保护、生成队列压力及缓冲池淘汰回归；新增地表高速飞行模式，记录已显示缓存列远离后的覆盖状态。
+
+验证：几何回归通过。1080p、RTX 4070 Laptop / i7-12800HX / 16 GB、1.23.0-pre.3、视距 128、双级阴影、TAAU 开启，使用同一有限缓存存档进行 60 秒地表飞行。最终路线约 **930 格**，309 个已显示缓存列未记录到远离覆盖丢失；上一版在这条短路线同样未复现丢失，因此不能据此宣称所有虚空问题已解决。更大距离的父级交接由合成冷缓存回归覆盖。
+
+与上一提交的单轮对照：普通飞行 **247.0→243.2 FPS**（没有提升）；宽视角 **99.9→104.1 FPS**，不透明远景 GPU 平均区间 **7.42→5.96 ms**。最终仍有 **1617.481 ms** 长帧，其中记录到 **1601.284 ms GC 暂停**，未达到全程稳定 60 FPS。采样还显示，在本轮缓冲池修改前后，几何数组累计分配约 **2227→1173 MiB**；该采样不是峰值内存，运行阶段长度和就绪时序存在差异，不能作为严格同比。
+
+最终新世界行走 60 秒（视距 32、双级阴影）：平均 **162.4 FPS**、P99 **10.613 ms**、最慢 **68.735 ms**，9 帧超出预算；自动跳跃 21 次、涉水 0、天空线反转候选 0。不同世界种子不能直接比较帧率。无 OpenTK 的专用服务器类型发现检查通过。
+
+### English
+
+- Schedule newly selected survey parents from cache when retreating. Resident ancestors no longer count as already built survey meshes.
+- Require actual drawable faces before a survey column claims coverage, and an uploaded parent before retiring children. Preserve incomplete handoffs and reject stale replacements.
+- Allow complete distant lightweight meshes to replace old detail; retain native-model protection near the player and coverage/version checks.
+- Put optional server generation on the ordinary engine queue. With players online, wait for 750 ms of quiet native generation before admitting at most one column; share that allowance with preloading. Saved reads continue and offline preloading retains concurrency. This reduces competition without bypassing movement restrictions at unloaded chunks; optional generation is deferred during continuous exploration.
+- Evict individual idle allocations from the bounded 32 MiB staging pool instead of flushing the whole pool; reuse nearby geometry sizes and per-thread voxel-face scratch space. No Voxy code or dependencies were imported.
+- Add cold-cache retreat, drawable coverage, stale-data, generation-pressure and pool-eviction checks, plus a lower-altitude streaming-flight mode with persistent coverage tracking.
+
+Geometry regressions pass. A 60-second flight on the same limited cached fixture covered about **930 blocks**, tracking 309 displayed cached columns with no retreat coverage losses. The previous version also passed this short route, so it does not prove every reported void is fixed; larger parent transitions have synthetic cold-cache coverage.
+
+On a 4070 Laptop / i7-12800HX / 16 GB at 1080p, native distance 128, shadow quality 2 and TAAU: normal flight averaged **247.0→243.2 FPS** (no improvement), wide FOV **99.9→104.1 FPS**, with mean opaque horizon GPU intervals **7.42→5.96 ms**. The final run still contained a **1617.481 ms** frame with **1601.284 ms recorded GC pauses**. Stable 60 FPS throughout streaming remains unmet. Sampled cumulative geometry allocations before/after this turn's pool changes were roughly **2227→1173 MiB**, not peak memory; trace duration/readiness differences limit this comparison.
+
+The final 60-second fresh-world walk (native32, shadows2) averaged **162.4 FPS**, with **10.613 ms P99**, **68.735 ms maximum** and 9 over-budget frames. It completed 21 jumps without entering water; no skyline reversal candidates were detected. Different seeds prevent direct FPS comparisons. Dedicated-server type discovery without OpenTK also passes.
+
 ## 1.0.0-rc.1 · 2026-12-09 · Visibility and streaming
 
 ### 中文

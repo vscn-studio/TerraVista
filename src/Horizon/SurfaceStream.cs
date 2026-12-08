@@ -317,7 +317,10 @@ internal sealed class SurfaceStream : IDisposable
                             // accumulate. A wider coarsening band avoids oscillation.
                             qualityChanged=scale>quality.Scale*1.25 || scale<quality.Scale/1.5;
                         }
-                        if (previous==null || previous.Overview || !previous.Resident.Contains(page) || qualityChanged ||
+                        // Resident includes every ancestor even when it has never
+                        // been meshed. A newly selected parent needs a build when
+                        // retreating, just as a newly selected child does on approach.
+                        if (previous==null || previous.Overview || !previous.SurveySelected.Contains(page) || qualityChanged ||
                             surveyDrawn.Contains(page) && (previous.SurveyStride(page)!=plan.SurveyStride(page) ||
                                 previous.SurveyResolution(page)!=plan.SurveyResolution(page))) QueueSurvey(page);
                     }

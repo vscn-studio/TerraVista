@@ -210,7 +210,7 @@ internal sealed class HorizonRenderer : IRenderer
                     continue;
                 }
                 uploaded.TryGetValue(t, out var old);
-                if (old is {Lightweight:false} && g.Lightweight)
+                if (old is {Lightweight:false} && g.Lightweight && g.Survey && view.Refines(t))
                 {
                     if (transfer!=null)
                     {
@@ -222,7 +222,7 @@ internal sealed class HorizonRenderer : IRenderer
                 }
                 if (g.Survey && transfer==null && old!=null && view.Refines(t) && ready[t]?.Contains((byte)2)==true) continue;
                 if (transfer==null && old!=null && !HorizonOwnership.CanReplace(ready[t],versions.GetValueOrDefault(t),
-                    g.ColumnCoverage,g.Revisions,g.SurfaceTriangles>0)) continue;
+                    g.ColumnCoverage,g.Revisions,g.SurfaceTriangles>0,allowCoarser:!view.Refines(t))) continue;
                 if (g.SurfaceTriangles > 0)
                 {
                     var packed=g.Packed;
@@ -540,7 +540,7 @@ internal sealed class HorizonRenderer : IRenderer
                 var parent=view.SurveyTile(ColumnPos.At(t.X,t.Z));
                 if (t.Size>=parent.Size || view.Refines(t) ||
                     previousView?.Selected==view.Selected && !changedRegions.Contains(HorizonOwnership.Region(t))) continue;
-                if (ready.TryGetValue(parent,out var broad) && broad!=null &&
+                if (uploaded.ContainsKey(parent) && ready.TryGetValue(parent,out var broad) && broad!=null &&
                     HorizonOwnership.CanHandOff(t,mask,versions.GetValueOrDefault(t),broad,versions.GetValueOrDefault(parent))) drop.Add(t);
             }
             foreach (var t in drop) { changedRegions.Add(HorizonOwnership.Region(t)); Release(t); }

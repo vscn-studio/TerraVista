@@ -7,6 +7,7 @@ param(
     [string]$Save,
     [string]$CacheRoot,
     [int[]]$FlightStart,
+    [switch]$StreamingFlight,
     [ValidateRange(1,1000000)][int]$CameraAltitude,
     [ValidateRange(20,600)][int]$Seconds=60,
     [ValidateRange(1,1440)][int]$TimeoutMinutes=15,
@@ -22,6 +23,7 @@ param(
     [string]$ModPackage
 )
 $ErrorActionPreference='Stop'
+if($StreamingFlight -and ($Route -ne 'Flight' -or !$FlightStart)) { throw 'StreamingFlight requires Flight and an explicit dry FlightStart.' }
 if (($Route -eq 'Walk' -and ($Save -or $CacheRoot)) -or ($Route -ne 'Walk' -and !$Save)) {
     throw 'Walk creates a new survival world. Flight and Overview require -Save.'
 }
@@ -47,7 +49,7 @@ $settings=@{
 $settings | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$directory/clientsettings.json"
 @{HorizonDistanceBlocks=$Radius;FullWorldLoad=($Route -eq 'Overview');UseServerAssistance=$true;PreloadDistanceBlocks=4096;TaauEnabled=(!$DisableTaau)} |
     ConvertTo-Json | Set-Content -LiteralPath "$directory/ModConfig/terravista.json"
-@{EnableWorldgenAssistance=$true;GenerateMissingColumns=($Route -eq 'Walk');MaxDistanceBlocks=$Radius;ConcurrentColumns=2} |
+@{EnableWorldgenAssistance=$true;GenerateMissingColumns=($Route -eq 'Walk' -or $StreamingFlight);MaxDistanceBlocks=$Radius;ConcurrentColumns=2} |
     ConvertTo-Json | Set-Content -LiteralPath "$directory/ModConfig/terravista-server.json"
 if ($Save) {
     dotnet build "$PSScriptRoot/GeometryChecks.csproj" -c Release "-p:GamePath=$game" -v:q --nologo
@@ -72,6 +74,7 @@ if ($Route -eq 'Overview') {
     if($MaterialAudit) { $variables.TERRAVISTA_MATERIAL_AUDIT='1' }
     if($CaptureTransitions) { $variables.TERRAVISTA_CAPTURE_TRANSITIONS='1' }
     if($TaauCheck) { $variables.TERRAVISTA_TAAU_CHECK='1' }
+    if($StreamingFlight) { $variables.TERRAVISTA_STREAMING_FLIGHT='1' }
     if($TemporalAudit) { $variables.TERRAVISTA_TEMPORAL_AUDIT='1' }
     if ($FlightStart) { $variables.TERRAVISTA_FLIGHT_START=$FlightStart -join ',' }
     & "$PSScriptRoot/Invoke-Probe.ps1" -ProfilePath $directory -GameDir $game -RunnerPath $runner -World route `

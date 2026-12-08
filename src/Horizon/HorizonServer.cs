@@ -85,6 +85,8 @@ public sealed class HorizonServer : ModSystem
     private readonly Dictionary<string,int> rayVersions=[];
     private readonly HashSet<ColumnPos> detailedRequests=[];
     private readonly Dictionary<ColumnPos,long> loading=[];
+    private readonly HashSet<ColumnPos> awaitingGeneration=[];
+    private readonly GenerationBudget generationBudget=new();
     private sealed class BackgroundColumn(ColumnPos pos,string player,int layer,long deadline)
     {
         public readonly ColumnPos Pos=pos;
@@ -276,7 +278,7 @@ public sealed class HorizonServer : ModSystem
         {
             long now=Environment.TickCount64;
             if (!generateMissing || background!=null || running.Count!=0 || pending.Count!=0 || now<nextBackground ||
-                api.WorldManager.CurrentGeneratingChunkCount>0)
+                generationBudget.Available(now,api.World.AllOnlinePlayers.Length,api.WorldManager.CurrentGeneratingChunkCount,1)==0)
             {
                 channel.SendPacket(new SurfaceReply {X=key.X,Z=key.Z,Limit=limit},player);
                 return;
@@ -304,7 +306,9 @@ public sealed class HorizonServer : ModSystem
         long now=Environment.TickCount64;
         int preloadSlots=Math.Max(0,concurrency-running.Count-(background!=null ? 1 : 0));
         if (pending.Count>0) preloadSlots=Math.Max(0,preloadSlots-1);
-        preload?.Tick(now,preloadSlots);
+        int generationSlots=generationBudget.Available(now,api.World.AllOnlinePlayers.Length,
+            api.WorldManager.CurrentGeneratingChunkCount,preloadSlots);
+        preload?.Tick(now,awaitingGeneration.Count>0 ? 0 : generationSlots);
         while (encoded.TryDequeue(out var payload)) Send(payload);
         if (background is {} quiet) PollBackground(quiet,now);
         long start=System.Diagnostics.Stopwatch.GetTimestamp();
@@ -321,8 +325,21 @@ public sealed class HorizonServer : ModSystem
             if (System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds>=1) break;
         }
         foreach (var (key,since) in loading)
-            if (now-since>60000) { loading.Remove(key); Finish(key,null); }
-        if (api.WorldManager.CurrentGeneratingChunkCount > 350) return;
+        {
+            if (GenerationReady(key) && QueueLiveSurface(key,false)) { loading.Remove(key); awaitingGeneration.Remove(key); }
+            else if (now-since>60000) { loading.Remove(key); awaitingGeneration.Remove(key); Finish(key,null); }
+        }
+        // Saved reads can continue while worldgen is busy. Only missing terrain
+        // joins the ordinary engine queue, never its player-priority queue.
+        if(generationBudget.Available(now,api.World.AllOnlinePlayers.Length,
+            api.WorldManager.CurrentGeneratingChunkCount,concurrency-(loading.Count-awaitingGeneration.Count))>0 &&
+            awaitingGeneration.Count>0)
+        {
+            var key=awaitingGeneration.First();
+            awaitingGeneration.Remove(key);
+            loading[key]=now;
+            api.WorldManager.LoadChunkColumn(key.X,key.Z,false);
+        }
         for (int i = 0; i < concurrency && running.Count < concurrency && players.TryDequeue(out string? uid); i++)
         {
             var queue = pending[uid];
@@ -394,20 +411,16 @@ public sealed class HorizonServer : ModSystem
     {
         if (closed) return;
         if (!generateMissing && !exists) { Finish(key,null); return; }
-        long started=Environment.TickCount64;
-        loading[key]=started;
-        // 1.22.7 invokes OnLoaded on the server thread, including the synchronous
-        // already-loaded path. A late completion must not finish a later attempt.
-        api.WorldManager.LoadChunkColumnPriority(key.X,key.Z,new ChunkLoadOptions
-        {
-            KeepLoaded=false,
-            OnLoaded=() =>
-            {
-                if (closed || !loading.TryGetValue(key,out long current) || current!=started) return;
-                loading.Remove(key);
-                if (!QueueLiveSurface(key,false)) Finish(key,null);
-            }
-        });
+        loading[key]=Environment.TickCount64;
+        awaitingGeneration.Add(key);
+    }
+
+    private bool GenerationReady(ColumnPos key)
+    {
+        if(api.WorldManager.GetMapChunk(key.X,key.Z) is not {CurrentPass:>=EnumWorldGenPass.PreDone}) return false;
+        for(int y=0;y<(api.WorldManager.MapSizeY+31)/32;y++)
+            if(api.WorldManager.GetChunk(key.X,y,key.Z)==null) return false;
+        return true;
     }
 
     private void Finish(ColumnPos key, SurfaceColumn? column)

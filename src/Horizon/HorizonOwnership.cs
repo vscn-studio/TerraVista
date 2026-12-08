@@ -45,7 +45,7 @@ internal sealed class HorizonOwnership
 
     // Upload replaces one entire GPU tile, even when only a single column
     // changed. Preserve its usable cells until the replacements are ready.
-    internal static bool CanReplace(byte[]? oldMask,int[]? oldVersions,byte[]? nextMask,int[]? nextVersions,bool hasFaces)
+    internal static bool CanReplace(byte[]? oldMask,int[]? oldVersions,byte[]? nextMask,int[]? nextVersions,bool hasFaces,bool allowCoarser=false)
     {
         if (nextMask==null) return true;
         for (int i=0;i<nextMask.Length;i++)
@@ -54,7 +54,7 @@ internal sealed class HorizonOwnership
             if (oldQuality==0 || nextMask[i]==2) continue;
             if (nextMask[i]==1)
             {
-                if (!hasFaces || oldQuality==2) return false;
+                if (!hasFaces || oldQuality==2 && !allowCoarser || (nextVersions?[i]??0)<(oldVersions?[i]??0)) return false;
             }
             else if ((nextVersions?[i]??0)<=(oldVersions?[i]??0)) return false;
         }
