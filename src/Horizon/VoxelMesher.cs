@@ -39,6 +39,9 @@ internal static class VoxelMesher
 
         void Append(SurfaceColumn col,VoxelVolume vol,int ox,int oz)
         {
+            var columnPos=ColumnPos.At(tile.X+ox,tile.Z+oz);
+            var air=view is {CameraHeight: not int.MinValue} && new HorizonTile(columnPos.X*32,columnPos.Z*32,32).Distance(view.CenterX,view.CenterZ)>view.Native+64 &&
+                store.Survey.ReadMeasured(columnPos) is {} source ? store.Survey.Exterior(source,models) : null;
             var neighbours=new SurfaceColumn?[4];
             var borders=new FarSurface?[4];
             var spacings=new int[4];
@@ -156,6 +159,15 @@ internal static class VoxelMesher
                             int adjacent=At(x+off.X,y+off.Y,z+off.Z,side);
                             neighboursByFace[side]=adjacent;
                             if (models.CullsFace(adjacent,id,side,!info.Model) || side==5 && y==vol.Bottom) occ|=1<<side;
+                        }
+                        if(air!=null)
+                        {
+                            if(info.Model && !air.Visible(x,z,y,y+1)) continue;
+                            for(int side=0;side<6;side++)
+                            {
+                                var off=Offsets[side];
+                                if(!air.Visible(x+off.X,z+off.Z,y+off.Y,y+off.Y+1)) occ|=1<<side;
+                            }
                         }
                         if (occ==63) continue;
                         int rgb=Math.Abs(samples[cell].Material)==id ? samples[cell].Rgb :

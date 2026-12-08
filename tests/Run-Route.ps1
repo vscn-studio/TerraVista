@@ -12,6 +12,7 @@ param(
     [ValidateRange(1,1440)][int]$TimeoutMinutes=15,
     [ValidateSet(16384,32768)][int]$Radius=32768,
     [ValidateRange(1,3)][int]$Shadows=1,
+    [ValidateRange(32,1024)][int]$NativeDistance=128,
     [switch]$RequireStable60,
     [switch]$MaterialAudit,
     [switch]$CaptureTransitions,
@@ -38,7 +39,7 @@ if ($LASTEXITCODE) { throw 'Mod build failed.' }
 Copy-Item -LiteralPath "$repository/artifacts/terravista_1.0.0-rc.1.zip" -Destination "$directory/Mods"
 if($ModPackage) { Copy-Item -LiteralPath $ModPackage -Destination "$directory/Mods/terravista_1.0.0-rc.1.zip" -Force }
 $settings=@{
-    intSettings=@{viewDistance=128;vsyncMode=0;maxFPS=250;ssaoQuality=0;shadowMapQuality=$Shadows
+    intSettings=@{viewDistance=$NativeDistance;vsyncMode=0;maxFPS=250;ssaoQuality=0;shadowMapQuality=$Shadows
         cloudRenderMode=0;fieldOfView=70;gameWindowMode=0;screenWidth=1920;screenHeight=1080}
     boolSettings=@{allowSSBOs=$true;wavyWater=$true;wavingStuff=$true;skipNvidiaProfileCheck=$true}
     floatSettings=@{ssaa=1.0}

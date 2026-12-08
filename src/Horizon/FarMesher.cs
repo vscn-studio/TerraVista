@@ -85,6 +85,20 @@ internal static class FarMesher
         var rays=new Ray[nx*nz];
         var caps=new Cap[rays.Length];
         var borders=new Dictionary<(int X,int Z),Ray>();
+        var air=new Dictionary<ColumnPos,ExteriorAir?>();
+        bool VisibleAir(int x,int z,int bottom,int top)
+        {
+            if(models==null || view.CameraHeight==int.MinValue) return true;
+            int wx=tile.X+x,wz=tile.Z+z;
+            var p=ColumnPos.At(wx,wz);
+            if(!air.TryGetValue(p,out var visible))
+            {
+                visible=new HorizonTile(p.X*32,p.Z*32,32).Distance(view.CenterX,view.CenterZ)<=view.Native+64 ? null :
+                    store.Survey.ReadMeasured(p) is {} source ? store.Survey.Exterior(source,models) : null;
+                air.Add(p,visible);
+            }
+            return visible?.Visible(wx&31,wz&31,bottom,top)??true;
+        }
         var mesh=buffer?.Clear()??new MeshData(128,192,withUv:true,withRgba:true,withFlags:true);
         using var rectangles=pack && models!=null ? new GpuGeometry.Rectangles(tile,models) : null;
         byte[]? mask=null;
@@ -157,9 +171,6 @@ internal static class FarMesher
         int patchSize=Math.Min(32,tile.Size);
         int patchesPerSide=tile.Size/patchSize,patchCount=patchesPerSide*patchesPerSide;
         int cellsPerSide=patchSize/unit,cellCount=cellsPerSide*cellsPerSide;
-        const int lightCell=16;
-        int lightWidth=(width+lightCell-1)/lightCell;
-        var relief=!fine && models!=null ? new ushort[lightWidth*((depth+lightCell-1)/lightCell)] : null;
         for (int p=0;p<patchCount;p++)
         {
             int patchIndex=(int)((uint)p*0x9e3779b9u & (uint)(patchCount-1));
@@ -210,9 +221,9 @@ internal static class FarMesher
                 int lower=i>0 && runs[i-1].Top==run.Bottom ? runs[i-1].Material:0;
                 bool open=upper==0 || !Culls(upper,run.Material,0);
                 float top=run.Top-(open?info.LiquidInset:0);
-                if (open)
+                if (open && (ray.Size!=1 || VisibleAir(x,z,run.Top,run.Top+1)))
                 {
-                    int light=relief!=null && !info.Water && (run.Top==ray.Ground.Height || info.Leaves) ? Relief(x,z) : 0;
+                    int light=0;
                     if (run.Top==ray.Ground.Height)
                     {
                         var cap=new Cap(run.Material,color,top,light);
@@ -226,7 +237,8 @@ internal static class FarMesher
                     }
                     else Horizontal(x,z,ex,ez,top,run.Material,color,false,light);
                 }
-                if (ray.Floor>=0 && run.Bottom>ray.Floor && (lower==0 || !Culls(lower,run.Material,5)))
+                if (ray.Floor>=0 && run.Bottom>ray.Floor && (lower==0 || !Culls(lower,run.Material,5)) &&
+                    (ray.Size!=1 || VisibleAir(x,z,run.Bottom-1,run.Bottom)))
                     Horizontal(x,z,ex,ez,run.Bottom,run.Material,color,true);
                 for (int side=1;side<=4;side++)
                 {
@@ -260,6 +272,7 @@ internal static class FarMesher
                         void Wall(float bottom,float height)
                         {
                             if (height<=bottom) return;
+                            if(ray.Size==1 && next-u==1 && !VisibleAir(ax,az,(int)Math.Floor(bottom),(int)Math.Ceiling(height))) return;
                             SurfaceMesher.AddWall(mesh,side,plane,u,next,bottom,height,open?top:float.PositiveInfinity,
                                 run.Material,color,info.TopSoil,rectangles);
                             Bounds(bottom,height);
@@ -301,22 +314,6 @@ internal static class FarMesher
             low=Math.Min(low,(int)Math.Floor(bottom));
             high=Math.Max(high,(int)Math.Ceiling(top));
         }
-        int Relief(int x,int z)
-        {
-            int index=(z/lightCell)*lightWidth+x/lightCell;
-            if (relief![index]!=0) return relief[index]-1;
-            int cx=(x & -lightCell)+lightCell/2,cz=(z & -lightCell)+lightCell/2;
-            int packed=PackRelief(cx,cz,lightCell,Height);
-            relief[index]=(ushort)(packed+1);
-            return packed;
-            int Height(int px,int pz)
-            {
-                if ((uint)px<width && (uint)pz<depth)
-                    return (int)rays[(pz/unit)*nx+px/unit].Ground.Height;
-                int wx=tile.X+px,wz=tile.Z+pz;
-                return (int)(store.GetFar(ColumnPos.At(wx,wz))?.At(wx,wz).Height??0);
-            }
-        }
         void Horizontal(int x,int z,int ex,int ez,float y,int id,int color,bool bottom,int light=0)
         {
             int start=mesh.VerticesCount,side=bottom?5:0,flags=0;
@@ -338,6 +335,7 @@ internal static class FarMesher
         }
         void AddInstance(Ray ray,Run run,int color,VoxelModels.BlockInfo info)
         {
+            if(ray.Size==1 && !VisibleAir(ray.X-tile.X,ray.Z-tile.Z,run.Bottom,run.Top)) return;
             int x=ray.X-tile.X,z=ray.Z-tile.Z;
             if ((uint)x>=width || (uint)z>=depth) return;
             for (int y=run.Top-1;y>=run.Bottom;y--)

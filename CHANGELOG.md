@@ -1,5 +1,35 @@
 # TerraVista changes / 更新日志
 
+## 1.0.0-rc.1 · 2026-12-09 · Visibility and streaming
+
+### 中文
+
+- 修复原版可见性双缓冲索引被固定读取的问题；按实际光学视点进行背面剔除和原版覆盖距离判断，避免低视距下错误隐藏面。
+- 根据已就绪几何的范围分配远景归属图，随着远处数据到达继续扩展；保留旧网格的渐进交接。不再因为摄像机整数高度变化而重建周围所有远景概览，复用一个空闲 GPU 几何页。
+- 对完整的逐方块测量数据建立空气连通缓存，仅过滤确认封闭的内部面和模型。保留洞口、竖井、透明材质后的空间、未知边界和近景交接带；跨区块连通洞穴仍保留。缓存最多 128 项 / 8 MiB，不修改磁盘地形数据，也不将真实模型替换为大方块。
+- 去除随合并矩形变化的人工坡面亮度；使用原版着色器包含文件逐像素计算阴影级联权重，减少大合面因顶点插值产生的明暗边界。原版阴影覆盖范围外仍采用简化地形遮蔽，不等同于全地图原版阴影。
+- 降低移动时 TAAU 历史混合权重，减少拖影；增加低视距、双缓冲切换、光学视点剔除、封闭洞室及稀疏覆盖扩展回归。
+
+几何回归通过，封闭洞室样例 **18→6 个三角形**，开放洞穴保持可见。1.23.0-pre.3 实际客户端通过可见性双缓冲、12 个朝向测试面、GPU 深度层级和 V 键 TAAU 开关检查。未导入 Voxy 代码或依赖。
+
+低视距 32、双级阴影、1080p、TAAU 开启的新世界行走 60 秒：自动跳跃 18 次，涉水 0，平均 253.6 FPS，P99 6.478 ms，8 帧超过 16.67 ms。最慢帧仍为 **1442.228 ms**，其中记录到 **1405.581 ms GC 暂停**；另有 347.712 ms 长帧。覆盖图上传最大记录约 4.17 ms，材质准备仍有 27.54 ms 尖峰。测试机器为 RTX 4070 Laptop / i7-12800HX / 16 GB，不能代表 GTX 1650；不同种子行走结果不能直接当成优化比例。**全程稳定 60 FPS 尚未达标。**
+
+同一有限缓存飞行路线（约 320 个输入缓存列，非全地图）、原版视距 128、双级阴影、计时期间无截图：普通/放大停留/放大飞行平均 **234.9 / 103.7 / 145.3 FPS**，宽视角阶段仍有 **437.781 ms** 长帧。32768 格半径的 CPU 平坦水域回归验证了 3,294,288 列的完整覆盖，不代表复杂世界 GPU 帧率或全地图加载实测。
+
+### English
+
+- Read the engine's current visibility-buffer index instead of capturing its initial value. Use the optical eye for backface culling and native coverage distance checks.
+- Size ownership storage to ready geometry and expand it as distant data arrives, preserving progressive handoff. Avoid rebuilding every nearby survey after integer camera-height changes and retain one reusable empty GPU geometry page.
+- Cache exact air connectivity and omit only confirmed sealed interior faces/models. Preserve entrances, shafts, translucent paths, unknown boundaries and the native handoff band. Cross-column caves remain conservative. The cache is limited to 128 entries / 8 MiB; persisted terrain and real model silhouettes are unchanged.
+- Remove rectangle-dependent artificial slope lighting. Evaluate native shadow cascade weights per pixel through the game's shader includes. Beyond native shadow range, terrain occlusion remains approximate, not full-world native shadows.
+- Reduce moving TAAU history weight and add visibility-buffer, optical-eye, sealed-cave and sparse-coverage regression checks. No Voxy code or dependencies were imported.
+
+Geometry checks pass: the sealed-cave fixture drops from **18 to 6 triangles**, while open caves remain visible. The actual 1.23.0-pre.3 client passes rotating visibility buffers, 12 facing/backfacing planes, GPU depth hierarchy and TAAU dialog checks.
+
+A 60-second fresh-world walk at native distance 32, shadow quality 2, 1080p and TAAU completed 18 jumps without entering water: **253.6 FPS average, 6.478 ms P99**, but 8 frames exceeded 16.67 ms. The worst frame was **1442.228 ms**, including **1405.581 ms of recorded GC pauses**; another frame took 347.712 ms. Coverage upload peaked at about 4.17 ms and material preparation still reached 27.54 ms. These RTX 4070 Laptop / i7-12800HX / 16 GB results do not establish GTX 1650 performance or a speedup across different world seeds. **Stable 60 FPS throughout loading is not achieved.**
+
+The limited cached flight fixture (~320 input columns, not a full world), native distance 128 and shadow quality 2, without timed screenshots, averaged **234.9 / 103.7 / 145.3 FPS** in normal/zoom-hold/zoom-flight phases; wide FOV still contained a **437.781 ms** frame. A 32768-block-radius CPU flat-water regression verified all 3,294,288 columns; this is not a complex-world GPU or full-map gameplay benchmark.
+
 ## 1.0.0-rc.1 · 2026-12-09 · Allocation and geometry pipeline
 
 ### 中文

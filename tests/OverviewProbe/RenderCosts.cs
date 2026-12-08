@@ -20,6 +20,8 @@ internal sealed class RenderCosts : IDisposable
     private string sampledPhase="";
     private readonly Harmony profiler=new("terravista.tests.render-costs");
     private static RenderCosts? current;
+    private readonly int depthArgument=-1;
+    private readonly List<(string Phase,string Method,double Ms,int Thread)> slowWork=[];
     private sealed record DrawSample(int A,int B,long Start,string Phase,string Pass,int Frame);
     public RenderCosts(ICoreClientAPI api,string directory,Func<string> phase)
     {
@@ -33,10 +35,27 @@ internal sealed class RenderCosts : IDisposable
         if(batch!=null)
         {
             current=this;
-            profiler.Patch(AccessTools.Method(batch,"Draw"),
+            var draw=AccessTools.Method(batch,"Draw");
+            depthArgument=Array.FindIndex(draw.GetParameters(),p=>p.Name=="horizonDepth");
+            profiler.Patch(draw,
                 prefix:new HarmonyMethod(typeof(RenderCosts),nameof(BeginDraw)),
                 postfix:new HarmonyMethod(typeof(RenderCosts),nameof(EndDraw)));
         }
+        foreach(var (typeName,methodName) in new[]{("HorizonRenderer","PrepareTiles"),("HorizonRenderer","RebuildSelection"),
+            ("HorizonCoverage","Upload"),("HorizonBatch","Reserve"),("HorizonBatch","SetSelection"),
+            ("HorizonBatch+Page","Upload"),("HorizonMaterials","Prepare"),("VoxelModels","ResolveNext")})
+        {
+            var type=AccessTools.TypeByName("TerraVista."+typeName);
+            var method=type==null?null:AccessTools.Method(type,methodName);
+            if(method!=null) profiler.Patch(method,prefix:new HarmonyMethod(typeof(RenderCosts),nameof(BeginWork)),
+                postfix:new HarmonyMethod(typeof(RenderCosts),nameof(EndWork)));
+        }
+    }
+    private static void BeginWork(out long __state)=>__state=Stopwatch.GetTimestamp();
+    private static void EndWork(long __state,System.Reflection.MethodBase __originalMethod)
+    {
+        double ms=Stopwatch.GetElapsedTime(__state).TotalMilliseconds;
+        if(ms>2 && current is {} p) p.slowWork.Add((p.phase(),__originalMethod.DeclaringType!.Name+"."+__originalMethod.Name,ms,Environment.CurrentManagedThreadId));
     }
     private static void BeginDraw(bool cull,bool transparent,object[] __args,out DrawSample? __state)
     {
@@ -44,7 +63,7 @@ internal sealed class RenderCosts : IDisposable
         if(current is not {} p || p.frame%8!=0 || p.pending.Count>=32) return;
         int a=GL.GenQuery(),b=GL.GenQuery();
         GL.QueryCounter(a,QueryCounterTarget.Timestamp);
-        bool color=__args.Length>10 ? (int)__args[10]>0 : !cull;
+        bool color=p.depthArgument>=0 ? (int)__args[p.depthArgument]>0 : !cull;
         __state=new(a,b,Stopwatch.GetTimestamp(),p.phase(),transparent?"draw-transparent":color?"draw-color":"draw-depth",p.frame);
     }
     private static void EndDraw(DrawSample? __state)
@@ -94,6 +113,9 @@ internal sealed class RenderCosts : IDisposable
         using var csv=File.CreateText(Path.Combine(directory,"render-costs.csv"));
         csv.WriteLine("phase,pass,cpu_submit_ms,gpu_interval_ms,frame");
         foreach(var r in rows) csv.WriteLine(FormattableString.Invariant($"{r.Phase},{r.Pass},{r.Cpu:F4},{r.Gpu:F4},{r.Frame}"));
+        using var work=File.CreateText(Path.Combine(directory,"slow-render-work.csv"));
+        work.WriteLine("phase,method,ms,thread");
+        foreach(var r in slowWork) work.WriteLine(FormattableString.Invariant($"{r.Phase},{r.Method},{r.Ms:F4},{r.Thread}"));
         while(pending.TryDequeue(out var q)) { GL.DeleteQuery(q.A); GL.DeleteQuery(q.B); }
         if(a!=0) { GL.DeleteQuery(a); GL.DeleteQuery(b); a=b=0; }
     }

@@ -142,9 +142,12 @@ internal sealed class SurveyCache(SqliteConnection db,SurfaceStore store,bool[]?
     private readonly Dictionary<(SurveyVoxels Source,int Step),SurveyVoxels> reduced=[];
     private readonly Queue<(SurveyVoxels Source,int Step)> reducedOrder=new();
     private long reducedBytes;
+    private readonly Dictionary<SurveyVoxels,ExteriorAir?> exterior=[];
+    private readonly Queue<SurveyVoxels> exteriorOrder=new();
+    private long exteriorBytes;
     private long resident;
     public int DiskHits { get; private set; }
-    internal long ResidentBytes=>resident+measuredBytes+reducedBytes;
+    internal long ResidentBytes=>resident+measuredBytes+reducedBytes+exteriorBytes;
     private readonly byte[] priorities=voxelPriorities ?? visible?.Select(v=>v ? (byte)3 : (byte)0).ToArray() ?? [];
 
     private Page Get(HorizonTile t,int step=16)
@@ -335,6 +338,21 @@ internal sealed class SurveyCache(SqliteConnection db,SurfaceStore store,bool[]?
         var page=Get(tile,step);
         for (int i=0;i<WorldSurvey.Count;i++) LoadColumn(page,tile,step,i);
         return page.Voxels;
+    }
+    public ExteriorAir? Exterior(SurveyVoxels source,VoxelModels models)
+    {
+        if(source.Step!=1 || !source.MeasuredHeights || source.Floor<0) return null;
+        if(exterior.TryGetValue(source,out var found)) return found;
+        found=ExteriorAir.Build(source,models);
+        long bytes=source.ResidentBytes+(found?.Bytes??0)+128;
+        while(exteriorOrder.Count>0 && (exteriorOrder.Count>=128 || exteriorBytes+bytes>(8L<<20)))
+        {
+            var old=exteriorOrder.Dequeue();
+            exteriorBytes-=old.ResidentBytes+(exterior[old]?.Bytes??0)+128;
+            exterior.Remove(old);
+        }
+        if(bytes<=(8L<<20)) { exterior.Add(source,found); exteriorOrder.Enqueue(source); exteriorBytes+=bytes; }
+        return found;
     }
     public bool HasPage(HorizonTile t)
     {

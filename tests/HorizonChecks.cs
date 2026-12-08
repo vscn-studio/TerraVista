@@ -49,6 +49,7 @@ internal static class HorizonChecks
     {
         CheckPreloadArea();
         CheckCoverageBufferBounds();
+        CheckSparseCoverage();
         CheckCacheMigration();
         CheckProgressiveWaterMesh();
         CheckVisibleTops();
@@ -72,6 +73,7 @@ internal static class HorizonChecks
         CheckNativeIndices();
         CheckPackedFaces();
         CheckSharedModels();
+        CheckExteriorAir();
         CheckSpatialClusters();
         CheckMap();
         CheckIncompleteColumns();
@@ -1701,6 +1703,65 @@ internal static class HorizonChecks
                 "tile draw changed index winding or assigned a face to the wrong pass");
             if (glassOrWater) transparent+=6; else opaque+=6;
         }
+    }
+
+    private static void CheckSparseCoverage()
+    {
+        var view=new HorizonView(65536,65536,32768,32,0,1,131072,131072,false);
+        var owners=new HorizonOwnership();
+        var ready=new Dictionary<HorizonTile,byte[]?>();
+        owners.Select(view,ready,[]);
+        Require(owners.Steps.Length<=1,"empty horizon reserved the entire distant radius");
+        var a=new HorizonTile(65536,65536,32); ready[a]=null;
+        owners.Select(view,ready,[],[HorizonOwnership.Region(a)]);
+        Require(owners.Steps.Length<=4096 && owners.Covers(ColumnPos.At(a.X,a.Z)),"sparse ownership lost its initial column");
+        var b=new HorizonTile(69632,65536,32); ready[b]=null;
+        owners.Select(view,ready,[],[HorizonOwnership.Region(b)]);
+        Require(owners.Covers(ColumnPos.At(a.X,a.Z)) && owners.Covers(ColumnPos.At(b.X,b.Z)) &&
+            !owners.Covers(ColumnPos.At(a.X+32,a.Z)),"coverage growth lost or invented an owner");
+        ready.Remove(a);
+        owners.Select(view,ready,[],[HorizonOwnership.Region(a)]);
+        Require(!owners.Covers(ColumnPos.At(a.X,a.Z)) && owners.Covers(ColumnPos.At(b.X,b.Z)),
+            "coverage shrink retained stale owners or lost the remaining tile");
+    }
+
+    private static void CheckExteriorAir()
+    {
+        var models=new VoxelModels([new(true,false,false,false,false,0),
+            new(false,false,true,false,false,0x999999),new(false,false,false,false,false,0x4488aa)],[]);
+        SurveyVoxels Column(bool tunnel=false,bool glass=false,bool shaft=false)
+        {
+            var rays=new FarSurface.Run[1024][];
+            for(int z=0;z<32;z++) for(int x=0;x<32;x++)
+            {
+                bool chamber=x>=8 && x<24 && z>=8 && z<24 || tunnel && x<8 && z==16;
+                rays[z*32+x]=chamber ? shaft && x==16 && z==16 ? [new(0,8,1)] :
+                    [new(0,8,1),new(16,24,glass?2:1)] : [new(0,24,1)];
+            }
+            return SurveyVoxels.FromProfiles(1,0,rays);
+        }
+        var solid=Column(); var sealedAir=ExteriorAir.Build(solid,models)!;
+        Require(!sealedAir.Visible(12,12,8,16) && sealedAir.Visible(12,12,24,25),
+            "sealed cave remained exterior or exterior terrain disappeared");
+        foreach(var opened in new[]{Column(tunnel:true),Column(glass:true),Column(shaft:true)})
+            Require(ExteriorAir.Build(opened,models)!.Visible(12,12,8,16),
+                "cave entrance, transparent roof or vertical shaft was hidden");
+        Require(sealedAir.Visible(-1,12,8,16) && sealedAir.Visible(12,12,-1,0) &&
+            ExteriorAir.Build(solid.Coarsen(2),models)==null,"unknown/coarse air was treated as sealed");
+        using var store=new SurfaceStore(null);
+        var page=new SurveyVoxels?[WorldSurvey.Count]; page[0]=solid;
+        var checkedMask=new byte[WorldSurvey.Count/8]; WorldSurvey.Mark(checkedMask,0);
+        store.Survey.Merge(new SurveyReply { X=0,Z=0,Step=1,Checked=checkedMask,Voxels=SurveyVoxels.Encode(page,1) });
+        var view=new HorizonView(512,512,1024,32,0,1,2048,2048,false,projectionScale:2000,cameraHeight:30);
+        var original=SurveyMesher.Build(store.Survey,new(0,0,32),2048,2048,models,false,1,1);
+        var exterior=SurveyMesher.Build(store.Survey,new(0,0,32),2048,2048,models,false,1,1,view);
+        Require(exterior.SurfaceTriangles<original.SurfaceTriangles && exterior.SurfaceTriangles>0,
+            "survey mesher did not remove sealed cavity faces");
+        Require(Enumerable.Range(0,exterior.Mesh.VerticesCount).All(i=>
+            exterior.Mesh.xyz[i*3+1]!=8 && exterior.Mesh.xyz[i*3+1]!=16 ||
+            exterior.Mesh.xyz[i*3] is 0 or 32 || exterior.Mesh.xyz[i*3+2] is 0 or 32),
+            "survey retained a sealed floor/wall or removed the outside roof");
+        Console.WriteLine($"Sealed cave fixture: {original.SurfaceTriangles} -> {exterior.SurfaceTriangles} triangles; open caves retained.");
     }
 
     private static void CheckSharedModels()

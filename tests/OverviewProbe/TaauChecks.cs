@@ -23,6 +23,7 @@ internal sealed class TaauChecks
             case 0:
                 var system=api.ModLoader.Systems.Single(s=>s.GetType().FullName=="TerraVista.TerraVistaSystem");
                 renderer=Field(Field(system,"horizon")!,"renderer")!;
+                CheckVisibilityAdapter(Field(renderer,"nativeSections")!,output);
                 var primary=api.Render.FrameBuffers[(int)EnumFrameBuffer.Primary];
                 OcclusionChecks.Run(renderer,primary.Width,primary.Height,output);
                 var view=api.Render.CameraMatrixOriginf;
@@ -69,5 +70,26 @@ internal sealed class TaauChecks
                 break;
         }
         return true;
+    }
+
+    private static void CheckVisibilityAdapter(object native,string output)
+    {
+        var type=typeof(ModelDataPoolLocation);
+        var index=type.GetField("VisibleBufIndex",BindingFlags.Static|BindingFlags.Public|BindingFlags.NonPublic)!;
+        var read=(Func<ModelDataPoolLocation,bool>)native.GetType().GetField("ReadCullVisible",BindingFlags.Static|BindingFlags.NonPublic)!.GetValue(null)!;
+        var part=(ModelDataPoolLocation)Activator.CreateInstance(type)!;
+        var property=type.GetProperty("CullVisible")!;
+        var bits=property.GetValue(part)??Activator.CreateInstance(property.PropertyType)!;
+        var item=bits.GetType().GetProperty("Item")!;
+        item.SetValue(bits,true,[0]); item.SetValue(bits,false,[1]); property.SetValue(part,bits);
+        int before=(int)index.GetValue(null)!;
+        try
+        {
+            index.SetValue(null,0); bool first=read(part);
+            index.SetValue(null,1); bool second=read(part);
+            if(!first || second) throw new Exception("Native visibility adapter captured a stale buffer index");
+            File.WriteAllText(Path.Combine(output,"native-visibility-check.txt"),"PASS rotated native visibility buffer: index 0 true, index 1 false.");
+        }
+        finally { index.SetValue(null,before); }
     }
 }

@@ -63,7 +63,57 @@ internal static class OcclusionChecks
             }
             File.WriteAllText(Path.Combine(output,"occlusion-check.txt"),$"PASS {gpu.Length} depth cells across {levels} levels, including odd dimensions and clear pixels\n"+
                 $"Combined frustum/backface/ownership/depth culling: {visible}/{count} clusters, {submitted}/{total} indices submitted (end-of-route pose, all material passes).");
+            CheckEyeCulling((int)Field(batch,"program"),output);
         }
         finally { GL.BindTexture(TextureTarget.Texture2D,oldTexture); GL.BindBuffer(BufferTarget.ArrayBuffer,oldBuffer); }
+    }
+
+    private static void CheckEyeCulling(int program,string output)
+    {
+        int oldProgram=GL.GetInteger(GetPName.CurrentProgram),oldStorage=GL.GetInteger(GetPName.ShaderStorageBufferBinding);
+        GL.GetInteger(GetIndexedPName.ShaderStorageBufferBinding,6,out int old6);
+        GL.GetInteger(GetIndexedPName.ShaderStorageBufferBinding,7,out int old7);
+        int metadata=GL.GenBuffer(),commands=GL.GenBuffer();
+        try
+        {
+            var data=new int[12*13];
+            for(int i=0;i<12;i++)
+            {
+                int direction=i%6,axis=direction is 0 or 5 ? 1 : direction<=2 ? 0 : 2;
+                float sign=direction is 0 or 2 or 4 ? 1 : -1;
+                // First six face the optical eye, last six face away.
+                float plane=(axis==1?1.6f:0)+(i<6?-0.6f:0.6f)*sign;
+                float[] lo=[-0.1f,1.5f,-0.1f],hi=[0.1f,1.7f,0.1f];
+                lo[axis]=hi[axis]=plane;
+                int at=i*13; data[at+2]=32; data[at+3]=-1; data[at+7]=6; data[at+12]=direction;
+                for(int a=0;a<3;a++) { data[at+4+a]=BitConverter.SingleToInt32Bits(lo[a]); data[at+8+a]=BitConverter.SingleToInt32Bits(hi[a]); }
+            }
+            GL.BindBuffer(BufferTarget.ShaderStorageBuffer,metadata);
+            GL.BufferData(BufferTarget.ShaderStorageBuffer,data.Length*4,data,BufferUsageHint.StreamDraw);
+            GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer,6,metadata);
+            GL.BindBuffer(BufferTarget.ShaderStorageBuffer,commands);
+            GL.BufferData(BufferTarget.ShaderStorageBuffer,12*20,IntPtr.Zero,BufferUsageHint.StreamRead);
+            GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer,7,commands);
+            GL.UseProgram(program);
+            int U(string name)=>GL.GetUniformLocation(program,name);
+            float[] matrix=[.1f,0,0,0, 0,.1f,0,0, 0,0,.1f,0, 0,-.16f,0,1];
+            GL.UniformMatrix4(U("viewProjection"),1,false,matrix);
+            GL.Uniform1(U("tileCount"),12); GL.Uniform1(U("radius"),1024f);
+            GL.Uniform2(U("viewport"),0,0); GL.Uniform2(U("cameraBlock"),0,0);
+            GL.Uniform3(U("cameraOffset"),0f,0f,0f); GL.Uniform3(U("eyeOffset"),0f,1.6f,0f);
+            GL.DispatchCompute(1,1,1);
+            GL.MemoryBarrier(MemoryBarrierFlags.BufferUpdateBarrierBit);
+            var draws=new int[60];
+            GL.GetBufferSubData(BufferTarget.ShaderStorageBuffer,IntPtr.Zero,draws.Length*4,draws);
+            for(int i=0;i<12;i++) if(draws[i*5]!=(i<6?6:0)) throw new Exception($"Optical-eye face culling failed at direction {i}");
+            File.AppendAllText(Path.Combine(output,"occlusion-check.txt"),"\nPASS optical-eye backface tests: 6 facing and 6 hidden planes.");
+        }
+        finally
+        {
+            GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer,6,old6);
+            GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer,7,old7);
+            GL.BindBuffer(BufferTarget.ShaderStorageBuffer,oldStorage); GL.UseProgram(oldProgram);
+            GL.DeleteBuffer(metadata); GL.DeleteBuffer(commands);
+        }
     }
 }

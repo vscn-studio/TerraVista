@@ -20,6 +20,7 @@ internal static class SurveyMesher
         var faces = work ??= new List<Face>();
         var flatWater=new List<Face>();
         var columns = new Dictionary<ColumnPos, SurveyVoxels?>();
+        var air=new Dictionary<ColumnPos,ExteriorAir?>();
         var pages = new Dictionary<(HorizonTile, int), byte[]?>();
         int span=tile.Size/32;
         var mask = new byte[span*span];
@@ -129,20 +130,35 @@ internal static class SurveyMesher
             var b = models.Info(material);
             return a.Occludes || other == material || a.Leaves && b.Leaves || a.Water && b.Water || a.Ice && b.Ice;
         }
+        bool VisibleAir(int x,int z,int bottom,int top)
+        {
+            if(view==null || view.CameraHeight==int.MinValue) return true;
+            int wx=tile.X+x,wz=tile.Z+z;
+            var p=ColumnPos.At(wx,wz);
+            if(!air.TryGetValue(p,out var visible))
+            {
+                visible=new HorizonTile(p.X*32,p.Z*32,32).Distance(view.CenterX,view.CenterZ)<=view.Native+64 ? null :
+                    Column(wx,wz) is {} source ? survey.Exterior(source,models) : null;
+                air.Add(p,visible);
+            }
+            return visible?.Visible(wx&31,wz&31,bottom,top)??true;
+        }
         void Add(int axis, int plane, int material, int u0, int u1, int v0, int v1, int surfaceTop = int.MaxValue,float bottomInset=0)
         {
             float topInset=axis is >=1 and <=4 && v1==surfaceTop ? models.Info(material).LiquidInset : 0;
             if (u0 >= u1 || v0-bottomInset >= v1-topInset) return;
+            if(axis is 0 or 5)
+            {
+                if(u1-u0==1 && v1-v0==1 && !VisibleAir(u0,v0,axis==0?plane:plane-1,axis==0?plane+1:plane)) return;
+            }
+            else if(u1-u0==1 && bottomInset==0 && !VisibleAir(axis<=2 ? plane-(axis==1?1:0) : u0,
+                axis<=2 ? u0 : plane-(axis==3?1:0),v0,v1)) return;
             int rgb = models.Info(material).Color;
             int color = unchecked((int)0xff000000) | (rgb & 255) << 16 | (rgb & 0xff00) | rgb >> 16;
             faces.Add(new(axis, plane, material, color, surfaceTop, u0, u1, v0, v1,bottomInset));
         }
 
         var mesh = buffer?.Clear() ?? new MeshData(128,192,withUv:true,withRgba:true,withFlags:true);
-        const int lightCell=16;
-        int lightWidth=(width+lightCell-1)/lightCell;
-        var relief=view==null ? null : new ushort[lightWidth*((depth+lightCell-1)/lightCell)];
-        System.Func<int,int,int> height=(x,z)=>At(x,z) is {} p && p.Runs is {Length:>0} r ? r[^1].Top : 0;
         using var rectangles = pack ? new GpuGeometry.Rectangles(tile, models) : null;
         for (int cz = 0; cz < depth; cz += 32)
         for (int cx = 0; cx < width; cx += 32)
@@ -252,6 +268,7 @@ internal static class SurveyMesher
 
         void AddModels(int x,int z,Run run,bool detail)
         {
+            if(!VisibleAir(x,z,run.Bottom,run.Top)) return;
             var info=models.Info(run.Material);
             int rgb=info.Color;
             int color=unchecked((int)0xff000000)|(rgb&255)<<16|(rgb&0xff00)|rgb>>16;
@@ -309,14 +326,6 @@ internal static class SurveyMesher
                 float y = face.Plane - (face.Axis == 0 ? models.Info(face.Material).LiquidInset : 0);
                 int id = face.Axis == 5 ? -face.Material : face.Material;
                 int color=face.Color, flags=0;
-                if (face.Axis==0 && relief!=null && !models.Info(id).Water)
-                {
-                    int x=(face.U0+face.U1-1)/2/lightCell,z=(face.V0+face.V1-1)/2/lightCell;
-                    ref ushort entry=ref relief[z*lightWidth+x];
-                    if (entry==0) entry=(ushort)(FarMesher.PackRelief(x*lightCell+8,z*lightCell+8,lightCell,height)+1);
-                    int light=entry-1;
-                    if (light!=0) { color=(color&0xffffff)|(light<<24); flags=VoxelModels.ReliefFlag|((light>>8)<<24); }
-                }
                 if (rectangles != null) rectangles.Add(face.U0, y, face.V0, face.U1, y, face.V1, id, face.Axis, color,flags);
                 else
                 {

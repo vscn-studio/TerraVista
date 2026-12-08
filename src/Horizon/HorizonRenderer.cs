@@ -19,6 +19,7 @@ internal sealed class HorizonRenderer : IRenderer
     private readonly Dictionary<HorizonTile,int[]> versions = [];
     private readonly float[] viewProjection = new float[16], horizonProjection=new float[16];
     private readonly Vec3f origin = new();
+    private readonly Vec3f eyeOffset=new();
     // The platform's multi-draw API reads one pointer-sized byte offset.
     private readonly int[] indexOffset=new int[IntPtr.Size/sizeof(int)],indexCount=new int[1];
     private readonly List<HorizonTile> drop = [];
@@ -386,7 +387,7 @@ internal sealed class HorizonRenderer : IRenderer
                     var modelProgram=color ? modelColorShader : modelDepthShader;
                     bool split=!transparent && modelProgram!=null;
                     batch.Draw(shader.ProgramId,shaderLocations[shader.ProgramId].Camera,viewProjection,camera,view.CullRadius,nativeSections,!color || !transparent,transparent,
-                        primary,r.CurrentProjectionMatrix,color ? depth.Texture : 0,split ? 0 : -1);
+                        primary,r.CurrentProjectionMatrix,eyeOffset,color ? depth.Texture : 0,split ? 0 : -1);
                     submissions+=batch.Submissions;
                     if(split)
                     {
@@ -406,7 +407,7 @@ internal sealed class HorizonRenderer : IRenderer
                                 shader.Uniform("renderSize",(float)taau.Width,(float)taau.Height);
                             }
                             batch.Draw(shader.ProgramId,shaderLocations[shader.ProgramId].Camera,viewProjection,camera,view.CullRadius,nativeSections,false,false,
-                                primary,r.CurrentProjectionMatrix,color ? depth.Texture : 0,1);
+                                primary,r.CurrentProjectionMatrix,eyeOffset,color ? depth.Texture : 0,1);
                             submissions+=batch.Submissions;
                         }
                         finally { shader.Stop(); shader=terrainProgram; shader.Use(); }
@@ -466,10 +467,16 @@ internal sealed class HorizonRenderer : IRenderer
         horizonProjection[10]=-(farPlane+nearPlane)/(farPlane-nearPlane);
         horizonProjection[14]=-2*farPlane*nearPlane/(farPlane-nearPlane);
         var rotation=r.CameraMatrixOriginf;
+        // CameraPos is the floating origin, not necessarily the optical eye.
+        // Undo the rigid view translation for back-face tests and native range.
+        eyeOffset.Set(-(rotation[0]*rotation[12]+rotation[1]*rotation[13]+rotation[2]*rotation[14]),
+            -(rotation[4]*rotation[12]+rotation[5]*rotation[13]+rotation[6]*rotation[14]),
+            -(rotation[8]*rotation[12]+rotation[9]*rotation[13]+rotation[10]*rotation[14]));
         Mat4f.Multiply(viewProjection,horizonProjection,rotation);
-        if(updateNative) nativeSections.Update(camera.X,camera.Y,camera.Z,Math.Min(Native,Distance),nativeFar);
+        if(updateNative) nativeSections.Update(camera.X+eyeOffset.X,camera.Y+eyeOffset.Y,camera.Z+eyeOffset.Z,Math.Min(Native,Distance),nativeFar);
 
         shader.UniformMatrix("view", rotation); shader.UniformMatrix("projection", horizonProjection);
+        shader.Uniform("eyeOffset",eyeOffset);
         shader.Uniform("nativePlanes",nearPlane,nativeFar);
         shader.Uniform("underwater",r.ShaderUniforms.CameraUnderwater);
         shader.Uniform("fogColor", api.Ambient.BlendedFogColor);

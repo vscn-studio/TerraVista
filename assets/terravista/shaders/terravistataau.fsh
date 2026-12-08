@@ -110,7 +110,7 @@ void main() {
                 // Neighbourhood clipping rejects changed lighting/materials;
                 // wind-animated cutouts and motion use less temporal history.
                 float motion=length((oldUv-uv)*vec2(textureSize(history,0)));
-                float weight=mix(0.96,0.65,clamp(motion/16.0,0.0,1.0));
+                float weight=mix(0.96,0.2,clamp(motion/8.0,0.0,1.0));
                 // Changed leaf depths already reject history. A modest
                 // reactive reduction retains convergence on distant foliage.
                 weight*=1.0-0.05*clamp(n.w,0.0,1.0);

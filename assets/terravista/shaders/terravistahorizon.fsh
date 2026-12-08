@@ -1,6 +1,7 @@
 #version 330 core
 in vec3 relativePos;
 in vec3 eyePos;
+in vec3 shadowWorldPos;
 in vec3 albedo;
 in vec3 localPos;
 flat in int faceMaterial;
@@ -43,7 +44,19 @@ uniform vec2 skySize;
 flat in int lodStep;
 uniform vec4 fogColor;
 #define rgbaFog fogColor
+// Large merged faces cannot interpolate the native cascade fade from their
+// corners: its nonlinear range check changes with the chosen triangulation.
+// Keep the native sampler, but provide coordinates evaluated at each pixel.
+#define in
 #include fogandlight.fsh
+#undef in
+#define out
+#define shadowCoordsFar pixelShadowFar
+#define shadowCoordsNear pixelShadowNear
+#include shadowcoords.vsh
+#undef shadowCoordsFar
+#undef shadowCoordsNear
+#undef out
 in vec2 climateColorMapUv;
 in vec2 seasonColorMapUv;
 in float frostAlpha;
@@ -528,6 +541,16 @@ void main() {
     float proximity=clamp((8.0-depth)/8.0,0.0,0.9);
     float nativeFog=clamp(fogMin+max(min(0.04,weather),weather-proximity),0.0,1.0);
     setFaceClimate(model);
+    calcShadowMapCoords(mat4(1.0),vec4(shadowWorldPos,1.0));
+#if SHADOWQUALITY > 0
+    shadowCoordsFar=pixelShadowFar;
+    shadowCoordsFar.w*=smoothstep(0.0,0.03,shadowCoordsFar.z);
+    blockBrightness=0.0;
+#endif
+#if SHADOWQUALITY > 1
+    shadowCoordsNear=pixelShadowNear;
+    shadowCoordsNear.w*=smoothstep(0.0,0.03,shadowCoordsNear.z);
+#endif
     float shadow=getBrightnessFromShadowMap();
 #if SHADOWQUALITY > 0
     float cascades=shadowCoordsFar.w;

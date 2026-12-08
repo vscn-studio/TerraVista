@@ -107,11 +107,14 @@ internal sealed class NativeSections : IDisposable
         const BindingFlags instanceFlags=BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic;
         var parameter=Expression.Parameter(typeof(ModelDataPoolLocation),"location");
         var cull=ReadMember(parameter,"CullVisible",instanceFlags);
-        int? index=ReadStaticInteger(typeof(ModelDataPoolLocation),"VisibleBufIndex");
+        var indexField=typeof(ModelDataPoolLocation).GetField("VisibleBufIndex",BindingFlags.Static|BindingFlags.Public|BindingFlags.NonPublic);
+        Expression? index=indexField?.FieldType==typeof(int) ? Expression.Field(null,indexField) : null;
         if (cull==null || index==null) return null;
         var item=cull.Type.GetProperty("Item",instanceFlags);
         if (item==null || item.PropertyType!=typeof(bool) || item.GetIndexParameters().Length!=1) return null;
-        var value=Expression.Property(cull,item,Expression.Constant(index.Value));
+        // The engine rotates this buffer. Capturing its initial value hides
+        // currently visible sections using a stale occlusion result.
+        var value=Expression.Property(cull,item,index);
         return Expression.Lambda<Func<ModelDataPoolLocation,bool>>(value,parameter).Compile();
     }
 
@@ -120,13 +123,6 @@ internal sealed class NativeSections : IDisposable
         var type=instance.Type;
         if (type.GetField(name,flags) is {} field) return Expression.Field(instance,field);
         return type.GetProperty(name,flags) is {} property ? Expression.Property(instance,property) : null;
-    }
-
-    private static int? ReadStaticInteger(Type type,string name)
-    {
-        const BindingFlags flags=BindingFlags.Static|BindingFlags.Public|BindingFlags.NonPublic;
-        if (type.GetField(name,flags)?.GetValue(null) is int field) return field;
-        return type.GetProperty(name,flags)?.GetValue(null) is int property ? property : null;
     }
 
     public void Update(double x,double y,double z,int native,float farPlane)

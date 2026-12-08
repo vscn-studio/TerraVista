@@ -14,6 +14,7 @@ uniform int tileCount;
 uniform mat4 viewProjection;
 uniform ivec2 cameraBlock;
 uniform vec3 cameraOffset;
+uniform vec3 eyeOffset;
 layout(binding=15) uniform sampler2D nativeSections;
 uniform ivec2 nativeOrigin;
 uniform float radius;
@@ -77,9 +78,9 @@ void main() {
     vec3 origin=vec3(offset.x,0,offset.y)-cameraOffset;
     vec3 lo=origin+vec3(t.minX,t.minY,t.minZ),hi=origin+vec3(t.maxX,t.maxY,t.maxZ);
     // Cull a group only when the eye is behind every one-sided face in it.
-    bool back=t.direction==0 && lo.y>=0.0 || t.direction==5 && hi.y<=0.0 ||
-        t.direction==1 && hi.x<=0.0 || t.direction==2 && lo.x>=0.0 ||
-        t.direction==3 && hi.z<=0.0 || t.direction==4 && lo.z>=0.0;
+    bool back=t.direction==0 && lo.y>eyeOffset.y || t.direction==5 && hi.y<eyeOffset.y ||
+        t.direction==1 && hi.x<eyeOffset.x || t.direction==2 && lo.x>eyeOffset.x ||
+        t.direction==3 && hi.z<eyeOffset.z || t.direction==4 && lo.z>eyeOffset.z;
     bool draw=!back && visible(lo,hi);
     if (draw && viewport.x>0 && hiddenByTerrain(lo,hi)) draw=false;
     int width=t.size>>5;

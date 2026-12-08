@@ -31,7 +31,7 @@ internal sealed class HorizonBatch : IDisposable
     private readonly int depthProgram,occlusionProgram,depthTiles,viewport,nativeProjection,horizonOcclusion;
     private readonly int sourceSize,sourceOffset,targetOffset;
     private int depthCells;
-    private readonly int tileCount, viewProjection, cameraBlock, cameraOffset, radius, nativeOrigin;
+    private readonly int tileCount, viewProjection, cameraBlock, cameraOffset, eyeOffset, radius, nativeOrigin;
     private GpuCluster[] bounds = [];
     private HorizonTile[] tiles = [];
     private uint[] diagnostics = [];
@@ -205,6 +205,7 @@ internal sealed class HorizonBatch : IDisposable
         GL.BindBuffer(BufferTarget.ArrayBuffer,old);
         tileCount = GL.GetUniformLocation(program, "tileCount"); viewProjection = GL.GetUniformLocation(program, "viewProjection");
         cameraBlock = GL.GetUniformLocation(program, "cameraBlock"); cameraOffset = GL.GetUniformLocation(program, "cameraOffset");
+        eyeOffset=GL.GetUniformLocation(program,"eyeOffset");
         radius = GL.GetUniformLocation(program, "radius"); nativeOrigin = GL.GetUniformLocation(program, "nativeOrigin");
     }
 
@@ -215,6 +216,10 @@ internal sealed class HorizonBatch : IDisposable
         CollectReleased();
         int capacity=(records+31)&~31;
         foreach (var p in pages) if (p.Allocate(capacity) is {} slot) return slot;
+        // Keep empty pages for streamed replacements, but release incompatible
+        // ones if a larger allocation actually needs their budget.
+        foreach(var unused in pages.Where(p=>p.Used==0).ToArray())
+        { pages.Remove(unused); unused.Dispose(); }
         int available=(int)((budget-ReservedBytes)/GeometryTexel.Bytes);
         // Grow from 2 to 32 MiB pages as coverage fills. More tiles share each
         // indirect submission while the first uploads keep their small pages.
@@ -253,7 +258,7 @@ internal sealed class HorizonBatch : IDisposable
             retired.Dequeue(); GL.DeleteSync(item.Fence);
             var page=item.Slot.Page;
             page.Free(item.Slot);
-            if(page.Used==0) { pages.Remove(page); page.Dispose(); }
+            if(page.Used==0 && pages.Count(p=>p.Used==0)>1) { pages.Remove(page); page.Dispose(); }
         }
     }
 
@@ -318,7 +323,7 @@ internal sealed class HorizonBatch : IDisposable
     }
 
     public void Draw(int terrainProgram, int blockLocation, float[] matrix, Vec3d camera, float distance, NativeSections native,bool cull,bool transparent,
-        FrameBufferRef primary,float[] projection,int horizonDepth=0,int modelGroup=-1)
+        FrameBufferRef primary,float[] projection,Vec3f eye,int horizonDepth=0,int modelGroup=-1)
     {
         Submissions = 0;
         if (count == 0) return;
@@ -385,6 +390,7 @@ internal sealed class HorizonBatch : IDisposable
                 GL.Uniform1(horizonOcclusion,horizon ? 1 : 0);
                 GL.Uniform1(tileCount,count); GL.UniformMatrix4(viewProjection,1,false,matrix);
                 GL.Uniform2(cameraBlock,x,z); GL.Uniform3(cameraOffset,(float)(camera.X-x),(float)camera.Y,(float)(camera.Z-z));
+                GL.Uniform3(eyeOffset,eye.X,eye.Y,eye.Z);
                 GL.Uniform1(radius,distance); GL.Uniform2(nativeOrigin,native.X,native.Z);
                 GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer,6,metadata);
                 GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer,7,commands);

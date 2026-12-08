@@ -319,8 +319,7 @@ internal sealed class SurfaceStream : IDisposable
                         }
                         if (previous==null || previous.Overview || !previous.Resident.Contains(page) || qualityChanged ||
                             surveyDrawn.Contains(page) && (previous.SurveyStride(page)!=plan.SurveyStride(page) ||
-                                previous.SurveyResolution(page)!=plan.SurveyResolution(page) ||
-                                previous.CameraHeight!=plan.CameraHeight && page.DistanceSquared(plan.CenterX,plan.CenterZ)<2048d*2048)) QueueSurvey(page);
+                                previous.SurveyResolution(page)!=plan.SurveyResolution(page))) QueueSurvey(page);
                     }
                 }
                 gaps.SetView(plan);

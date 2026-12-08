@@ -76,10 +76,18 @@ internal sealed class HorizonOwnership
     public HashSet<ColumnPos>? Select(HorizonView view, Dictionary<HorizonTile, byte[]?> ready, Dictionary<HorizonTile,int[]> versions,
         HashSet<ColumnPos>? changed=null)
     {
-        if (layout?.Selected != view.Selected)
+        // Allocate coverage for available geometry, not an empty radius of
+        // millions of columns. Root alignment amortizes streaming growth.
+        var bounds=ReadyBounds(view,ready.Keys);
+        if(Width>0 && X>=view.Bounds.X && Z>=view.Bounds.Z &&
+            X+Width*32<=view.Bounds.X+view.Bounds.Width*32 && Z+Height*32<=view.Bounds.Z+view.Bounds.Height*32 &&
+            X<=bounds.X && Z<=bounds.Z && X+Width*32>=bounds.X+bounds.Width*32 && Z+Height*32>=bounds.Z+bounds.Height*32 &&
+            Width<=bounds.Width+128 && Height<=bounds.Height+128) bounds=(X,Z,Width,Height);
+        bool moved=(X,Z,Width,Height)!=bounds;
+        if (layout?.Selected != view.Selected || moved)
         {
-            if (layout==null || layout.Bounds!=view.Bounds) changed=null;
-            (X,Z,Width,Height)=view.Bounds;
+            if (layout==null || moved) changed=null;
+            (X,Z,Width,Height)=bounds;
             if (wanted.Length != (long)Width * Height)
             {
                 wanted = new byte[Width * Height];
@@ -142,8 +150,28 @@ internal sealed class HorizonOwnership
     private void SetWanted(HorizonTile tile,byte step)
     {
         int x=(tile.X-X)/32, z=(tile.Z-Z)/32, span=tile.Size/32;
-        for (int row=z;row<Math.Min(Height,z+span);row++)
-            Array.Fill(wanted,step,row*Width+x,Math.Min(span,Width-x));
+        int left=Math.Max(0,x),right=Math.Min(Width,x+span);
+        if(left>=right) return;
+        for (int row=Math.Max(0,z);row<Math.Min(Height,z+span);row++)
+            Array.Fill(wanted,step,row*Width+left,right-left);
+    }
+
+    private static (int X,int Z,int Width,int Height) ReadyBounds(HorizonView view,IEnumerable<HorizonTile> ready)
+    {
+        var limit=view.Bounds;
+        int right=limit.X+limit.Width*32,bottom=limit.Z+limit.Height*32;
+        int x0=right,z0=bottom,x1=limit.X,z1=limit.Z;
+        foreach(var t in ready)
+        {
+            if(t.X>=right || t.Z>=bottom || t.X+t.Size<=limit.X || t.Z+t.Size<=limit.Z) continue;
+            x0=Math.Min(x0,t.X); z0=Math.Min(z0,t.Z);
+            x1=Math.Max(x1,t.X+t.Size); z1=Math.Max(z1,t.Z+t.Size);
+        }
+        if(x0>=x1 || z0>=z1) return (limit.X,limit.Z,Math.Min(1,limit.Width),Math.Min(1,limit.Height));
+        const int root=HorizonTile.MaxSize;
+        x0=Math.Max(limit.X,x0 & -root); z0=Math.Max(limit.Z,z0 & -root);
+        x1=Math.Min(right,(x1+root-1)&-root); z1=Math.Min(bottom,(z1+root-1)&-root);
+        return (x0,z0,(x1-x0)/32,(z1-z0)/32);
     }
 
     private void Claim(HorizonTile tile, byte[]? mask,int[]? versions)

@@ -15,6 +15,7 @@ uniform int pooled;
 uniform int depthPass;
 uniform ivec2 cameraBlock;
 uniform vec3 cameraOffset;
+uniform vec3 eyeOffset;
 uniform float nativeRadius;
 uniform int reversedDepth;
 uniform int taauLow;
@@ -33,6 +34,7 @@ out float blockBrightness;
 #endif
 out vec3 relativePos;
 out vec3 eyePos;
+out vec3 shadowWorldPos;
 out vec3 albedo;
 out vec3 localPos;
 flat out int faceMaterial;
@@ -123,7 +125,7 @@ void main() {
         faceNormal = normals[side%6];
         // All four vertices of an axis-aligned face lie on the same plane.
         // Cull its back before rasterization without changing foliage or water.
-        if ((flags&(1<<18))!=0 && dot(faceNormal,relativePos)>=0.0) {
+        if ((flags&(1<<18))!=0 && dot(faceNormal,relativePos-eyeOffset)>0.001) {
             gl_Position=vec4(0.0,0.0,2.0,1.0);
             return;
         }
@@ -136,6 +138,7 @@ void main() {
     // corners creates different wave chords at T-junctions. Keep the measured
     // plane continuous; animate distant waves in the fragment normal instead.
     vec4 shadowPos=drawnPos;
+    shadowWorldPos=shadowPos.xyz;
     // Greedy faces meet at T-junctions at every tile size. Cover subpixel rounding
     // while sampling UVs, ownership and lighting at the original position.
     if (!model) {
@@ -184,14 +187,8 @@ void main() {
     }
     eyeNormal = mat3(view) * faceNormal;
     modelLight=max(max(terrainLight.x,0.5+0.5*dot(faceNormal,sun)),faceNormal.y*0.95);
-    if (!model && (flags&(1<<20))!=0) {
-        int packedRise=attributes|(((flags>>24)&15)<<8);
-        vec4 rise=vec4((ivec4(packedRise)>>ivec4(0,3,6,9))&7)/7.0;
-        rise*=rise;
-        vec3 slopeNormal=normalize(vec3(rise.x-rise.y,1.0,rise.z-rise.w));
-        float relief=clamp(0.95+0.55*(dot(slopeNormal,sun)-sun.y),0.55,1.05);
-        modelLight=mix(modelLight,relief,smoothstep(nativeRadius,nativeRadius+256.0,length(relativePos.xz)));
-    }
+    // Merging coplanar faces must not change their lighting. Terrain shadows
+    // are sampled per fragment; a synthetic normal per rectangle creates seams.
     calcShadowMapCoords(view,shadowPos);
 #if SHADOWQUALITY > 0
     shadowCoordsFar.w*=smoothstep(0.0,0.03,shadowCoordsFar.z);
