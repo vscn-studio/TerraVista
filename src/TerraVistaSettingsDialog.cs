@@ -158,7 +158,8 @@ internal sealed class TerraVistaSettingsDialog : GuiDialog
                     v => client.PreloadDistanceBlocks = v);
                 AddSwitch(composer, "assist", 206, client.UseServerAssistance, v => client.UseServerAssistance = v);
                 AddSwitch(composer, "full-world", 243, client.FullWorldLoad, v => client.FullWorldLoad = v);
-                AddNote(composer, T("full-world-hint"), 281);
+                AddSwitch(composer, "taau", 280, client.TaauEnabled, v => client.TaauEnabled = v);
+                AddNote(composer, T("full-world-hint"), 320);
                 break;
             case Page.Textures:
                 AddTextures(composer, client.TextureOptimization);
@@ -167,7 +168,7 @@ internal sealed class TerraVistaSettingsDialog : GuiDialog
                 AddServer(composer);
                 break;
         }
-        int footer = page == Page.Server && server != null ? (server.Preload == null ? 370 : 433) : 335;
+        int footer = page == Page.Terrain ? 375 : page == Page.Server && server != null ? (server.Preload == null ? 370 : 433) : 335;
         composer.AddSmallButton(Lang.Get("Cancel"), TryClose, ElementBounds.Fixed(0, ContentY(footer), 100, 28), key: "cancel")
             .AddSmallButton(T("apply"), Apply, ElementBounds.Fixed(Width-100, ContentY(footer), 100, 28), key: "apply")
             .EndChildElements();

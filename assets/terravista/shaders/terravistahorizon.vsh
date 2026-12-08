@@ -17,6 +17,8 @@ uniform ivec2 cameraBlock;
 uniform vec3 cameraOffset;
 uniform float nativeRadius;
 uniform int reversedDepth;
+uniform int taauLow;
+uniform vec2 taauJitter;
 uniform vec2 nativePlanes;
 uniform vec3 sun;
 uniform vec2 terrainLight;
@@ -164,6 +166,10 @@ void main() {
         // remains in world units for water and the main colour pass.
         if(reversedDepth!=0) gl_Position.z=nativePlanes.x;
         return;
+    }
+    if (taauLow!=0) {
+        gl_Position.xy+=taauJitter*gl_Position.w;
+        gl_Position.z=nativePlanes.x;
     }
     eyeNormal = mat3(view) * faceNormal;
     modelLight=max(max(terrainLight.x,0.5+0.5*dot(faceNormal,sun)),faceNormal.y*0.95);

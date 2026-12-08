@@ -72,6 +72,8 @@ Add `-MaterialAudit` to a Walk or Flight run to inspect every registered default
 
 默认仅在计时结束后截图。`-CaptureTransitions` 额外保存缩放/广角截图，但同步截图会产生长帧，不能将该次运行的最慢帧作为纯游戏性能。By default screenshots are saved after timing. `-CaptureTransitions` also captures zoom and wide views during play; synchronous capture introduces stalls, so its worst-frame results include capture overhead.
 
+TAAU 默认开启。路线参数 `-DisableTaau` 用于同一路线的关闭对照；`-TaauCheck` 在计时结束后打开 V 键窗口，验证开关默认状态、关闭释放资源、配置持久化和重新开启，并保存 `taau-settings.png` 与 `taau-check.txt`。TAAU is enabled by default. Use `-DisableTaau` for an off comparison and `-TaauCheck` to exercise the real settings dialog after timing, including saved settings and resource recreation.
+
 ## 提交修改 / Open a pull request
 
 围绕一个改动提交 PR，说明对玩家的影响和实际完成的验证。构建包放在本机的 `artifacts/`，发布时可作为 GitHub Release 附件上传。需要展示问题时，可将截图附在 Issue 或 PR 中。`docs/`、测试图片和运行输出保留在本机。引入第三方代码或素材时，请注明来源、版本和许可证，并保留上游署名。

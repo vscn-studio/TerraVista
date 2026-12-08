@@ -10,6 +10,8 @@
   "assist": "Request terrain from the server",
   "assist-hint": "Allow TerraVista to read and request distant terrain from a server with the mod installed.",
   "full-world": "Load distant terrain across the full map",
+  "taau": "TAAU (temporal antialiasing upsampling)",
+  "taau-hint": "Enabled by default. Shade opaque distant terrain at about 67% resolution and reconstruct it using depth and previous frames. Reduces distant shading work; motion can look temporarily softer. Apply takes effect immediately. Requires a driver supporting reversed depth.",
   "full-world-hint": "Requires server terrain assistance and a request radius large enough for the map. Server settings control missing columns.",
   "blocks": " blocks",
   "apply": "Apply",

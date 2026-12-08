@@ -594,6 +594,10 @@ internal static class HorizonChecks
             !WorldSurvey.InRange(20,0,16,16,256),"explicit range did not bound the survey");
 
         var fullWorldConfig=new TerraVistaConfig { HorizonDistanceBlocks=256,FullWorldLoad=true };
+        Require(Newtonsoft.Json.JsonConvert.DeserializeObject<TerraVistaConfig>("{}")!.TaauEnabled,"Existing configs must default TAAU on");
+        var withoutTaau=new TerraVistaConfig { TaauEnabled=false }.Normalized();
+        Require(!Newtonsoft.Json.JsonConvert.DeserializeObject<TerraVistaConfig>(Newtonsoft.Json.JsonConvert.SerializeObject(withoutTaau))!.TaauEnabled,
+            "Explicit TAAU off must survive normalization and save/reload");
         int edgeRadius=fullWorldConfig.RenderRadius(16,16,25000,25000);
         int centerRadius=fullWorldConfig.RenderRadius(12500,12500,25000,25000);
         var fullWorld=new HorizonView(16,16,edgeRadius,128,0,1,25000,25000,true,36864,surveyAssistance:true,fullWorldLoad:true);

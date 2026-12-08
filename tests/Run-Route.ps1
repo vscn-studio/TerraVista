@@ -14,7 +14,9 @@ param(
     [ValidateRange(1,3)][int]$Shadows=1,
     [switch]$RequireStable60,
     [switch]$MaterialAudit,
-    [switch]$CaptureTransitions
+    [switch]$CaptureTransitions,
+    [switch]$TaauCheck,
+    [switch]$DisableTaau
 )
 $ErrorActionPreference='Stop'
 if (($Route -eq 'Walk' -and ($Save -or $CacheRoot)) -or ($Route -ne 'Walk' -and !$Save)) {
@@ -39,7 +41,7 @@ $settings=@{
     floatSettings=@{ssaa=1.0}
 }
 $settings | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$directory/clientsettings.json"
-@{HorizonDistanceBlocks=$Radius;FullWorldLoad=($Route -eq 'Overview');UseServerAssistance=$true;PreloadDistanceBlocks=4096} |
+@{HorizonDistanceBlocks=$Radius;FullWorldLoad=($Route -eq 'Overview');UseServerAssistance=$true;PreloadDistanceBlocks=4096;TaauEnabled=(!$DisableTaau)} |
     ConvertTo-Json | Set-Content -LiteralPath "$directory/ModConfig/terravista.json"
 @{EnableWorldgenAssistance=$true;GenerateMissingColumns=($Route -eq 'Walk');MaxDistanceBlocks=$Radius;ConcurrentColumns=2} |
     ConvertTo-Json | Set-Content -LiteralPath "$directory/ModConfig/terravista-server.json"
@@ -65,6 +67,7 @@ if ($Route -eq 'Overview') {
     $variables=@{TERRAVISTA_MOTION_OUTPUT=$directory;TERRAVISTA_MOTION_ROUTE=$Route;TERRAVISTA_TEST_SECONDS=$Seconds}
     if($MaterialAudit) { $variables.TERRAVISTA_MATERIAL_AUDIT='1' }
     if($CaptureTransitions) { $variables.TERRAVISTA_CAPTURE_TRANSITIONS='1' }
+    if($TaauCheck) { $variables.TERRAVISTA_TAAU_CHECK='1' }
     if ($FlightStart) { $variables.TERRAVISTA_FLIGHT_START=$FlightStart -join ',' }
     & "$PSScriptRoot/Invoke-Probe.ps1" -ProfilePath $directory -GameDir $game -RunnerPath $runner -World route `
         -RunDir $directory -Variables $variables -TimeoutMinutes $TimeoutMinutes

@@ -60,6 +60,7 @@ public sealed class MotionProbe : ModSystem
     private IEnumerator<bool>? materialAudit;
     private bool auditStarted,auditDone;
     private bool zoomImageSaved,wideImageSaved;
+    private readonly TaauChecks taauChecks=new();
     private const BindingFlags Members=BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic;
     private static object? Field(object? o,string name)=>o?.GetType().GetField(name,Members)?.GetValue(o);
 
@@ -94,6 +95,11 @@ public sealed class MotionProbe : ModSystem
                 wideImageSaved=true;
             }
             if (finalReport is not {} report) return;
+            if(Environment.GetEnvironmentVariable("TERRAVISTA_TAAU_CHECK")=="1")
+            {
+                try { if(!taauChecks.Step(api,game,output)) return; }
+                catch(Exception e) { report="FAIL TAAU "+e; }
+            }
             if (!auditDone && Environment.GetEnvironmentVariable("TERRAVISTA_MATERIAL_AUDIT")=="1")
             {
                 if(!auditStarted) { materialAudit=MaterialCatalog.Write(api,output).GetEnumerator(); auditStarted=true; }

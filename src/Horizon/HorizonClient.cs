@@ -115,6 +115,7 @@ internal sealed class HorizonClient : IDisposable
         var models=new VoxelModels(api);
         stream = new(path, b.MapSizeX, b.MapSizeZ, api.Logger,models,WorldSurvey.VisibleBlocks(api.World.Blocks));
         renderer = new(api, stream, config.HorizonDistanceBlocks,models,config.TextureOptimization);
+        renderer.SetTaau(config.TaauEnabled);
         api.Logger.Notification("TerraVista horizon ready (radius {0} blocks).", config.HorizonDistanceBlocks);
     }
 
@@ -478,6 +479,7 @@ internal sealed class HorizonClient : IDisposable
         bool texturesChanged = next.TextureOptimization != config.TextureOptimization;
         config = next;
         if (texturesChanged) renderer?.SetTextureSettings(next.TextureOptimization);
+        renderer?.SetTaau(next.TaauEnabled);
         return true;
     }
 

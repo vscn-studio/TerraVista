@@ -45,6 +45,13 @@ internal sealed class HorizonRenderer : IRenderer
     private readonly VoxelModels models;
     private readonly HorizonCoverage coverage;
     private readonly HorizonDepth depth=new();
+    private HorizonTaau? taau;
+    private bool taauEnabled=true,taauFailed;
+    public void SetTaau(bool enabled)
+    {
+        if(taauEnabled==enabled) return;
+        taauEnabled=enabled; taau?.Dispose(); taau=null; taauFailed=false;
+    }
     private readonly HorizonOwnership ownership = new();
     private readonly NativeSections nativeSections;
     private readonly List<HorizonTile> drawList = [];
@@ -86,6 +93,7 @@ internal sealed class HorizonRenderer : IRenderer
 
     private bool LoadShader()
     {
+        taau?.Dispose(); taau=null; taauFailed=false;
         rendered=false;
         shader?.Dispose();
         depthShader?.Dispose(); transparentShader?.Dispose(); shaderLocations.Clear();
@@ -149,7 +157,7 @@ internal sealed class HorizonRenderer : IRenderer
         bool transparent=stage==EnumRenderStage.OIT;
         if (!transparent) { drawn = beyond = farthest = submissions = 0; witness = null; rendered = false; }
         else if (!rendered || !hasTransparent) return;
-        if (player.Pos.Dimension != 0 || (transparent ? previousView : stream.View) is not {} view) return;
+        if (player.Pos.Dimension != 0 || (transparent ? previousView : stream.View) is not {} view) { taau?.Reset(); return; }
         var camera = player.CameraPos;
         if (!transparent)
         {
@@ -158,7 +166,7 @@ internal sealed class HorizonRenderer : IRenderer
             if (dt>1f/60) stream.SlowFrame();
             PrepareTiles(view,Math.Clamp((1000.0/60-dt*1000)*0.35,0.25,1.5));
         }
-        if (drawList.Count==0) return;
+        if (drawList.Count==0) { taau?.Reset(); return; }
         Render(view,camera,transparent);
     }
 
@@ -309,6 +317,20 @@ internal sealed class HorizonRenderer : IRenderer
         bool oldCull=OpenTK.Graphics.OpenGL.GL.IsEnabled(OpenTK.Graphics.OpenGL.EnableCap.CullFace);
         try
         {
+            bool temporal=!transparent && taauEnabled && !taauFailed && depth.ReversedDepth;
+            if(temporal)
+            {
+                try
+                {
+                    taau??=new HorizonTaau(api);
+                    taau.Prepare(primary.Width,primary.Height,camera,r.CurrentProjectionMatrix[5]);
+                }
+                catch(Exception e)
+                {
+                    taau?.Dispose(); taau=null; taauFailed=true; temporal=false;
+                    api.Logger.Warning("TerraVista TAAU disabled for this session: {0}",e.Message);
+                }
+            }
             r.GLEnableDepthTest(); r.GLDepthMask(!transparent); r.GlDisableCullFace();
             SetFrameUniforms(view,camera,shader,primary,!transparent);
             materials.Bind(shader);
@@ -330,7 +352,19 @@ internal sealed class HorizonRenderer : IRenderer
             }
             shader.BindTexture2D("horizonDepth",depth.Texture,3);
             shader.Uniform("depthPass",transparent?3:2);
-            Draw(true);
+            if(temporal)
+            {
+                shader.Uniform("taauLow",1);
+                shader.Uniform("taauJitter",taau!.JitterX,taau.JitterY);
+                shader.Uniform("renderSize",(float)taau.Width,(float)taau.Height);
+                taau.Begin();
+                try { Draw(true); }
+                finally { taau.End(); }
+                shader.Stop();
+                taau.Resolve(depth.Texture,r.CameraMatrixOriginf,r.CurrentProjectionMatrix,viewProjection,camera,Native);
+                shader.Use();
+            }
+            else Draw(true);
             rendered=true;
 
             void Draw(bool color)
@@ -387,6 +421,9 @@ internal sealed class HorizonRenderer : IRenderer
         float nativeFar=projection[14]/(projection[10]+1);
         float farPlane=Math.Max(nativeFar,view.CullRadius*1.6f+Math.Abs((float)camera.Y)+512);
         shader.Uniform("reversedDepth",depth.ReversedDepth?1:0);
+        shader.Uniform("taauLow",0);
+        shader.Uniform("taauJitter",0f,0f);
+        shader.Uniform("renderSize",(float)primary.Width,(float)primary.Height);
         CloudNear=nearPlane; CloudFar=nativeFar; CloudReach=farPlane;
         Array.Copy(projection,horizonProjection,16);
         horizonProjection[10]=-(farPlane+nearPlane)/(farPlane-nearPlane);
@@ -539,6 +576,7 @@ internal sealed class HorizonRenderer : IRenderer
                 foreach (var cluster in slot.Clusters)
                     if (cluster.FirstRecord<0) modelFaces+=cluster.Count/6; else rectangles+=cluster.Count/6;
         return $"native={Native}, horizon={Distance} blocks | drawn={drawn}, wholly beyond={beyond}, " +
+            $"TAAU={(!taauEnabled ? "off" : taauFailed || !depth.ReversedDepth ? "fallback" : taau==null ? "pending" : $"{taau.Width}x{taau.Height}")}, " +
             $"farthest near edge={farthest} blocks, surface chunk={evidence}, texture cache={materials.Cache.Statistics}, sampled sprites={materials.SampledSprites}, palette={materials.PaletteKiB} KiB, " +
             $"mode={(batch != null ? "GPU indirect" : "tile draws")}, submissions={submissions}, textured materials={materials.Count}, voxel tiles={drawList.Count(t=>uploaded[t].Volume)}, baked models={models.Count}, substituted faces={models.MissingFaces}, mixed LOD={drawList.Count(t=>uploaded[t].Volume && t.Step>1)}, native sections={nativeSections.Count}, climate patches={coverage.ClimateCount}, owned columns={ownership.OwnedColumns}, GPU terrain={ReservedBytes>>20} MiB, resident mesh={tileBytes>>20} MiB, cube quads={rectangles}, model quads={modelFaces}, decoded={stream.CacheBytes>>20} MiB, pending GPU={waitingForSpace.Count}, overview={previousView?.Overview}";
     }
@@ -558,5 +596,6 @@ internal sealed class HorizonRenderer : IRenderer
         pendingUpload=null;
         uploaded.Clear(); batch?.Dispose(); nativeSections.Dispose(); coverage.Dispose(); depth.Dispose(); models.UseSprite=null; materials.Dispose(); shader?.Dispose();
         depthShader?.Dispose(); transparentShader?.Dispose();
+        taau?.Dispose();
     }
 }

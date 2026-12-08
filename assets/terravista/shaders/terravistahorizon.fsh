@@ -9,6 +9,9 @@ flat in vec3 eyeNormal;
 uniform sampler2D materialTable;
 uniform sampler2D horizonDepth;
 uniform int depthPass;
+uniform int taauLow;
+uniform vec2 taauJitter;
+uniform vec2 renderSize;
 uniform sampler2D colorAtlas;
 uniform sampler2D atlas0;
 uniform sampler2D atlas1;
@@ -452,7 +455,7 @@ void main() {
     float invZ=1.0/max(0.01,eyeDepth);
     vec2 depthGradient=vec2(dFdx(invZ),dFdy(invZ));
     if (depthPass==1 && eyeDepth<256.0 && underwater>=0.7) discard;
-    if (depthPass!=1 && eyeDepth>=256.0 &&
+    if (depthPass!=1 && taauLow==0 && eyeDepth>=256.0 &&
         eyeDepth>texelFetch(horizonDepth,ivec2(gl_FragCoord.xy),0).r+max(0.001,eyeDepth*0.000001)) discard;
     vec2 owner=model ? modelOwner : relativePos.xz-faceNormal.xz*0.003;
     if (any(lessThan(owner,worldBounds.xy)) || any(greaterThanEqual(owner,worldBounds.zw))) discard;
@@ -549,15 +552,16 @@ void main() {
     vec3 lit=isWater ? surface : surface*ambientLight*(sunlight*lightContrast*min(light,shadow)*terrainLight.y);
     vec3 color=isWater ? lit : mix(lit,fogColor.rgb,nativeFog);
     if (depthPass==2 && underwater<0.7 && nativeWaterRange) {
-        float liquid=max(texture(liquidDepth,gl_FragCoord.xy/frameSize).r,
-            texture(liquidDepth,(gl_FragCoord.xy+vec2(0,3))/frameSize).r);
+        vec2 screenUv=gl_FragCoord.xy/renderSize-taauJitter*0.5;
+        float liquid=max(texture(liquidDepth,screenUv).r,
+            texture(liquidDepth,screenUv+vec2(0,3)/frameSize).r);
         float nativeZ=depthProjection.y/(liquid*2.0-1.0+depthProjection.x);
         if (liquid<1.0) color=mix(color,murkColor*0.4,clamp((eyeDepth-nativeZ)*350.0/zFar,0.0,1.0));
     }
     float extra=distanceToEye-max(nativeRadius,250.0);
     if (overview==0 && underwater<0.7 && extra>0.0 && skySize.x>0.0) {
         vec2 tableSize=vec2(textureSize(materialTable,0));
-        vec2 skyPixel=clamp(gl_FragCoord.xy/frameSize*skySize,vec2(0.5),skySize-0.5);
+        vec2 skyPixel=clamp((gl_FragCoord.xy/renderSize-taauJitter*0.5)*skySize,vec2(0.5),skySize-0.5);
         skyPixel.y+=tableSize.y-skySize.y;
         vec3 sky=textureLod(materialTable,skyPixel/tableSize,0.0).rgb;
         float extinction=0.000055+0.025*max(0.0,fogDensity);
