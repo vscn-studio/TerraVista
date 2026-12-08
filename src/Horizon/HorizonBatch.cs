@@ -26,9 +26,10 @@ internal sealed class HorizonBatch : IDisposable
     public long ReservedBytes=>pages.Sum(p=>(long)p.Capacity*GeometryTexel.Bytes);
     private readonly int pageLimit=GL.GetInteger(GetPName.MaxTextureBufferSize);
     private readonly List<Page> pages = [];
-    private readonly List<(Page Page, int First, int Count,bool Transparent)> ranges = [];
+    private readonly List<(Page Page, int First, int Count,bool Transparent,bool Model)> ranges = [];
     private readonly int program, metadata, commands, quadIndices;
-    private readonly int depthProgram,depthTiles,viewport,nativeProjection;
+    private readonly int depthProgram,occlusionProgram,depthTiles,viewport,nativeProjection,horizonOcclusion;
+    private readonly int sourceSize,sourceOffset,targetOffset;
     private int depthCells;
     private readonly int tileCount, viewProjection, cameraBlock, cameraOffset, radius, nativeOrigin;
     private GpuCluster[] bounds = [];
@@ -138,17 +139,19 @@ internal sealed class HorizonBatch : IDisposable
         if (!api.Render.UseSSBOs) return null;
         int major = GL.GetInteger(GetPName.MajorVersion), minor = GL.GetInteger(GetPName.MinorVersion);
         if (major < 4 || major == 4 && minor < 3) return null;
-        int cull=0,depth=0;
+        int cull=0,depth=0,occlusion=0;
         try
         {
             cull=Compile("terravistacull");
             depth=Compile("terravistadepth");
-            return new HorizonBatch(cull,depth,budget);
+            occlusion=Compile("terravistaocclusion");
+            return new HorizonBatch(cull,depth,occlusion,budget);
         }
         catch (Exception e)
         {
             if (cull!=0) GL.DeleteProgram(cull);
             if (depth!=0) GL.DeleteProgram(depth);
+            if (occlusion!=0) GL.DeleteProgram(occlusion);
             api.Logger.Warning("TerraVista will use individual tile draws: {0}", e.Message);
             return null;
         }
@@ -176,13 +179,18 @@ internal sealed class HorizonBatch : IDisposable
         }
     }
 
-    private HorizonBatch(int program,int depthProgram,long budget)
+    private HorizonBatch(int program,int depthProgram,int occlusionProgram,long budget)
     {
         this.program = program;
         this.depthProgram=depthProgram;
+        this.occlusionProgram=occlusionProgram;
+        sourceSize=GL.GetUniformLocation(occlusionProgram,"sourceSize");
+        sourceOffset=GL.GetUniformLocation(occlusionProgram,"sourceOffset");
+        targetOffset=GL.GetUniformLocation(occlusionProgram,"targetOffset");
         depthTiles=GL.GenBuffer();
         viewport=GL.GetUniformLocation(program,"viewport");
         nativeProjection=GL.GetUniformLocation(program,"nativeProjection");
+        horizonOcclusion=GL.GetUniformLocation(program,"horizonOcclusion");
         this.budget=budget;
         metadata = GL.GenBuffer(); commands = GL.GenBuffer(); quadIndices = GL.GenBuffer();
         var indices=new int[ClusterVertices/4*6];
@@ -258,14 +266,14 @@ internal sealed class HorizonBatch : IDisposable
         foreach (var item in selected) item.Slot.Page.Selection.Add(item);
         foreach (var page in pages)
         {
-            for (int pass=0;pass<2;pass++)
+            for (int pass=0;pass<4;pass++)
             {
                 int first=count;
                 foreach (var item in page.Selection)
                 {
                     foreach (var cluster in item.Slot.Clusters)
                     {
-                        if ((cluster.Direction>=8)!=(pass==1)) continue;
+                        if ((cluster.Direction>=8)!=(pass>=2) || (cluster.Direction is 7 or 9)!=((pass&1)!=0)) continue;
                         if (count==bounds.Length)
                         {
                             int capacity=Math.Max(64,count*2);
@@ -275,7 +283,7 @@ internal sealed class HorizonBatch : IDisposable
                     }
                 }
                 if (count==first) continue;
-                ranges.Add((page,first,count-first,pass==1));
+                ranges.Add((page,first,count-first,pass>=2,(pass&1)!=0));
             }
         }
         if (count == 0) return;
@@ -310,14 +318,15 @@ internal sealed class HorizonBatch : IDisposable
     }
 
     public void Draw(int terrainProgram, int blockLocation, float[] matrix, Vec3d camera, float distance, NativeSections native,bool cull,bool transparent,
-        FrameBufferRef primary,float[] projection)
+        FrameBufferRef primary,float[] projection,int horizonDepth=0,int modelGroup=-1)
     {
         Submissions = 0;
         if (count == 0) return;
         var key=(camera.X,camera.Y,camera.Z,distance,native.Revision);
         // Re-evaluate current native depth even for a stationary camera. A newly
         // opened doorway or unloaded chunk must immediately reveal the horizon.
-        bool occlusion=count>=256 && native.Count>0 && primary.DepthTextureId>0;
+        bool horizon=horizonDepth>0 && count>=256;
+        bool occlusion=horizon || count>=256 && native.Count>0 && primary.DepthTextureId>0;
         cull=cull && (occlusion || !cullValid || key!=lastCull || !matrix.AsSpan().SequenceEqual(lastMatrix));
         int oldVao = GL.GetInteger(GetPName.VertexArrayBinding);
         int oldIndirect = GL.GetInteger(GetPName.DrawIndirectBufferBinding);
@@ -337,23 +346,43 @@ internal sealed class HorizonBatch : IDisposable
                     int w=(primary.Width+15)/16,h=(primary.Height+15)/16;
                     GL.ActiveTexture(TextureUnit.Texture14);
                     int oldDepth=GL.GetInteger(GetPName.TextureBinding2D);
-                    GL.BindTexture(TextureTarget.Texture2D,primary.DepthTextureId);
+                    GL.BindTexture(TextureTarget.Texture2D,horizon ? horizonDepth : primary.DepthTextureId);
                     GL.BindBuffer(BufferTarget.ShaderStorageBuffer,depthTiles);
-                    if (depthCells!=w*h)
+                    int cells=0;
+                    for(int cw=w,ch=h;;cw=(cw+1)/2,ch=(ch+1)/2)
                     {
-                        depthCells=w*h;
+                        cells+=cw*ch;
+                        if(cw==1 && ch==1) break;
+                    }
+                    if (depthCells!=cells)
+                    {
+                        depthCells=cells;
                         GL.BufferData(BufferTarget.ShaderStorageBuffer,depthCells*sizeof(float),IntPtr.Zero,BufferUsageHint.DynamicCopy);
                     }
                     GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer,5,depthTiles);
-                    GL.UseProgram(depthProgram);
+                    GL.UseProgram(horizon ? occlusionProgram : depthProgram);
+                    if(horizon) GL.Uniform1(sourceOffset,-1);
                     GL.DispatchCompute(w,h,1);
                     GL.MemoryBarrier(MemoryBarrierFlags.ShaderStorageBarrierBit);
+                    if(horizon)
+                    {
+                        int offset=0;
+                        while(w>1 || h>1)
+                        {
+                            int next=offset+w*h,nw=(w+1)/2,nh=(h+1)/2;
+                            GL.Uniform2(sourceSize,w,h); GL.Uniform1(sourceOffset,offset); GL.Uniform1(targetOffset,next);
+                            GL.DispatchCompute((nw+7)/8,(nh+7)/8,1);
+                            GL.MemoryBarrier(MemoryBarrierFlags.ShaderStorageBarrierBit);
+                            offset=next; w=nw; h=nh;
+                        }
+                    }
                     GL.BindTexture(TextureTarget.Texture2D,oldDepth);
                     GL.ActiveTexture(TextureUnit.Texture0+GeometryUnit);
                 }
                 GL.UseProgram(program);
                 GL.Uniform2(viewport,occlusion ? primary.Width : 0,primary.Height);
                 GL.Uniform2(nativeProjection,projection[10],projection[14]);
+                GL.Uniform1(horizonOcclusion,horizon ? 1 : 0);
                 GL.Uniform1(tileCount,count); GL.UniformMatrix4(viewProjection,1,false,matrix);
                 GL.Uniform2(cameraBlock,x,z); GL.Uniform3(cameraOffset,(float)(camera.X-x),(float)camera.Y,(float)(camera.Z-z));
                 GL.Uniform1(radius,distance); GL.Uniform2(nativeOrigin,native.X,native.Z);
@@ -369,6 +398,7 @@ internal sealed class HorizonBatch : IDisposable
             foreach (var range in ranges)
             {
                 if (range.Transparent!=transparent) continue;
+                if(modelGroup>=0 && range.Model!=(modelGroup==1)) continue;
                 GL.BindTexture(TextureTarget.TextureBuffer,range.Page.Texture);
                 GL.BindVertexArray(range.Page.Vao);
                 GL.MultiDrawElementsIndirect(PrimitiveType.Triangles, DrawElementsType.UnsignedInt,
@@ -410,6 +440,6 @@ internal sealed class HorizonBatch : IDisposable
         while(retired.TryDequeue(out var item)) GL.DeleteSync(item.Fence);
         foreach (var p in pages) p.Dispose();
         GL.DeleteBuffer(quadIndices); GL.DeleteBuffer(metadata); GL.DeleteBuffer(commands); GL.DeleteProgram(program);
-        GL.DeleteBuffer(depthTiles); GL.DeleteProgram(depthProgram);
+        GL.DeleteBuffer(depthTiles); GL.DeleteProgram(depthProgram); GL.DeleteProgram(occlusionProgram);
     }
 }

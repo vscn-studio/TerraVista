@@ -1698,31 +1698,35 @@ internal static class HorizonChecks
 
     private static void CheckSpatialClusters()
     {
-        var models=new VoxelModels([default,new(false,false,true,false,false,0)],[]);
-        const int quads=8*GpuGeometry.ClusterQuads;
-        var mesh=new MeshData(4*quads,6*quads,withUv:true,withRgba:true,withFlags:true);
-        for (int q=0;q<quads;q++)
+        foreach(int size in new[]{64,128,256,512}) Check(size);
+        static void Check(int size)
         {
-            int x=(q%4)*128+(q/16)%128,z=(q/4%4)*128+q/2048;
-            mesh.AddVertex(x,80,z,1,0,-1); mesh.AddVertex(x,80,z+1,1,0,-1);
-            mesh.AddVertex(x+1,80,z+1,1,0,-1); mesh.AddVertex(x+1,80,z,1,0,-1);
-            mesh.AddQuadIndices(q*4);
-        }
-        var data=GpuGeometry.Pack(new(new(0,0,512),mesh,80,80,quads*2,new(0,0),80),models);
-        var seen=new HashSet<(int,int)>();
-        foreach (var c in data.Clusters)
-        {
-            Require(c.Direction==0 && c.MaxX-c.MinX<=129 && c.MaxZ-c.MinZ<=129,
-                "a dense cluster spans more than its local column group");
-            for (int i=c.FirstRecord;i<c.FirstRecord+c.Count/6;i++)
+            var models=new VoxelModels([default,new(false,false,true,false,false,0)],[]);
+            const int quads=8*GpuGeometry.ClusterQuads;
+            var mesh=new MeshData(4*quads,6*quads,withUv:true,withRgba:true,withFlags:true);
+            for (int q=0;q<quads;q++)
             {
-                var r=data.Geometry[i];
-                int x=r.A&4095,z=(r.A>>12)&4095;
-                Require(x>=c.MinX && x+1<=c.MaxX && z>=c.MinZ && z+1<=c.MaxZ && seen.Add((x,z)),
-                    "cluster bounds missed or duplicated a packed face");
+                int x=(q%4)*(size/4)+(q/16)%(size/4),z=(q/4%4)*(size/4)+q/(4*size);
+                mesh.AddVertex(x,80,z,1,0,-1); mesh.AddVertex(x,80,z+1,1,0,-1);
+                mesh.AddVertex(x+1,80,z+1,1,0,-1); mesh.AddVertex(x+1,80,z,1,0,-1);
+                mesh.AddQuadIndices(q*4);
             }
+            using var data=GpuGeometry.Pack(new(new(0,0,size),mesh,80,80,quads*2,new(0,0),80),models);
+            var seen=new HashSet<(int,int)>();
+            foreach (var c in data.Clusters)
+            {
+                Require(c.Count<=256*6 && c.Direction==0 && c.MaxX-c.MinX<=size/4+1 && c.MaxZ-c.MinZ<=size/4+1,
+                    "a dense cluster spans more than its local column group");
+                for (int i=c.FirstRecord;i<c.FirstRecord+c.Count/6;i++)
+                {
+                    var r=data.Geometry[i];
+                    int x=r.A&4095,z=(r.A>>12)&4095;
+                    Require(x>=c.MinX && x+1<=c.MaxX && z>=c.MinZ && z+1<=c.MaxZ && seen.Add((x,z)),
+                        "cluster bounds missed or duplicated a packed face");
+                }
+            }
+            Require(seen.Count==quads,"spatial clustering dropped a face");
         }
-        Require(seen.Count==quads,"spatial clustering dropped a face");
     }
 
     private static void CheckEnclosedFoliage()

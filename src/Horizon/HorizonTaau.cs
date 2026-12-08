@@ -33,7 +33,7 @@ internal sealed class HorizonTaau : IDisposable
         shader.FragmentShader=api.Shader.NewShader(EnumShaderType.FragmentShader);
         api.Shader.RegisterFileShaderProgram("terravistataau",shader);
         if(!shader.Compile()) { Dispose(); throw new InvalidOperationException("TAAU shader compilation failed"); }
-        for(int i=0;i<4;i++) colors[i]=GL.GenTexture();
+        for(int i=0;i<4;i++) if(i!=1) colors[i]=GL.GenTexture();
         for(int i=0;i<2;i++) { history[i]=GL.GenTexture(); historyBuffers[i]=GL.GenFramebuffer(); }
     }
 
@@ -51,13 +51,14 @@ internal sealed class HorizonTaau : IDisposable
                 GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer,low);
                 for(int i=0;i<4;i++)
                 {
-                    Allocate(colors[i],Width,Height,i==3?PixelInternalFormat.Rgba32f:PixelInternalFormat.Rgba16f);
+                    if(i==1) continue; // Distant terrain has no emissive output.
+                    Allocate(colors[i],Width,Height,i==3?PixelInternalFormat.Rg32f:PixelInternalFormat.Rgba16f);
                     GL.FramebufferTexture2D(FramebufferTarget.DrawFramebuffer,FramebufferAttachment.ColorAttachment0+i,TextureTarget.Texture2D,colors[i],0);
                 }
                 GL.BindRenderbuffer(RenderbufferTarget.Renderbuffer,lowDepth);
                 GL.RenderbufferStorage(RenderbufferTarget.Renderbuffer,RenderbufferStorage.DepthComponent32f,Width,Height);
                 GL.FramebufferRenderbuffer(FramebufferTarget.DrawFramebuffer,FramebufferAttachment.DepthAttachment,RenderbufferTarget.Renderbuffer,lowDepth);
-                GL.DrawBuffers(4,[DrawBuffersEnum.ColorAttachment0,DrawBuffersEnum.ColorAttachment1,DrawBuffersEnum.ColorAttachment2,DrawBuffersEnum.ColorAttachment3]);
+                GL.DrawBuffers(4,[DrawBuffersEnum.ColorAttachment0,DrawBuffersEnum.None,DrawBuffersEnum.ColorAttachment2,DrawBuffersEnum.ColorAttachment3]);
                 Check();
                 for(int i=0;i<2;i++)
                 {
@@ -112,7 +113,7 @@ internal sealed class HorizonTaau : IDisposable
         GL.Viewport(0,0,Width,Height);
         GL.ClipControl((ClipOrigin)oldClipOrigin,ClipDepthMode.ZeroToOne);
         GL.DepthFunc(DepthFunction.Greater);
-        for(int i=0;i<4;i++) GL.ClearBuffer(ClearBuffer.Color,i,Zero);
+        for(int i=0;i<4;i++) if(i!=1) GL.ClearBuffer(ClearBuffer.Color,i,Zero);
         GL.ClearBuffer(ClearBuffer.Depth,0,Zero);
     }
     public void End()

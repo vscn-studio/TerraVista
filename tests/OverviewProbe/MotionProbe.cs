@@ -57,6 +57,7 @@ public sealed class MotionProbe : ModSystem
     private int width,height;
     private string? finalReport;
     private RenderCosts? renderCosts;
+    private TemporalFrames? temporalFrames;
     private IEnumerator<bool>? materialAudit;
     private bool auditStarted,auditDone;
     private bool zoomImageSaved,wideImageSaved;
@@ -409,6 +410,16 @@ public sealed class MotionProbe : ModSystem
         }
         if (phase=="zoom-hold")
         {
+            if(Environment.GetEnvironmentVariable("TERRAVISTA_TEMPORAL_AUDIT")=="1")
+            {
+                if(temporalFrames==null)
+                    File.WriteAllText(Path.Combine(output,"temporal-camera.txt"),
+                        "view="+string.Join(",",rot)+"\nprojection="+string.Join(",",proj));
+                temporalFrames??=new(output);
+                var depth=Field(renderer,"depth")!;
+                int texture=(int)depth.GetType().GetProperty("Texture")!.GetValue(depth)!;
+                temporalFrames.Capture(frame,fb.FboId,fb.Width,fb.Height,texture,cam.X,cam.Y,cam.Z,entity.Pos.Pitch,entity.Pos.Yaw);
+            }
             foreach(var p in initiallyFinest)
             {
                 var current=detail(p.X,p.Z);
@@ -501,6 +512,7 @@ public sealed class MotionProbe : ModSystem
         if (finished) return;
         finished=true; SetForward(false); SetKey(GlKeys.Space,false,ref jumpDown);
         renderCosts?.Dispose(); renderCosts=null;
+        temporalFrames?.Dispose(); temporalFrames=null;
         timings.Write(output);
         using (var csv=File.CreateText(Path.Combine(output,"movement.csv")))
         {

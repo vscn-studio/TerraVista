@@ -577,6 +577,8 @@ void main() {
         OITreveal=vec4(color,1.0);
         outReveal=vec4(0.0,0.0,0.0,1.0);
         outGlow=vec4(normal, model && (modelFlags&(1<<22))!=0 ? 1.0 : 0.0);
-        OITaccumulation0=vec4(eyePos,2.0*nativeFog);
+        // TAAU reconstructs eye X/Y from the full-resolution depth. Its
+        // private RG32F target stores only positive eye depth and fog.
+        OITaccumulation0=taauLow!=0 ? vec4(eyeDepth,2.0*nativeFog,0,0) : vec4(eyePos,2.0*nativeFog);
     }
 }

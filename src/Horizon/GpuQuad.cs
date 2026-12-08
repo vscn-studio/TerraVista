@@ -107,7 +107,7 @@ internal sealed class GpuGeometry : IDisposable
         disposed=true;
         Return(Geometry); Return(Attributes);
     }
-    internal const int ClusterQuads=1024;
+    internal const int ClusterQuads=256;
     private const int OwnerBits=unchecked((int)0xec000000);
     [ThreadStatic] private static Dictionary<GeometryTexel,int>? modelPalette;
     [ThreadStatic] private static List<GpuCluster>? modelClusters;
@@ -131,8 +131,8 @@ internal sealed class GpuGeometry : IDisposable
             public bool Water;
         }
         private readonly List<Chunk> chunks=[];
-        private readonly int regions=tile.Size>=512 ? 16 : 1;
-        private readonly Chunk?[] active=new Chunk?[9*(tile.Size>=512 ? 16 : 1)];
+        private readonly int regions=tile.Size>=128 ? 16 : 1;
+        private readonly Chunk?[] active=new Chunk?[9*(tile.Size>=128 ? 16 : 1)];
         private readonly Dictionary<GeometryTexel,int> palette=[];
         private readonly HashSet<int> materials=[];
         public int Count { get; private set; }
@@ -224,7 +224,7 @@ internal sealed class GpuGeometry : IDisposable
         const int twoSided=6,modelGroup=7,transparentCube=8,transparentModel=9;
         // The far mesher visits columns in dispersed order. Give dense tiles
         // local draw bounds so one visible corner doesn't submit every face.
-        int regions=tile.Tile.Size>=512 && groups.Length>=8*ClusterQuads ? 16 : 1;
+        int regions=tile.Tile.Size>=64 && groups.Length>=4*ClusterQuads ? 16 : 1;
         var counts=new int[10*regions];
         for (int q=0;q<groups.Length;q++)
         {

@@ -16,7 +16,9 @@ param(
     [switch]$MaterialAudit,
     [switch]$CaptureTransitions,
     [switch]$TaauCheck,
-    [switch]$DisableTaau
+    [switch]$TemporalAudit,
+    [switch]$DisableTaau,
+    [string]$ModPackage
 )
 $ErrorActionPreference='Stop'
 if (($Route -eq 'Walk' -and ($Save -or $CacheRoot)) -or ($Route -ne 'Walk' -and !$Save)) {
@@ -34,10 +36,11 @@ $repository=(Get-Item -LiteralPath "$PSScriptRoot/..").FullName
 dotnet build "$repository/TerraVista.csproj" -c Release "-p:GamePath=$game" -v:q --nologo
 if ($LASTEXITCODE) { throw 'Mod build failed.' }
 Copy-Item -LiteralPath "$repository/artifacts/terravista_1.0.0-rc.1.zip" -Destination "$directory/Mods"
+if($ModPackage) { Copy-Item -LiteralPath $ModPackage -Destination "$directory/Mods/terravista_1.0.0-rc.1.zip" -Force }
 $settings=@{
     intSettings=@{viewDistance=128;vsyncMode=0;maxFPS=250;ssaoQuality=0;shadowMapQuality=$Shadows
         cloudRenderMode=0;fieldOfView=70;gameWindowMode=0;screenWidth=1920;screenHeight=1080}
-    boolSettings=@{allowSSBOs=$true;wavyWater=$true;wavingStuff=$true}
+    boolSettings=@{allowSSBOs=$true;wavyWater=$true;wavingStuff=$true;skipNvidiaProfileCheck=$true}
     floatSettings=@{ssaa=1.0}
 }
 $settings | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$directory/clientsettings.json"
@@ -68,6 +71,7 @@ if ($Route -eq 'Overview') {
     if($MaterialAudit) { $variables.TERRAVISTA_MATERIAL_AUDIT='1' }
     if($CaptureTransitions) { $variables.TERRAVISTA_CAPTURE_TRANSITIONS='1' }
     if($TaauCheck) { $variables.TERRAVISTA_TAAU_CHECK='1' }
+    if($TemporalAudit) { $variables.TERRAVISTA_TEMPORAL_AUDIT='1' }
     if ($FlightStart) { $variables.TERRAVISTA_FLIGHT_START=$FlightStart -join ',' }
     & "$PSScriptRoot/Invoke-Probe.ps1" -ProfilePath $directory -GameDir $game -RunnerPath $runner -World route `
         -RunDir $directory -Variables $variables -TimeoutMinutes $TimeoutMinutes

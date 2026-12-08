@@ -24,6 +24,7 @@ internal sealed class HorizonRenderer : IRenderer
     private readonly List<HorizonTile> drop = [];
     private IShaderProgram? shader;
     private IShaderProgram? depthShader,transparentShader;
+    private IShaderProgram? modelDepthShader,modelColorShader;
     private readonly Dictionary<int,(int Camera,int Geometry)> shaderLocations=[];
     private readonly HorizonBatch? batch;
     private readonly long geometryBudget;
@@ -97,6 +98,7 @@ internal sealed class HorizonRenderer : IRenderer
         rendered=false;
         shader?.Dispose();
         depthShader?.Dispose(); transparentShader?.Dispose(); shaderLocations.Clear();
+        modelDepthShader?.Dispose(); modelColorShader?.Dispose();
         shader = api.Shader.NewShaderProgram();
         shader.AssetDomain = "terravista";
         shader.VertexShader = api.Shader.NewShader(EnumShaderType.VertexShader);
@@ -110,13 +112,15 @@ internal sealed class HorizonRenderer : IRenderer
             var source=shader;
             depthShader=Variant(1);
             transparentShader=Variant(3);
+            modelDepthShader=Variant(1,true);
+            modelColorShader=Variant(2,true);
             shader=Variant(2);
             source.Dispose();
             compiled=depthShader!=null && transparentShader!=null && shader!=null;
         }
         return compiled;
 
-        IShaderProgram? Variant(int pass)
+        IShaderProgram? Variant(int pass,bool model=false)
         {
             var program=api.Shader.NewShaderProgram();
             program.AssetDomain="terravista";
@@ -126,7 +130,15 @@ internal sealed class HorizonRenderer : IRenderer
             program.FragmentShader.Code=shader.FragmentShader.Code.Replace("uniform int depthPass;",$"uniform int depthPass;\n#define depthPass {pass}");
             program.VertexShader.PrefixCode=shader.VertexShader.PrefixCode;
             program.FragmentShader.PrefixCode=shader.FragmentShader.PrefixCode;
-            api.Shader.RegisterMemoryShaderProgram("terravista-pass-"+pass,program);
+            if(model)
+            {
+                program.VertexShader.Code=program.VertexShader.Code
+                    .Replace("bool model=(flags&(1<<28))!=0;","const bool model=true;")
+                    .Replace("bool nativeModel=firstRecord<0;","const bool nativeModel=true;");
+                program.FragmentShader.Code=program.FragmentShader.Code
+                    .Replace("bool model=(modelFlags & (1<<28))!=0;","const bool model=true;");
+            }
+            api.Shader.RegisterMemoryShaderProgram("terravista-pass-"+pass+(model?"-models":""),program);
             // Expanded source alone loses the include metadata used by Use()
             // to upload native climate, season, wind and shadow uniforms.
             ((ShaderProgramBase)program).includes.UnionWith(((ShaderProgramBase)shader).includes);
@@ -371,9 +383,34 @@ internal sealed class HorizonRenderer : IRenderer
             {
                 if (batch!=null)
                 {
-                    batch.Draw(shader.ProgramId,shaderLocations[shader.ProgramId].Camera,viewProjection,camera,view.CullRadius,nativeSections,!color,transparent,
-                        primary,r.CurrentProjectionMatrix);
+                    var modelProgram=color ? modelColorShader : modelDepthShader;
+                    bool split=!transparent && modelProgram!=null;
+                    batch.Draw(shader.ProgramId,shaderLocations[shader.ProgramId].Camera,viewProjection,camera,view.CullRadius,nativeSections,!color || !transparent,transparent,
+                        primary,r.CurrentProjectionMatrix,color ? depth.Texture : 0,split ? 0 : -1);
                     submissions+=batch.Submissions;
+                    if(split)
+                    {
+                        var terrainProgram=shader;
+                        shader.Stop(); shader=modelProgram!; shader.Use();
+                        try
+                        {
+                            SetFrameUniforms(view,camera,shader,primary,false); materials.Bind(shader);
+                            shader.BindTexture2D("coverageMap",coverage.Texture,13);
+                            shader.BindTexture2D("liquidDepth",r.FrameBuffers[(int)EnumFrameBuffer.LiquidDepth].DepthTextureId,14);
+                            shader.BindTexture2D("nativeSections",nativeSections.Texture,15);
+                            shader.BindTexture2D("horizonDepth",color ? depth.Texture : coverage.Texture,3);
+                            shader.Uniform("depthPass",color?2:1);
+                            if(color && temporal)
+                            {
+                                shader.Uniform("taauLow",1); shader.Uniform("taauJitter",taau!.JitterX,taau.JitterY);
+                                shader.Uniform("renderSize",(float)taau.Width,(float)taau.Height);
+                            }
+                            batch.Draw(shader.ProgramId,shaderLocations[shader.ProgramId].Camera,viewProjection,camera,view.CullRadius,nativeSections,false,false,
+                                primary,r.CurrentProjectionMatrix,color ? depth.Texture : 0,1);
+                            submissions+=batch.Submissions;
+                        }
+                        finally { shader.Stop(); shader=terrainProgram; shader.Use(); }
+                    }
                     return;
                 }
                 foreach (var t in drawList)
@@ -505,6 +542,9 @@ internal sealed class HorizonRenderer : IRenderer
         drawList.Clear();
         foreach (var tile in ownership.Owners)
             if (uploaded.ContainsKey(tile)) drawList.Add(tile);
+        // Preserve front-to-back order inside each GPU page as well as the
+        // fallback path, allowing early depth testing to suppress overdraw.
+        drawList.Sort((a,b)=>a.DistanceSquared(view.CenterX,view.CenterZ).CompareTo(b.DistanceSquared(view.CenterX,view.CenterZ)));
         hasTransparent=drawList.Any(t=>uploaded[t].Transparent);
         drop.Clear();
         foreach (var t in ready.Keys)
@@ -596,6 +636,7 @@ internal sealed class HorizonRenderer : IRenderer
         pendingUpload=null;
         uploaded.Clear(); batch?.Dispose(); nativeSections.Dispose(); coverage.Dispose(); depth.Dispose(); models.UseSprite=null; materials.Dispose(); shader?.Dispose();
         depthShader?.Dispose(); transparentShader?.Dispose();
+        modelDepthShader?.Dispose(); modelColorShader?.Dispose();
         taau?.Dispose();
     }
 }

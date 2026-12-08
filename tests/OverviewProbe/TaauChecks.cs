@@ -23,6 +23,18 @@ internal sealed class TaauChecks
             case 0:
                 var system=api.ModLoader.Systems.Single(s=>s.GetType().FullName=="TerraVista.TerraVistaSystem");
                 renderer=Field(Field(system,"horizon")!,"renderer")!;
+                var primary=api.Render.FrameBuffers[(int)EnumFrameBuffer.Primary];
+                OcclusionChecks.Run(renderer,primary.Width,primary.Height,output);
+                var view=api.Render.CameraMatrixOriginf;
+                var inverse=new float[16];
+                Vintagestory.API.MathTools.Mat4f.Invert(inverse,view);
+                foreach(var point in new[]{new[]{0f,0f,-100f,1f},new[]{45f,-30f,-2000f,1f}})
+                {
+                    float[] Transform(float[] matrix,float[] p)=>Enumerable.Range(0,4)
+                        .Select(row=>Enumerable.Range(0,4).Sum(col=>matrix[col*4+row]*p[col])).ToArray();
+                    var roundtrip=Transform(view,Transform(inverse,point));
+                    Check(roundtrip.Zip(point,(a,b)=>Math.Abs(a-b)).Max()<0.001f,"Translated origin-view position did not round-trip");
+                }
                 Check(Field(renderer,"taau") is {} active && (bool)Field(active,"valid")!,"No active accumulated TAAU history");
                 Check(GL.GetError()==ErrorCode.NoError,"OpenGL error before TAAU dialog check");
                 dialog=(GuiDialog)Field(system,"settingsDialog")!;

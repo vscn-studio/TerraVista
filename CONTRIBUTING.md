@@ -74,6 +74,10 @@ Add `-MaterialAudit` to a Walk or Flight run to inspect every registered default
 
 TAAU 默认开启。路线参数 `-DisableTaau` 用于同一路线的关闭对照；`-TaauCheck` 在计时结束后打开 V 键窗口，验证开关默认状态、关闭释放资源、配置持久化和重新开启，并保存 `taau-settings.png` 与 `taau-check.txt`。TAAU is enabled by default. Use `-DisableTaau` for an off comparison and `-TaauCheck` to exercise the real settings dialog after timing, including saved settings and resource recreation.
 
+飞行添加 `-TemporalAudit`，会在静止缩放阶段异步采样画面中心 256×128 像素，仅比较相机与地形深度不变的相邻帧。`temporal-frames.csv` 记录每像素最大 RGB 通道差的均值，以及差值超过 8/255 的比例；风、光照和资源更新仍可能影响结果，不是整张画面的闪烁判定。`-ModPackage` 可使用指定 ZIP 做旧版对照。`-TaauCheck` 还将实际 GPU 深度层级逐项与 CPU 参考结果比较，包含天空和非整除边缘，输出 `occlusion-check.txt`；这些同步验证在计时结束后进行。
+
+Flight `-TemporalAudit` captures a deferred 256×128 centre patch during stationary zoom. It compares consecutive frames only where the camera and terrain depth remain stable, reporting the mean per-pixel maximum RGB-channel delta and fraction above 8/255. Wind, lighting and streaming still contribute; this is not a whole-screen flicker verdict. `-ModPackage` selects an older ZIP for comparison. After timing, `-TaauCheck` also compares the actual GPU depth hierarchy with a CPU reference, including clear pixels and odd dimensions, and writes `occlusion-check.txt`.
+
 ## 提交修改 / Open a pull request
 
 围绕一个改动提交 PR，说明对玩家的影响和实际完成的验证。构建包放在本机的 `artifacts/`，发布时可作为 GitHub Release 附件上传。需要展示问题时，可将截图附在 Issue 或 PR 中。`docs/`、测试图片和运行输出保留在本机。引入第三方代码或素材时，请注明来源、版本和许可证，并保留上游署名。

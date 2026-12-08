@@ -20,6 +20,7 @@ uniform float radius;
 layout(std430,binding=5) readonly buffer DepthTiles { float farthest[]; };
 uniform ivec2 viewport;
 uniform vec2 nativeProjection;
+uniform int horizonOcclusion;
 
 bool hiddenByTerrain(vec3 lo,vec3 hi) {
     vec3 halfSize=(hi-lo)*0.5;
@@ -29,8 +30,22 @@ bool hiddenByTerrain(vec3 lo,vec3 hi) {
     if (nearest<=1.0) return false;
     vec2 ndc=center.xy/center.w;
     vec2 delta=(vec2(dot(abs(rows[0].xyz),halfSize),dot(abs(rows[1].xyz),halfSize))+abs(ndc)*dw)/nearest;
-    ivec2 a=clamp(ivec2(floor((ndc-delta+1.0)*0.5*viewport))-1,ivec2(0),viewport-1)/16;
-    ivec2 b=clamp(ivec2(ceil((ndc+delta+1.0)*0.5*viewport))+1,ivec2(0),viewport-1)/16;
+    // Include the low-resolution shading jitter and rasterization footprint.
+    ivec2 a=clamp(ivec2(floor((ndc-delta+1.0)*0.5*viewport))-2,ivec2(0),viewport-1)/16;
+    ivec2 b=clamp(ivec2(ceil((ndc+delta+1.0)*0.5*viewport))+2,ivec2(0),viewport-1)/16;
+    if (horizonOcclusion!=0) {
+        ivec2 size=(viewport+15)/16;
+        int offset=0;
+        // Query at most 4x4 cells. Each parent contains the farthest child,
+        // so clear pixels and silhouette gaps always prevent false rejection.
+        while(any(greaterThan(b-a,ivec2(3)))) {
+            offset+=size.x*size.y; size=(size+1)/2; a/=2; b/=2;
+        }
+        float limit=nearest-max(0.5,nearest*0.0001);
+        for(int y=a.y;y<=b.y;y++) for(int x=a.x;x<=b.x;x++)
+            if(farthest[offset+y*size.x+x]>=limit) return false;
+        return true;
+    }
     if (any(greaterThan(b-a,ivec2(3)))) return false;
     float join=0.72*nativeProjection.y/(nativeProjection.x+1.0);
     float depth=(1.0-nativeProjection.x+nativeProjection.y/min(nearest,join))*0.5-0.000002;

@@ -37,14 +37,14 @@ bool sampleCurrent(float depth,out vec4 sampleColor,out vec4 sampleNormal,out fl
         ivec2 q=clamp(first+ivec2(x,y),ivec2(0),size-1);
         vec4 c=texelFetch(currentColor,q,0);
         vec4 pos=texelFetch(currentPosition,q,0);
-        float difference=abs(-pos.z-depth);
+        float difference=abs(pos.x-depth);
         if(c.a<0.5 || difference>tolerance) continue;
         float w=(x==0?1.0-f.x:f.x)*(y==0?1.0-f.y:f.y);
         w=max(0.001,w)/(1.0+difference/max(0.01,tolerance));
         sum+=c.rgb*w; total+=w;
         lo=min(lo,c.rgb); hi=max(hi,c.rgb);
         if(difference<best) {
-            best=difference; sampleNormal=texelFetch(currentNormal,q,0); fog=pos.w;
+            best=difference; sampleNormal=texelFetch(currentNormal,q,0); fog=pos.y;
         }
     }
     // Thin leaves and silhouettes can miss all four jittered taps. The full
@@ -54,11 +54,21 @@ bool sampleCurrent(float depth,out vec4 sampleColor,out vec4 sampleNormal,out fl
         for(int y=-1;y<=2;y++) for(int x=-1;x<=2;x++) {
             ivec2 q=clamp(first+ivec2(x,y),ivec2(0),size-1);
             vec4 c=texelFetch(currentColor,q,0),pos=texelFetch(currentPosition,q,0);
-            float difference=abs(-pos.z-depth);
+            float difference=abs(pos.x-depth);
             if(c.a<0.5 || difference>=best) continue;
             best=difference; sum=c.rgb; total=1.0; lo=hi=c.rgb;
-            sampleNormal=texelFetch(currentNormal,q,0); fog=pos.w;
+            sampleNormal=texelFetch(currentNormal,q,0); fog=pos.y;
         }
+    }
+    // A four-tap footprint can collapse to a single colour as jitter crosses
+    // a thin leaf. A stable 3x3 depth-compatible neighbourhood gives history
+    // room to converge instead of clamping it to a different texel each frame.
+    ivec2 center=ivec2(floor(p+0.5));
+    if(resolvePass==0) for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {
+        ivec2 q=clamp(center+ivec2(x,y),ivec2(0),size-1);
+        vec4 c=texelFetch(currentColor,q,0),pos=texelFetch(currentPosition,q,0);
+        if(c.a<0.5 || abs(pos.x-depth)>tolerance) continue;
+        lo=min(lo,c.rgb); hi=max(hi,c.rgb);
     }
     sampleColor=vec4(sum/max(total,0.00001),1.0);
     return total>0.0;
@@ -71,7 +81,10 @@ void main() {
         discard;
     }
     vec3 eye=vec3((uv*2.0-1.0)*depth/projectionScale,-depth);
-    vec3 relative=(inverseView*vec4(eye,0)).xyz;
+    // Vintage Story's origin view still contains eye-height/bobbing
+    // translation. Reconstruct a position, not a direction: ignoring it
+    // offsets every history lookup and invalidates otherwise static depths.
+    vec3 relative=(inverseView*vec4(eye,1)).xyz;
     vec4 c,n; vec3 lo,hi; float fog;
     bool available=sampleCurrent(depth,c,n,fog,lo,hi);
     if(resolvePass==0) {
@@ -79,16 +92,29 @@ void main() {
         vec4 prev=previousViewProjection*vec4(relative+cameraDelta,1);
         vec2 oldUv=prev.xy/max(0.00001,prev.w)*0.5+0.5;
         if(validHistory!=0 && prev.w>0.0 && all(greaterThan(oldUv,vec2(0))) && all(lessThan(oldUv,vec2(1)))) {
-            vec4 old=textureLod(history,oldUv,0.0);
-            float storedDepth=texelFetch(history,clamp(ivec2(oldUv*textureSize(history,0)),ivec2(0),textureSize(history,0)-1),0).a;
-            float tolerance=max(0.25,prev.w*0.0005);
-            if(storedDepth>0.0 && abs(storedDepth-prev.w)<tolerance) {
+            // Validate each bilinear tap. Validating one depth and then
+            // filtering four colours mixes clear sky or an occluder into
+            // the silhouette, producing a periodic pulse with the jitter.
+            ivec2 size=textureSize(history,0);
+            vec2 p=oldUv*size-0.5,f=fract(p);
+            ivec2 first=ivec2(floor(p));
+            vec3 old=vec3(0); float total=0.0;
+            float tolerance=max(0.25,prev.w*0.001);
+            for(int y=0;y<2;y++) for(int x=0;x<2;x++) {
+                vec4 tap=texelFetch(history,clamp(first+ivec2(x,y),ivec2(0),size-1),0);
+                if(tap.a<=0.0 || abs(tap.a-prev.w)>tolerance) continue;
+                float w=(x==0?1.0-f.x:f.x)*(y==0?1.0-f.y:f.y);
+                old+=tap.rgb*w; total+=w;
+            }
+            if(total>0.01) {
                 // Neighbourhood clipping rejects changed lighting/materials;
                 // wind-animated cutouts and motion use less temporal history.
                 float motion=length((oldUv-uv)*vec2(textureSize(history,0)));
-                float weight=mix(0.88,0.55,clamp(motion/16.0,0.0,1.0));
-                weight*=1.0-0.65*clamp(n.w,0.0,1.0);
-                c.rgb=mix(c.rgb,clamp(old.rgb,lo,hi),weight);
+                float weight=mix(0.96,0.65,clamp(motion/16.0,0.0,1.0));
+                // Changed leaf depths already reject history. A modest
+                // reactive reduction retains convergence on distant foliage.
+                weight*=1.0-0.05*clamp(n.w,0.0,1.0);
+                c.rgb=mix(c.rgb,clamp(old/total,lo,hi),weight);
             }
         }
         color=vec4(c.rgb,depth);

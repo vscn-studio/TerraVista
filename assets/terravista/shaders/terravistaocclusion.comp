@@ -1,0 +1,34 @@
+#version 430 core
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=14) uniform sampler2D horizonDepth;
+layout(std430,binding=5) buffer DepthTiles { float farthest[]; };
+uniform ivec2 sourceSize;
+uniform int sourceOffset;
+uniform int targetOffset;
+shared float samples[64];
+void main() {
+    if(sourceOffset<0) {
+        ivec2 size=textureSize(horizonDepth,0),p=ivec2(gl_GlobalInvocationID.xy)*2;
+        float d=3.402823466e38;
+        if(all(lessThan(p+1,size))) {
+            d=max(max(texelFetch(horizonDepth,p,0).r,texelFetch(horizonDepth,p+ivec2(1,0),0).r),
+                  max(texelFetch(horizonDepth,p+ivec2(0,1),0).r,texelFetch(horizonDepth,p+1,0).r));
+        }
+        uint i=gl_LocalInvocationIndex;
+        samples[i]=d;
+        for(uint stride=32u;stride>0u;stride>>=1u) {
+            barrier();
+            if(i<stride) samples[i]=max(samples[i],samples[i+stride]);
+        }
+        if(i==0u) farthest[gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x]=samples[0];
+    } else {
+        ivec2 size=(sourceSize+1)/2,p=ivec2(gl_GlobalInvocationID.xy);
+        if(any(greaterThanEqual(p,size))) return;
+        float d=0.0;
+        for(int y=0;y<2;y++) for(int x=0;x<2;x++) {
+            ivec2 q=p*2+ivec2(x,y);
+            if(all(lessThan(q,sourceSize))) d=max(d,farthest[sourceOffset+q.y*sourceSize.x+q.x]);
+        }
+        farthest[targetOffset+p.y*size.x+p.x]=d;
+    }
+}
