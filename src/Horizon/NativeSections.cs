@@ -19,7 +19,10 @@ internal sealed class NativeSections : IDisposable
         AccessTools.FieldRefAccess<ClientWorldMap,Dictionary<long,ClientChunk>>("chunks");
     private static readonly AccessTools.FieldRef<ClientWorldMap,object> ChunksLock =
         AccessTools.FieldRefAccess<ClientWorldMap,object>("chunksLock");
-    private static readonly Func<ModelDataPoolLocation,int>? ReadLodLevel = CreateLodLevelReader();
+    private static readonly Func<ModelDataPoolLocation,bool>? ReadHidden = CreateMemberReader<bool>("Hide");
+    private static readonly Func<ModelDataPoolLocation,bool>? ReadFrustumVisible = CreateMemberReader<bool>("FrustumVisible");
+    private static readonly Func<ModelDataPoolLocation,bool>? ReadCullVisible = CreateCullVisibilityReader();
+    private static readonly Func<ModelDataPoolLocation,int>? ReadLodLevel = CreateMemberReader<int>("LodLevel");
     private readonly Dictionary<(int X,int Y,int Z),ClientChunk> uploaded=[];
     private readonly ClientMain game;
     private readonly int bands;
@@ -80,24 +83,50 @@ internal sealed class NativeSections : IDisposable
         bool visible=false;
         foreach (var p in parts)
         {
-            // Some engine versions expose the far-pool level on each location.
-            // Vintage Story 1.23 removed that field, so treat it as optional.
+            // The engine exposes pool metadata as fields in older versions and
+            // properties in 1.23, so read the LOD level through the adapter.
             if (ReadLodLevel?.Invoke(p)==3) continue;
-            if (p.Hide || !p.FrustumVisible || !p.CullVisible[ModelDataPoolLocation.VisibleBufIndex]) return false;
+            if (ReadHidden?.Invoke(p)!=false || ReadFrustumVisible?.Invoke(p)!=true ||
+                ReadCullVisible?.Invoke(p)!=true) return false;
             visible=true;
         }
         return visible;
     }
 
-    private static Func<ModelDataPoolLocation,int>? CreateLodLevelReader()
+    private static Func<ModelDataPoolLocation,T>? CreateMemberReader<T>(string name)
     {
         const BindingFlags flags=BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic;
-        var type=typeof(ModelDataPoolLocation);
-        var parameter=Expression.Parameter(type,"location");
-        Expression? value=type.GetField("LodLevel",flags) is {} field ? Expression.Field(parameter,field) :
-            type.GetProperty("LodLevel",flags) is {} property ? Expression.Property(parameter,property) : null;
-        return value==null ? null : Expression.Lambda<Func<ModelDataPoolLocation,int>>(
-            Expression.Convert(value,typeof(int)),parameter).Compile();
+        var parameter=Expression.Parameter(typeof(ModelDataPoolLocation),"location");
+        Expression? value=ReadMember(parameter,name,flags);
+        return value==null ? null : Expression.Lambda<Func<ModelDataPoolLocation,T>>(
+            Expression.Convert(value,typeof(T)),parameter).Compile();
+    }
+
+    private static Func<ModelDataPoolLocation,bool>? CreateCullVisibilityReader()
+    {
+        const BindingFlags instanceFlags=BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic;
+        var parameter=Expression.Parameter(typeof(ModelDataPoolLocation),"location");
+        var cull=ReadMember(parameter,"CullVisible",instanceFlags);
+        int? index=ReadStaticInteger(typeof(ModelDataPoolLocation),"VisibleBufIndex");
+        if (cull==null || index==null) return null;
+        var item=cull.Type.GetProperty("Item",instanceFlags);
+        if (item==null || item.PropertyType!=typeof(bool) || item.GetIndexParameters().Length!=1) return null;
+        var value=Expression.Property(cull,item,Expression.Constant(index.Value));
+        return Expression.Lambda<Func<ModelDataPoolLocation,bool>>(value,parameter).Compile();
+    }
+
+    private static Expression? ReadMember(Expression instance,string name,BindingFlags flags)
+    {
+        var type=instance.Type;
+        if (type.GetField(name,flags) is {} field) return Expression.Field(instance,field);
+        return type.GetProperty(name,flags) is {} property ? Expression.Property(instance,property) : null;
+    }
+
+    private static int? ReadStaticInteger(Type type,string name)
+    {
+        const BindingFlags flags=BindingFlags.Static|BindingFlags.Public|BindingFlags.NonPublic;
+        if (type.GetField(name,flags)?.GetValue(null) is int field) return field;
+        return type.GetProperty(name,flags)?.GetValue(null) is int property ? property : null;
     }
 
     public void Update(double x,double y,double z,int native,float farPlane)
