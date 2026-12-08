@@ -72,13 +72,16 @@ internal sealed class HorizonView
         double fx=dx-focusDistance*forwardX, fz=dz-focusDistance*forwardZ;
         return Math.Sqrt(fx*fx+fz*fz) + 0.12*distance;
     }
+    internal bool SamePriorityOrder(HorizonView other) => CenterX==other.CenterX && CenterZ==other.CenterZ &&
+        Heading==other.Heading && Pitch==other.Pitch && horizontalWeight==other.horizontalWeight &&
+        elevated==other.elevated && focusDistance==other.focusDistance;
     public double RequestPriority(ColumnPos pos)
     {
         int x=pos.X*32+16,z=pos.Z*32+16;
         double dx=x-CenterX,dz=z-CenterZ;
         double distance=Math.Sqrt(dx*dx+dz*dz);
-        // Native chunks already cover the interior. Spend the first worldgen
-        // slots on continuous coverage just beyond the visible native edge.
+        // Generate broad continuous coverage just beyond the visible native edge
+        // before spending requests on columns already covered by native chunks.
         return Priority(x,z)+(elevated ? 0 : 3*Math.Clamp(Native+16-distance,0,128));
     }
     internal static int VolumeRadius(int native)=>Math.Max(1024,native+384);
@@ -266,7 +269,7 @@ internal sealed class HorizonView
             previous.ProjectionScale==projectionScale)
         {
             Tiles=previous.Tiles; Selected=previous.Selected; Resident=previous.Resident; Bounds=previous.Bounds;
-            BuildOrder=previous.Heading==Heading && previous.Pitch==Pitch ? previous.BuildOrder :
+            BuildOrder=previous.SamePriorityOrder(this) ? previous.BuildOrder :
                 Tiles.Where(t=>(overview || t.Size!=WorldSurvey.Size) && Refines(t))
                     .OrderBy(t=>Priority(t.X+t.Size/2,t.Z+t.Size/2)).ToArray();
             SurveyPages=previous.SurveyPages; SurveyTiles=previous.SurveyTiles;
@@ -326,7 +329,9 @@ internal sealed class HorizonView
         for (int cz=Math.Max(0,(z-band)>>5);cz<=Math.Min((mapZ-1)>>5,(z+band)>>5);cz++)
         for (int cx=Math.Max(0,(x-band)>>5);cx<=Math.Min((mapX-1)>>5,(x+band)>>5);cx++)
             if (CanRequest(new(cx,cz)) && NeedsVolume(new(cx,cz))) detail.Add(new(cx,cz));
-        Requests=detail.OrderBy(RequestPriority).ToArray();
+        // Cached volume upgrades affect the visible handoff immediately. Keep
+        // their queue nearest-first instead of applying the broad-coverage bias.
+        Requests=detail.OrderBy(p=>Priority(p.X*32+16,p.Z*32+16)).ToArray();
 
         int span=PatchWidth*32;
         var patches=new List<ColumnPos>();

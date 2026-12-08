@@ -158,7 +158,7 @@ internal sealed class SurfaceStream : IDisposable
         }
         var built = new HashSet<HorizonTile>();
         var reduced=new HashSet<HorizonTile>();
-        var updates = new Queue<HorizonTile>();
+        var updates = new PriorityQueue<HorizonTile,double>();
         var queued = new HashSet<HorizonTile>();
         bool updateTurn = true;
         var scheduled = new Dictionary<ColumnPos, long>();
@@ -169,6 +169,11 @@ internal sealed class SurfaceStream : IDisposable
         bool refreshTurn=false;
         var unavailable=new Dictionary<ColumnPos,ulong>();
         var gaps = new IncompleteColumns();
+        void QueueUpdate(HorizonTile tile)
+        {
+            if (view!=null && queued.Add(tile))
+                updates.Enqueue(tile,view.Priority(tile.X+tile.Size/2,tile.Z+tile.Size/2));
+        }
         var climates=new Dictionary<ColumnPos,byte[]>();
         foreach (var item in store.ReadClimates())
         {
@@ -200,7 +205,7 @@ internal sealed class SurfaceStream : IDisposable
                     if (size==WorldSurvey.Size || !view.Refines(t)) return;
                 }
                 dirty.Add(t);
-                if (queued.Add(t)) updates.Enqueue(t);
+                QueueUpdate(t);
             }
             // Adjacent meshes compare face occupancy across their shared border.
             for (int z=key.Z-1;z<=key.Z+1;z++)
@@ -247,7 +252,7 @@ internal sealed class SurfaceStream : IDisposable
             if (detailed ? store.Get(p)?.Volume!=null : store.HasSurface(p)) return false;
             // An upgrade to an already drawn surface can wait behind an empty
             // column in the same part of the view.
-            double priority=view.RequestPriority(p)+(!gap && store.HasCoverage(p) ? 160 : 0);
+            double priority=detailed ? view.Priority(p.X*32+16,p.Z*32+16) : view.RequestPriority(p);
             scheduled[p]=now;
             (view.IsAhead(p)?aheadRequests:gap?gapRequests:detailed?requests:groundRequests).Enqueue(new(p,priority));
             return true;
@@ -267,10 +272,11 @@ internal sealed class SurfaceStream : IDisposable
                 bool sameLayout=previous?.Selected==plan.Selected;
                 bool directionChanged=previous!=null && (previous.Heading!=plan.Heading || previous.Pitch!=plan.Pitch ||
                     previous.CenterX!=plan.CenterX || previous.CenterZ!=plan.CenterZ);
+                bool priorityChanged=previous!=null && !previous.SamePriorityOrder(plan);
                 built.RemoveWhere(t=>!plan.Selected.Contains(t) || !plan.Refines(t));
                 dirty.RemoveWhere(t=>!plan.Selected.Contains(t) || !plan.Refines(t));
                 reduced.IntersectWith(plan.Selected);
-                if (!sameLayout || directionChanged) { updates.Clear(); queued.Clear(); }
+                if (!sameLayout || priorityChanged) { updates.Clear(); queued.Clear(); }
                 foreach (var tile in plan.BuildOrder)
                 {
                     if (!built.Contains(tile)) { dirty.Add(tile); continue; }
@@ -324,7 +330,7 @@ internal sealed class SurfaceStream : IDisposable
                 refreshTurn=false;
                 foreach (var p in patchSent.Keys.ToArray())
                     if (!plan.Patches.Contains(p)) patchSent.Remove(p);
-                if (!sameLayout) meshCursor=0;
+                if (!sameLayout || priorityChanged) meshCursor=0;
                 cursor=patchCursor=aheadCursor=surveyCount=groundPatch=groundColumn=0; nextPass=nextGroundPass=0;
             }
 
@@ -415,7 +421,7 @@ internal sealed class SurfaceStream : IDisposable
             while (reduce.TryDequeue(out var smaller))
                 if (view?.Selected.Contains(smaller)==true && smaller!=view.SurveyTile(ColumnPos.At(smaller.X,smaller.Z)) && view.Refines(smaller) && reduced.Add(smaller))
                 {
-                    dirty.Add(smaller); if (queued.Add(smaller)) updates.Enqueue(smaller);
+                    dirty.Add(smaller); QueueUpdate(smaller);
                 }
             if (view!=null && Interlocked.Exchange(ref modelsChanged,0)!=0)
                 while (models.TryChanged(out var t))
@@ -538,7 +544,7 @@ internal sealed class SurfaceStream : IDisposable
             {
                 HorizonTile? nextTile=null;
                 if (updateTurn)
-                    while (updates.TryDequeue(out var updated))
+                    while (updates.TryDequeue(out var updated,out _))
                     {
                         queued.Remove(updated);
                         if (dirty.Remove(updated)) { nextTile=updated; break; }

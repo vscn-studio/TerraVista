@@ -107,7 +107,9 @@ internal sealed class HorizonClient : IDisposable
     {
         if (disposed || stream != null || string.IsNullOrWhiteSpace(api.World.SavegameIdentifier)) return;
         var b = api.World.BlockAccessor;
-        string path = SurfaceStore.DatabasePath(Path.Combine(GamePaths.Cache, "TerraVista"), api.World.SavegameIdentifier);
+        string path = SurfaceStore.DatabasePathWithMigration(Path.Combine(GamePaths.DataPath,".TerraVista"),
+            Path.Combine(GamePaths.Cache,"TerraVista"),api.World.SavegameIdentifier,
+            message=>api.Logger.Warning("TerraVista could not migrate its surface cache. Continuing from the previous location ({0}).",message));
         var models=new VoxelModels(api);
         stream = new(path, b.MapSizeX, b.MapSizeZ, api.Logger,models,WorldSurvey.VisibleBlocks(api.World.Blocks));
         renderer = new(api, stream, config.HorizonDistanceBlocks,models,config.TextureOptimization);

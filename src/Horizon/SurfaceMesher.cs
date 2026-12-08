@@ -106,15 +106,10 @@ internal static class SurfaceMesher
     {
         int step=Math.Min(tile.Step,32), n=tile.Size/step, cols=tile.Size/32;
         var sampler=new Sampler(store,tile.Step>8,mapX,mapZ);
-        if (view!=null && models!=null)
-        {
-            for (int z=0;z<cols;z++)
-            for (int x=0;x<cols;x++)
-                if (sampler.At(tile.X+x*32,tile.Z+z*32) is { Volume:null })
-                    return FarMesher.Build(store,tile,mapX,mapZ,view,models,buffer:buffer,pack:packFar);
-        }
         var volumetric=new bool[cols*cols];
         var volume=models!=null && tile.Step<=8 ? VoxelMesher.TryBuild(store,tile,models,mapX,mapZ,view,volumetric,buffer) : null;
+        if (volume==null && view!=null && models!=null && tile.Step<=8)
+            return FarMesher.Build(store,tile,mapX,mapZ,view,models,buffer:buffer,pack:packFar);
         if (volume is {Complete:true}) return volume;
         var mesh=volume?.Mesh ?? buffer?.Clear() ?? new MeshData(128,192,withUv:true,withRgba:true,withFlags:models!=null && step<=8);
         int low=volume?.MinY??int.MaxValue,high=volume?.MaxY??0,faces=0;

@@ -24,6 +24,15 @@ internal sealed class HorizonOwnership
     }
 
     internal static ColumnPos Region(HorizonTile t)=>new(t.X/HorizonTile.MaxSize,t.Z/HorizonTile.MaxSize);
+    internal static bool TryCoverageBufferLength(int width,int height,out int bytes)
+    {
+        bytes=0;
+        if (width<=0 || height<=0) return false;
+        long pixels=(long)width*height;
+        if (pixels>Array.MaxLength/4L) return false;
+        bytes=(int)(pixels*4);
+        return true;
+    }
 
     // Native range culling uses horizontal distance. A section below a flying
     // camera can pass that test even when the native projection clips it.

@@ -155,6 +155,16 @@ internal sealed class HorizonRenderer : IRenderer
                 continue;
             }
             uploaded.TryGetValue(t, out var old);
+            if (old is {Lightweight:false} && g.Lightweight)
+            {
+                if (transfer!=null)
+                {
+                    if (transfer.Slot!=old.Slot) batch!.Release(transfer.Slot);
+                    pendingUpload=null;
+                    spaceFreed=true;
+                }
+                continue;
+            }
             if (g.Survey && transfer==null && old!=null && view.Refines(t) && ready[t]?.Contains((byte)2)==true) continue;
             if (!g.Survey && transfer==null && old!=null && !HorizonOwnership.CanReplace(ready[t],versions.GetValueOrDefault(t),
                 g.ColumnCoverage,g.Revisions,g.SurfaceTriangles>0)) continue;

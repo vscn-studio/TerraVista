@@ -123,6 +123,6 @@ try {
     $log.Dispose()
     $errors.Dispose()
 }
-$cacheRoot = Join-Path $profilePath 'Cache/TerraVista'
+$cacheRoot = Join-Path $profilePath '.TerraVista'
 dotnet $audit $check $referencePath $columns @bounds $cacheRoot (Join-Path $runDir 'rendered-positions.csv') | Tee-Object -FilePath (Join-Path $runDir 'native-cache.txt')
 if ($LASTEXITCODE -ne 0) { throw 'The rendered cache did not match the native save.' }

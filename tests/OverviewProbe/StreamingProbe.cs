@@ -167,7 +167,7 @@ public sealed class StreamingProbe : ModSystem
                 break;
             case 6:
                 // Check actual persisted columns beyond the drawn radius.
-                var files=Directory.GetFiles(Path.Combine(GamePaths.Cache,"TerraVista"),"surface-v1.sqlite",SearchOption.AllDirectories);
+                var files=Directory.GetFiles(Path.Combine(GamePaths.DataPath,".TerraVista"),"surface-v1.sqlite",SearchOption.AllDirectories);
                 if (files.Length!=1) return;
                 using (var db=new SqliteConnection($"Data Source={files[0]};Mode=ReadOnly;Pooling=False"))
                 {

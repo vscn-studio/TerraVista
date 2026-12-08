@@ -88,6 +88,40 @@ internal sealed class SurfaceStore : IDisposable
     public static string DatabasePath(string root, string world) =>
         Path.Combine(root, Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(world))), "surface-v1.sqlite");
 
+    public static string DatabasePathWithMigration(string root,string legacyRoot,string world,Action<string>? warning=null)
+    {
+        string target=DatabasePath(root,world),legacy=DatabasePath(legacyRoot,world);
+        if (File.Exists(target) || !File.Exists(legacy) ||
+            StringComparer.OrdinalIgnoreCase.Equals(Path.GetFullPath(target),Path.GetFullPath(legacy))) return target;
+
+        string? temporary=null;
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            temporary=target+"."+Guid.NewGuid().ToString("N")+".tmp";
+            using (var source=new SqliteConnection(new SqliteConnectionStringBuilder
+                {DataSource=legacy,Mode=SqliteOpenMode.ReadOnly,Pooling=false}.ToString()))
+            using (var destination=new SqliteConnection(new SqliteConnectionStringBuilder
+                {DataSource=temporary,Mode=SqliteOpenMode.ReadWriteCreate,Pooling=false}.ToString()))
+            {
+                source.Open(); destination.Open(); source.BackupDatabase(destination);
+            }
+            if (!File.Exists(target)) File.Move(temporary,target);
+            return target;
+        }
+        catch (Exception e)
+        {
+            warning?.Invoke(e.Message);
+            return File.Exists(target)?target:legacy;
+        }
+        finally
+        {
+            if (temporary!=null)
+                foreach (string suffix in new[]{"","-wal","-shm"})
+                    try { File.Delete(temporary+suffix); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
+
     public SurfaceStore(string? path, int columnLimit = 1024, long byteLimit=96L<<20,bool[]? surveyMaterials=null,byte[]? voxelPriorities=null)
     {
         this.columnLimit = columnLimit;

@@ -20,6 +20,9 @@ internal static class HorizonChecks
 
     public static void Run()
     {
+        CheckCoverageBufferBounds();
+        CheckCacheMigration();
+        CheckProgressiveWaterMesh();
         CheckVisibleTops();
         CheckCaptureAboveRain();
         CheckTallCapture();
@@ -215,6 +218,114 @@ internal static class HorizonChecks
         }
         finally { root.Delete(true); }
         Console.WriteLine("Horizon coverage, voxel models, grass faces, map updates, mixed-resolution seams and persistent cache checks passed.");
+    }
+
+    private static void CheckCoverageBufferBounds()
+    {
+        Require(HorizonOwnership.TryCoverageBufferLength(781,781,out int bytes) && bytes==781*781*4,
+            "valid full-map coverage dimensions were rejected");
+        Require(!HorizonOwnership.TryCoverageBufferLength(int.MaxValue,int.MaxValue,out _) &&
+            !HorizonOwnership.TryCoverageBufferLength(0,32,out _),"overflowing coverage texture dimensions were accepted");
+    }
+
+    private static void CheckCacheMigration()
+    {
+        var root=Directory.CreateTempSubdirectory("terravista-cache-migration-");
+        try
+        {
+            const string world="cache migration";
+            string oldPath=SurfaceStore.DatabasePath(Path.Combine(root.FullName,"Cache","TerraVista"),world);
+            string target=SurfaceStore.DatabasePath(Path.Combine(root.FullName,".TerraVista"),world);
+            var pos=new ColumnPos(11,13);
+            var column=Flat(SurfaceSource.Saved,91);
+            var ids=new int[32768];
+            for (int z=2;z<6;z++) for (int x=2;x<6;x++) ids[z*32+x]=1;
+            column.Volume=new(2,[VoxelVolume.Section.Pack(ids)]);
+            using (var saved=new SurfaceStore(oldPath)) Require(saved.Put(pos,column),"legacy cache fixture was not stored");
+            string migrated=SurfaceStore.DatabasePathWithMigration(Path.Combine(root.FullName,".TerraVista"),
+                Path.Combine(root.FullName,"Cache","TerraVista"),world);
+            Require(migrated==target && File.Exists(target) && File.Exists(oldPath),"legacy cache was not copied into .TerraVista");
+            using var restored=new SurfaceStore(migrated);
+            Require(restored.Get(pos)?.Volume is { } volume && volume.Get(3,64,3)==1,
+                "migrated cache lost the highest-resolution voxel data");
+        }
+        finally { root.Delete(true); }
+    }
+
+    private static void CheckProgressiveWaterMesh()
+    {
+        var root=Directory.CreateTempSubdirectory("terravista-progressive-mesh-");
+        try
+        {
+            string path=SurfaceStore.DatabasePath(root.FullName,"progressive water");
+            var models=new VoxelModels([
+                new(true,false,false,false,false,0),
+                new(false,false,false,false,false,0x4488cc,LiquidInset:0.125f,Water:true),
+                new(false,false,true,false,false,0x666666)
+            ],[]);
+            var volumetric=Flat(SurfaceSource.Saved,65,-1);
+            var ids=new int[32768];
+            for (int z=0;z<32;z++) for (int x=0;x<32;x++) ids[z*32+x]=1;
+            volumetric.Volume=new(2,[VoxelVolume.Section.Pack(ids)]);
+            var surfaceOnly=Flat(SurfaceSource.Saved,65,-1);
+            using (var saved=new SurfaceStore(path))
+            {
+                Require(saved.Put(new(0,0),volumetric) && saved.Put(new(1,0),surfaceOnly),
+                    "progressive water fixtures were not cached");
+            }
+            using var restored=new SurfaceStore(path);
+            var view=new HorizonView(32,16,256,128,0,1,64,32,false);
+            var geometry=SurfaceMesher.Build(restored,new(0,0,64),64,32,view,models);
+            float waterTopArea=0;
+            for (int v=0;v<geometry.Mesh.VerticesCount;v+=4)
+            {
+                if (geometry.Mesh.Uv[2*v]!=1 || geometry.Mesh.Uv[2*v+1]!=0) continue;
+                var corners=Enumerable.Range(v,4);
+                Require(corners.All(i=>geometry.Mesh.xyz[3*i+1]==64.875f),
+                    "cached voxel water and surface fallback used different top heights");
+                waterTopArea+=Math.Abs((geometry.Mesh.xyz[3*(v+2)]-geometry.Mesh.xyz[3*v])*
+                    (geometry.Mesh.xyz[3*(v+2)+2]-geometry.Mesh.xyz[3*v+2]));
+            }
+            Require(geometry.Volumetric && geometry.SurfaceTriangles>0 && waterTopArea==2048,
+                "a missing neighboring volume suppressed cached detail or left a water-surface gap");
+
+            string shorePath=SurfaceStore.DatabasePath(root.FullName,"progressive shoreline");
+            var shoreWater=Flat(SurfaceSource.Saved,65,-1);
+            shoreWater.Volume=new(2,[VoxelVolume.Section.Pack(ids)]);
+            var shoreLand=Flat(SurfaceSource.Saved,64,2);
+            using (var saved=new SurfaceStore(shorePath))
+            {
+                Require(saved.Put(new(0,0),shoreWater) && saved.Put(new(1,0),shoreLand),
+                    "progressive shoreline fixtures were not cached");
+            }
+            using var shoreStore=new SurfaceStore(shorePath);
+            var shoreline=SurfaceMesher.Build(shoreStore,new(0,0,64),64,32,view,models).Mesh;
+            float waterArea=0,landArea=0,bankArea=0;
+            for (int v=0;v<shoreline.VerticesCount;v+=4)
+            {
+                var corners=Enumerable.Range(v,4);
+                int material=(int)Math.Abs(shoreline.Uv[2*v]);
+                int side=(int)shoreline.Uv[2*v+1];
+                float y0=corners.Min(i=>shoreline.xyz[3*i+1]),y1=corners.Max(i=>shoreline.xyz[3*i+1]);
+                if (material==1 && side==0)
+                {
+                    Require(y0==64.875f && y1==64.875f,"water cap did not meet its liquid inset");
+                    waterArea+=Math.Abs((shoreline.xyz[3*(v+2)]-shoreline.xyz[3*v])*
+                        (shoreline.xyz[3*(v+2)+2]-shoreline.xyz[3*v+2]));
+                }
+                if (material==2 && side==0)
+                {
+                    Require(y0==64 && y1==64,"shore terrain cap changed height");
+                    landArea+=Math.Abs((shoreline.xyz[3*(v+2)]-shoreline.xyz[3*v])*
+                        (shoreline.xyz[3*(v+2)+2]-shoreline.xyz[3*v+2]));
+                }
+                if (material==1 && side==2 && corners.All(i=>shoreline.xyz[3*i]==32))
+                    bankArea+=(y1-y0)*Math.Abs(shoreline.xyz[3*(v+2)+2]-shoreline.xyz[3*v+2]);
+            }
+            Require(waterArea==1024 && landArea==1024 && bankArea==28,
+                "mixed cached water and terrain left a shoreline geometry gap");
+        }
+        finally { root.Delete(true); }
     }
 
     private static void CheckVisibleTops()

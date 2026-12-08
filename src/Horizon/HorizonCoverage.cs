@@ -20,11 +20,16 @@ internal sealed class HorizonCoverage : IDisposable
 
     private void WriteClimate(ColumnPos p,byte[] data)
     {
-        int x0=p.X-originX,z0=p.Z-originZ;
-        for (int z=Math.Max(0,-z0);z<Math.Min(SurfaceClimate.Width,height-z0);z++)
-        for (int x=Math.Max(0,-x0);x<Math.Min(SurfaceClimate.Width,width-x0);x++)
+        long x0=(long)p.X-originX,z0=(long)p.Z-originZ;
+        int startZ=(int)Math.Clamp(-z0,0,SurfaceClimate.Width);
+        int endZ=(int)Math.Clamp((long)height-z0,0,SurfaceClimate.Width);
+        int startX=(int)Math.Clamp(-x0,0,SurfaceClimate.Width);
+        int endX=(int)Math.Clamp((long)width-x0,0,SurfaceClimate.Width);
+        for (int z=startZ;z<endZ;z++)
+        for (int x=startX;x<endX;x++)
         {
-            int i=((z+z0)*width+x+x0)*4, s=(z*SurfaceClimate.Width+x)*2;
+            int targetX=(int)(x+x0),targetZ=(int)(z+z0);
+            int i=(targetZ*width+targetX)*4, s=(z*SurfaceClimate.Width+x)*2;
             pixels[i+1]=data[s]; pixels[i+2]=data[s+1]; pixels[i+3]=255;
         }
     }
@@ -32,17 +37,19 @@ internal sealed class HorizonCoverage : IDisposable
 
     public void Upload(HorizonOwnership map,HashSet<ColumnPos>? changed=null)
     {
-        if (map.Width == 0 || map.Height == 0) return;
+        if (!HorizonOwnership.TryCoverageBufferLength(map.Width,map.Height,out int bufferLength) ||
+            map.Steps.Length!=map.Width*map.Height) return;
         int old = GL.GetInteger(GetPName.TextureBinding2D);
         bool resized=width!=map.Width || height!=map.Height;
         if (resized || originX!=(map.X>>5) || originZ!=(map.Z>>5))
         {
             changed=null;
             width=map.Width; height=map.Height; originX=map.X>>5; originZ=map.Z>>5;
-            if (resized) pixels=new byte[width*height*4]; else Array.Clear(pixels);
-            for (int z=originZ & -SurfaceClimate.Width;z<originZ+height;z+=SurfaceClimate.Width)
-            for (int x=originX & -SurfaceClimate.Width;x<originX+width;x+=SurfaceClimate.Width)
-                if (climates.TryGetValue(new(x,z),out var data)) WriteClimate(new(x,z),data);
+            if (resized) pixels=new byte[bufferLength]; else Array.Clear(pixels);
+            for (long z=(long)originZ & -SurfaceClimate.Width;z<(long)originZ+height;z+=SurfaceClimate.Width)
+            for (long x=(long)originX & -SurfaceClimate.Width;x<(long)originX+width;x+=SurfaceClimate.Width)
+                if (x is >=int.MinValue and <=int.MaxValue && z is >=int.MinValue and <=int.MaxValue &&
+                    climates.TryGetValue(new((int)x,(int)z),out var data)) WriteClimate(new((int)x,(int)z),data);
         }
         GL.BindTexture(TextureTarget.Texture2D, texture);
         if (changed==null)
@@ -59,16 +66,17 @@ internal sealed class HorizonCoverage : IDisposable
         else if (changed==null) GL.TexSubImage2D(TextureTarget.Texture2D, 0, 0, 0, width, height, PixelFormat.Rgba, PixelType.UnsignedByte, pixels);
         else
         {
-            foreach (var p in changed) UploadRegion(p.X*64,p.Z*64,64);
+            foreach (var p in changed) UploadRegion((long)p.X*64,(long)p.Z*64,64);
             foreach (var p in dirtyClimate) UploadRegion(p.X,p.Z,SurfaceClimate.Width);
         }
         dirtyClimate.Clear();
         GL.BindTexture(TextureTarget.Texture2D, old);
 
-        void UploadRegion(int x,int z,int span)
+        void UploadRegion(long x,long z,int span)
         {
-            int sx=Math.Max(0,x-originX),sz=Math.Max(0,z-originZ);
-            int w=Math.Min(width,x-originX+span)-sx,h=Math.Min(height,z-originZ+span)-sz;
+            long left=x-originX,top=z-originZ;
+            int sx=(int)Math.Clamp(left,0,width),sz=(int)Math.Clamp(top,0,height);
+            int w=(int)(Math.Clamp(left+span,0,width)-sx),h=(int)(Math.Clamp(top+span,0,height)-sz);
             if (w<=0 || h<=0) return;
             for (int row=0;row<h;row++)
             {
