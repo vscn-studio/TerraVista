@@ -17,7 +17,7 @@ public sealed class SettingsProbe : ModSystem
     private ClientMain game = null!;
     private string mode = "";
     private string? screenshot;
-    private GuiComposer Window => api.Gui.OpenedGuis.Single(d => d.ToggleKeyCombinationCode == "terravista-settings").SingleComposer;
+    private GuiComposer Window => api.Gui.OpenedGuis.Single(d => d.GetType().FullName == "TerraVista.TerraVistaSettingsDialog").SingleComposer;
     private static string Config(string file) => Path.Combine(GamePaths.ModConfig, file + ".json");
     private static JsonNode Json(string file) => JsonNode.Parse(File.ReadAllText(Config(file)))!;
     private static object? Field(object obj, string name) => obj.GetType().GetField(name,
@@ -64,24 +64,41 @@ public sealed class SettingsProbe : ModSystem
         }, 150);
     }
 
-    private void V()
+    private GuiDialog SettingsDialog => (GuiDialog)Field(api.ModLoader.Systems.Single(s =>
+        s.GetType().FullName == "TerraVista.TerraVistaSystem"), "settingsDialog")!;
+    private void OpenSettings()
     {
-        game.OnKeyDown(new KeyEvent { KeyCode = (int)GlKeys.V });
-        game.OnKeyUp(new KeyEvent { KeyCode = (int)GlKeys.V });
+        if (!SettingsDialog.IsOpened()) SettingsDialog.TryOpen();
     }
+    private void CloseSettings() { if (SettingsDialog.IsOpened()) SettingsDialog.TryClose(); }
     private void Press(string key, GlKeys button = GlKeys.Enter)
     {
         var element = Window.GetElement(key);
         element.OnFocusGained();
         element.OnKeyDown(api, new KeyEvent { KeyCode = (int)button });
     }
-    private void Tab(int index) => Window.GetHorizontalTabs("tabs").SetValue(index);
+    private void Tab(int index)
+    {
+        var dialog = api.Gui.OpenedGuis.Single(d => d.GetType().FullName == "TerraVista.TerraVistaSettingsDialog");
+        var button = Window.GetToggleButton(index switch
+        {
+            0 => "tab-terrain-button",
+            1 => "tab-textures-button",
+            _ => "tab-server-button"
+        });
+        int x = (int)(button.Bounds.renderX + button.Bounds.OuterWidth / 2);
+        int y = (int)(button.Bounds.renderY + button.Bounds.OuterHeight / 2);
+        dialog.OnMouseDown(new MouseEvent(x, y, EnumMouseButton.Left, 0));
+        dialog.OnMouseUp(new MouseEvent(x, y, EnumMouseButton.Left, 0));
+    }
     private string Message(string key) => Window.GetStaticText(key).GetText();
     private void Log(string value) => File.AppendAllText(Path.Combine(GamePaths.DataPath, "settings-test.txt"), value + Environment.NewLine);
 
     private IEnumerable<int> Exercise()
     {
-        V();
+        OpenSettings();
+        screenshot = "settings-terrain";
+        while (screenshot != null) yield return 0;
         if (mode != "admin")
         {
             Tab(2);
@@ -102,16 +119,22 @@ public sealed class SettingsProbe : ModSystem
             yield break;
         }
 
-        Tab(2); V(); V();
+        Tab(2); CloseSettings(); OpenSettings();
         for (int i = 0; i < 4; i++) yield return 0;
         Tab(2);
         Check(Message("server-status") == Lang.Get("terravista:server-loading"), "A closed session supplied the reopened server page");
         Tab(0);
         string initial = File.ReadAllText(Config("terravista")), initialServer = File.ReadAllText(Config("terravista-server"));
         Check(Window.GetSlider("distance").GetValue() == 511 && Window.GetSlider("preload").GetValue() == 127, "Legacy distances");
+        Check(Window.GetToggleButton("tab-terrain-button").On && !Window.GetToggleButton("tab-textures-button").On &&
+            !Window.GetToggleButton("tab-server-button").On, "Title-bar page selection");
+        Check(Window.GetElement("hint-radius") is GuiElementHoverText && !Window.GetSlider("distance").ShowTextWhenResting,
+            "Setting tooltips and hidden slider values");
         Check(Window.GetSwitch("full-world").On == false, "Full-world loading default");
         Press("distance", GlKeys.Right);
         Tab(1);
+        Check(Window.GetToggleButton("tab-textures-button").On && Window.GetElement("hint-texture-max") is GuiElementHoverText,
+            "Texture title button and setting tooltip");
         Check(Window.GetSwitch("texture-enabled").On && Window.GetSwitch("texture-cache").On &&
             Window.GetDropDown("texture-max").SelectedValue == "0" && Window.GetDropDown("texture-min").SelectedValue=="1",
             "Missing settings did not select 1x1 through native");
@@ -133,7 +156,7 @@ public sealed class SettingsProbe : ModSystem
         Check(initial == File.ReadAllText(Config("terravista")) && initialServer == File.ReadAllText(Config("terravista-server")), "Cancel wrote settings");
         Log("Cross-tab drafts, legacy values, disabled assistance and Cancel passed.");
 
-        V(); Press("distance", GlKeys.Right); Press("preload", GlKeys.Right); Press("full-world"); Tab(1);
+        OpenSettings(); Press("distance", GlKeys.Right); Press("preload", GlKeys.Right); Press("full-world"); Tab(1);
         for (int i=0;i<5;i++) Press("texture-max", GlKeys.Down);
         Press("texture-min", GlKeys.Down);
         Press("texture-distance"); Press("texture-mipmaps");
@@ -159,26 +182,26 @@ public sealed class SettingsProbe : ModSystem
         while (!(bool)Json("terravista-server")["EnableWorldgenAssistance"]!) yield return 0;
         var server = Json("terravista-server");
         Check((bool)server["GenerateMissingColumns"]! && (int)server["MaxDistanceBlocks"]! == 1024 && (int)server["ConcurrentColumns"]! == 3, "Server JSON");
-        V(); Tab(2);
+        OpenSettings(); Tab(2);
         while (Window.GetElement("server-radius") == null) yield return 0;
         Check(Message("server-status") == Lang.Get("terravista:server-pending") && Window.GetSlider("server-radius").GetValue() == 1024, "Server acknowledgement");
         Tab(1);
         Check(Window.GetDropDown("texture-max").SelectedValue == "16" && Window.GetDropDown("texture-min").SelectedValue == "2", "Reopened resolutions");
-        Press("texture-cache"); V();
+        Press("texture-cache"); CloseSettings();
         Check((bool)Json("terravista")["TextureOptimization"]!["CacheProcessedTextures"]!, "V saved an unapplied change");
         while (!Regex.IsMatch(Stats(), @"texture cache=[1-9][0-9]*/256 sprites")) yield return 0;
         Log(Stats());
-        V(); Tab(1); Press("texture-cache"); Press("apply");
+        OpenSettings(); Tab(1); Press("texture-cache"); Press("apply");
         Check(Stats().Contains("texture cache=off") && !(bool)Json("terravista")["TextureOptimization"]!["CacheProcessedTextures"]!, "Disable a populated GPU cache");
-        V(); Tab(1); Press("texture-cache"); Press("apply");
+        OpenSettings(); Tab(1); Press("texture-cache"); Press("apply");
         while (!Regex.IsMatch(Stats(), @"texture cache=[1-9][0-9]*/256 sprites")) yield return 0;
         Check(ReferenceEquals(stream, Field(horizon, "stream")) && ReferenceEquals(renderer, Field(horizon, "renderer")), "Replaced terrain worker or renderer");
         Log("Cache released and repopulated with the same terrain worker and renderer.");
-        V(); Tab(1); Press("texture-max",GlKeys.Home); Press("texture-max",GlKeys.Down); Press("apply");
+        OpenSettings(); Tab(1); Press("texture-max",GlKeys.Home); Press("texture-max",GlKeys.Down); Press("apply");
         Check(Stats().Contains("material colours, 0 KiB allocated"),"Fixed 1x1 allocated a private atlas");
         foreach (int wait in SpritePaletteCheck.Run(api,Field(renderer,"materials")!)) yield return wait;
         Log("Foliage, ice, water and grass GPU palette levels matched the original atlas RGBA texels.");
-        V(); Tab(1); Press("texture-max",GlKeys.Home); Press("texture-distance"); Press("texture-mipmaps"); Press("apply");
+        OpenSettings(); Tab(1); Press("texture-max",GlKeys.Home); Press("texture-distance"); Press("texture-mipmaps"); Press("apply");
         var adaptive=Json("terravista")["TextureOptimization"]!;
         Check((int)adaptive["MaxTextureResolution"]! == 0 && (int)adaptive["MinTextureResolution"]! == 1,
             "Restoring the native ceiling did not persist");
