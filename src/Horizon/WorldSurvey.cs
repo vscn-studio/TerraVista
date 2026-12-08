@@ -40,9 +40,9 @@ internal static class WorldSurvey
     public const int Size=1024, Columns=Size/32, Count=Columns*Columns, ColumnBytes=4*6, Bytes=Count*ColumnBytes;
     internal const int MinStep=1, MeshSize=256, FineBatch=16;
     internal const int MaxInFlight=4;
-    // At the transition a parent spans at most four framebuffer pixels.
-    // Near the camera even the two-block level is too large and stays native.
-    internal const double VoxelPixels=4;
+    // A sampled ray is extended over its footprint. Keep that footprint
+    // subpixel so a distant ridge cannot turn into a readable square pillar.
+    internal const double VoxelPixels=1;
     internal static int Rays(int step)=>(32/step)*(32/step);
     internal static int ColumnSize(int step)=>Rays(step)*6;
     internal static int PageSize(int step)=>Count*ColumnSize(step);

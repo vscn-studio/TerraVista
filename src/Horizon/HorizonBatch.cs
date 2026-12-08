@@ -200,10 +200,12 @@ internal sealed class HorizonBatch : IDisposable
         radius = GL.GetUniformLocation(program, "radius"); nativeOrigin = GL.GetUniformLocation(program, "nativeOrigin");
     }
 
-    public Slot? Reserve(int records,Slot? reusable)
+    private readonly Queue<(Slot Slot,IntPtr Fence)> retired=[];
+
+    public Slot? Reserve(int records)
     {
+        CollectReleased();
         int capacity=(records+31)&~31;
-        if (reusable!=null && reusable.Length>=capacity && reusable.Length<=capacity*2) return reusable;
         foreach (var p in pages) if (p.Allocate(capacity) is {} slot) return slot;
         int available=(int)((budget-ReservedBytes)/GeometryTexel.Bytes);
         // Grow from 2 to 32 MiB pages as coverage fills. More tiles share each
@@ -229,9 +231,22 @@ internal sealed class HorizonBatch : IDisposable
 
     public void Release(Slot slot)
     {
-        var page = slot.Page;
-        page.Free(slot);
-        if (page.Used == 0) { pages.Remove(page); page.Dispose(); }
+        // Previous-frame draws may still read this region. Defer reuse until
+        // the fence signals; never stall BufferSubData on an in-flight mesh.
+        retired.Enqueue((slot,GL.FenceSync(SyncCondition.SyncGpuCommandsComplete,WaitSyncFlags.None)));
+    }
+
+    private void CollectReleased()
+    {
+        while(retired.TryPeek(out var item))
+        {
+            var status=GL.ClientWaitSync(item.Fence,ClientWaitSyncFlags.None,0);
+            if(status is WaitSyncStatus.TimeoutExpired or WaitSyncStatus.WaitFailed) break;
+            retired.Dequeue(); GL.DeleteSync(item.Fence);
+            var page=item.Slot.Page;
+            page.Free(item.Slot);
+            if(page.Used==0) { pages.Remove(page); page.Dispose(); }
+        }
     }
 
     public void SetSelection(IEnumerable<Item> selected)
@@ -392,6 +407,7 @@ internal sealed class HorizonBatch : IDisposable
 
     public void Dispose()
     {
+        while(retired.TryDequeue(out var item)) GL.DeleteSync(item.Fence);
         foreach (var p in pages) p.Dispose();
         GL.DeleteBuffer(quadIndices); GL.DeleteBuffer(metadata); GL.DeleteBuffer(commands); GL.DeleteProgram(program);
         GL.DeleteBuffer(depthTiles); GL.DeleteProgram(depthProgram);

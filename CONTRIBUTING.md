@@ -55,6 +55,23 @@ $run = @{
 
 `frames.csv` contains frame times and `timings.csv` reports percentiles, worst frame, slow-frame counts and the longest run over the 60 FPS budget per phase. Pass `-RequireStable60` to fail a route if any gameplay frame exceeds the budget. Startup frames appear under `joining`. Overview accepts `-CameraAltitude` for comparisons at a fixed altitude and FOV. Report the GPU, actual framebuffer size, map dimensions and covered columns. For a selected area, `Run-Overview.ps1 -Area X,Z,Width` also accepts a camera offset. [Route script](tests/Run-Route.ps1) · [Overview script](tests/Run-Overview.ps1)
 
+## 材质与渲染诊断 / Material and render diagnostics
+
+`dotnet run --project tests/GeometryChecks.csproj -c Release -- --material-matrix D:/TerraVistaBench/Materials`
+生成 1,080 个 CPU 网格案例：九种合成材质场景、五档距离、四个水平方向、两个俯仰角及三个 FOV。记录生成耗时、分配量、面数和上传字节数。它不测 GPU，也不代表所有原版或模组方块组合。
+
+The material matrix measures CPU meshing and packing across nine synthetic scenes, five distances, four headings, two pitches and three FOVs. It is not a GPU benchmark or an exhaustive test of actual block combinations.
+
+行走或飞行命令加 `-MaterialAudit`，会在帧率计时结束后分批读取当前游戏全部方块的默认模型，输出 `block-models.csv` 和 `entity-census.csv`。模型查询可能命中游戏缓存，不能将查询时间当作独立烘焙耗时；实体表仅统计当前已加载实体。TerraVista 不接管原版实体渲染。
+
+Add `-MaterialAudit` to a Walk or Flight run to inspect every registered default block model after frame timing ends. `block-models.csv` records model sizes, directional triangles, lookup allocations and errors. Lookups may hit native caches; these are not isolated bake timings. `entity-census.csv` counts loaded entities, whose rendering remains owned by the game.
+
+`render-costs.csv` 每八帧用异步 GPU 时间戳采样，分别记录 TerraVista 深度、不透明颜色和透明绘制，以及整个不透明/透明回调的 CPU 提交耗时和 GPU 区间。它不是逐方块 GPU 成本；GPU 区间可能包括驱动等待。`initially_finest` 表示起初已有最高精度的列，不能计作粗到细加载成功或零延迟细化。
+
+`render-costs.csv` samples every eighth frame with deferred GPU timestamps for depth, opaque colour, transparency and complete render callbacks. CPU submission time and GPU intervals are separate; intervals can include driver waits. These are not per-block GPU costs. `initially_finest` columns start at full precision and do not establish coarse-to-fine latency.
+
+默认仅在计时结束后截图。`-CaptureTransitions` 额外保存缩放/广角截图，但同步截图会产生长帧，不能将该次运行的最慢帧作为纯游戏性能。By default screenshots are saved after timing. `-CaptureTransitions` also captures zoom and wide views during play; synchronous capture introduces stalls, so its worst-frame results include capture overhead.
+
 ## 提交修改 / Open a pull request
 
 围绕一个改动提交 PR，说明对玩家的影响和实际完成的验证。构建包放在本机的 `artifacts/`，发布时可作为 GitHub Release 附件上传。需要展示问题时，可将截图附在 Issue 或 PR 中。`docs/`、测试图片和运行输出保留在本机。引入第三方代码或素材时，请注明来源、版本和许可证，并保留上游署名。

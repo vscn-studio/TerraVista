@@ -44,6 +44,7 @@ public sealed class MotionProbe : ModSystem
     private readonly List<(double Time,string Phase,int X,int Z,double Distance,int OldTile,int OldProfile,int Tile,int Profile)> lod=new();
     private readonly HashSet<(int,int)> lostInHold=new();
     private readonly Dictionary<(int X,int Z),(int Tile,int Profile)> targets=new();
+    private readonly HashSet<(int X,int Z)> initiallyFinest=[];
     private readonly Dictionary<(int,int),double> refined=new();
     private readonly List<(int X,int Z)> cachedColumns=[];
     private readonly Dictionary<(int X,int Z),double> wideTargets=[];
@@ -55,6 +56,9 @@ public sealed class MotionProbe : ModSystem
     private double zoomAt=-1,stoppedAt,projectionLatency=-1,readyAt,launchToProbe;
     private int width,height;
     private string? finalReport;
+    private RenderCosts? renderCosts;
+    private IEnumerator<bool>? materialAudit;
+    private bool auditStarted,auditDone;
     private bool zoomImageSaved,wideImageSaved;
     private const BindingFlags Members=BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic;
     private static object? Field(object? o,string name)=>o?.GetType().GetField(name,Members)?.GetValue(o);
@@ -63,6 +67,7 @@ public sealed class MotionProbe : ModSystem
     {
         if (Environment.GetEnvironmentVariable("TERRAVISTA_MOTION_OUTPUT") is not {Length:>0} directory) return;
         output=directory; api=client; game=(ClientMain)api.World;
+        renderCosts=new(api,output,()=>phase);
         using var process=Process.GetCurrentProcess();
         launchToProbe=(DateTime.UtcNow-process.StartTime.ToUniversalTime()).TotalSeconds;
         clock.Start();
@@ -77,17 +82,36 @@ public sealed class MotionProbe : ModSystem
         Register(EnumRenderStage.Opaque,0.39,"terrain",Observe);
         api.Event.RegisterRenderer(new DummyRenderer { RenderOrder=2.02,RenderRange=100000,action=_=>
         {
-            if (flight && started && zoomAt>=0 && phase=="zoom-hold" && !zoomImageSaved)
+            bool captureTransitions=Environment.GetEnvironmentVariable("TERRAVISTA_CAPTURE_TRANSITIONS")=="1";
+            if (captureTransitions && flight && started && zoomAt>=0 && phase=="zoom-hold" && !zoomImageSaved)
             {
                 SaveFrame("flight-zoom.png");
                 zoomImageSaved=true;
             }
-            if (flight && started && phase=="fly-wide" && !wideImageSaved && clock.Elapsed.TotalSeconds-start>17)
+            if (captureTransitions && flight && started && phase=="fly-wide" && !wideImageSaved && clock.Elapsed.TotalSeconds-start>17)
             {
                 SaveFrame("flight-wide.png");
                 wideImageSaved=true;
             }
             if (finalReport is not {} report) return;
+            if (!auditDone && Environment.GetEnvironmentVariable("TERRAVISTA_MATERIAL_AUDIT")=="1")
+            {
+                if(!auditStarted) { materialAudit=MaterialCatalog.Write(api,output).GetEnumerator(); auditStarted=true; }
+                long begin=Stopwatch.GetTimestamp();
+                try
+                {
+                    do
+                    {
+                        if(!materialAudit!.MoveNext()) { materialAudit.Dispose(); materialAudit=null; auditDone=true; break; }
+                    } while(Stopwatch.GetElapsedTime(begin).TotalMilliseconds<2);
+                }
+                catch(Exception e)
+                {
+                    materialAudit?.Dispose(); materialAudit=null; auditDone=true;
+                    File.WriteAllText(Path.Combine(output,"material-audit-error.txt"),e.ToString());
+                }
+                if(!auditDone) return;
+            }
             finalReport=null;
             try
             {
@@ -259,10 +283,10 @@ public sealed class MotionProbe : ModSystem
             if (flight)
             {
                 double latestRefinement=refined.Count==0 ? 0 : refined.Values.Max();
-                result+=FormattableString.Invariant($" initial_cache_reads={initialCacheHits} cache_reads={readCache()} focal_normal={normalScale:F0} focal_zoom={zoomScale:F0} focal_wide={wideScale:F0} sampled_targets={targets.Count} refined_in_hold={refined.Count} latest_refinement_s={latestRefinement:F4} lost_in_hold={lostInHold.Count} projection_change_s={projectionLatency:F4}");
+                result+=FormattableString.Invariant($" initial_cache_reads={initialCacheHits} cache_reads={readCache()} focal_normal={normalScale:F0} focal_zoom={zoomScale:F0} focal_wide={wideScale:F0} sampled_targets={targets.Count} initially_finest={initiallyFinest.Count} refined_in_hold={refined.Count} latest_refinement_s={latestRefinement:F4} lost_in_hold={lostInHold.Count} projection_change_s={projectionLatency:F4}");
                 double wideLatency=wideReady.Values.DefaultIfEmpty(-1).Max();
                 result+=FormattableString.Invariant($" wide_new_cached={wideTargets.Count} wide_ready={wideReady.Count} wide_latest_s={wideLatency:F4}");
-                ok &= initialCacheHits>0 && targets.Count>0 && zoomScale>1.6*normalScale && wideScale<.85*normalScale &&
+                ok &= initialCacheHits>0 && targets.Count+initiallyFinest.Count>0 && zoomScale>1.6*normalScale && wideScale<.85*normalScale &&
                     projectionLatency>=0 && lostInHold.Count==0 && refined.Count==targets.Count && latestRefinement<=2.0 &&
                     wideTargets.Count>0 && wideReady.Count==wideTargets.Count && wideLatency<=2.0 &&
                     highestY-lowestY<.75 && lowestY>=api.World.BlockAccessor.MapSizeY+1;
@@ -378,6 +402,12 @@ public sealed class MotionProbe : ModSystem
             applyZoom=true;
         }
         if (phase=="zoom-hold")
+        {
+            foreach(var p in initiallyFinest)
+            {
+                var current=detail(p.X,p.Z);
+                if(current.TileStep==0 || current.ProfileStep!=1) lostInHold.Add(p);
+            }
             foreach (var (p,old) in targets)
             {
                 var current=detail(p.X,p.Z);
@@ -385,6 +415,7 @@ public sealed class MotionProbe : ModSystem
                 else if (zoomAt>=0 && focal>normalScale*1.6 && current.ProfileStep>0 && current.ProfileStep<old.Profile)
                     refined.TryAdd(p,now-zoomAt);
             }
+        }
         if (flight && now<nextTelemetry) return;
         if (now>=nextTelemetry) { cacheHits=readCache(); nextTelemetry=now+.1; }
         telemetry.Add(new(frame,now,phase,entity.Pos.X,entity.Pos.Y,entity.Pos.Z,cam.Y,entity.Pos.Pitch,entity.Pos.Yaw,
@@ -454,6 +485,7 @@ public sealed class MotionProbe : ModSystem
             double screenY=(rotation[1]*x+rotation[5]*surfaceY+rotation[9]*z+rotation[13])/depth*projection[5];
             if (Math.Abs(screenX)>.4 || Math.Abs(screenY)>.4) continue;
             var q=detail(p.X,p.Z);
+            if(q.TileStep>0 && q.ProfileStep==1) initiallyFinest.Add(p);
             if (q.TileStep>0 && q.ProfileStep>1) targets.TryAdd((p.X,p.Z),q);
         }
     }
@@ -462,6 +494,7 @@ public sealed class MotionProbe : ModSystem
     {
         if (finished) return;
         finished=true; SetForward(false); SetKey(GlKeys.Space,false,ref jumpDown);
+        renderCosts?.Dispose(); renderCosts=null;
         timings.Write(output);
         using (var csv=File.CreateText(Path.Combine(output,"movement.csv")))
         {

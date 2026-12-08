@@ -11,7 +11,7 @@ internal static class SurveyMesher
         public int Step => Column.Step;
         public ReadOnlySpan<Run> Runs => Column.Ray(Index);
     }
-    private readonly record struct Face(int Axis, int Plane, int Material, int Color, int SurfaceTop, int U0, int U1, int V0, int V1);
+    private readonly record struct Face(int Axis, int Plane, int Material, int Color, int SurfaceTop, int U0, int U1, int V0, int V1,float BottomInset=0);
     [ThreadStatic] private static List<Face>? work;
 
     public static TileGeometry Build(SurveyCache survey, HorizonTile tile, int mapX, int mapZ,
@@ -54,6 +54,18 @@ internal static class SurveyMesher
             }
             for (int s = preferred * 2; source == null && s <= 16; s *= 2)
                 source = survey.ReadVoxel(p, s);
+            if (source is {Step:>1} && view is {ProjectionScale:>0})
+            {
+                double distance=view.SurfaceDistance(p.X*32,p.Z*32,32,source.MinY,source.MaxY);
+                if (view.ProjectedPixels(1,distance)>=2)
+                {
+                    bool hasModel=false;
+                    for (int ray=0;!hasModel && ray<source.RayCount;ray++)
+                        foreach (var run in source.Ray(ray))
+                            if (models.Info(run.Material).Model) { hasModel=true; break; }
+                    if (hasModel) source=survey.ReadMeasured(p) ?? source;
+                }
+            }
             // Older servers and caches supply measured flat caps until a
             // voxel page arrives. Their unknown interiors remain air.
             if (source == null)
@@ -84,7 +96,7 @@ internal static class SurveyMesher
                 // or an unmeasured surface cap must not become a large visible
                 // voxel while the finer server reply is pending.
                 source=survey.ReadMeasured(p) ??
-                    (source is {MeasuredHeights:false} || view.SurveyAssistance && source is {Step:>1} ? null : source);
+                    (source is {MeasuredHeights:false} or {Step:>1} ? null : source);
             }
             if (source != null && source.Floor >= 0)
             {
@@ -117,12 +129,13 @@ internal static class SurveyMesher
             var b = models.Info(material);
             return a.Occludes || other == material || a.Leaves && b.Leaves || a.Water && b.Water || a.Ice && b.Ice;
         }
-        void Add(int axis, int plane, int material, int u0, int u1, int v0, int v1, int surfaceTop = int.MaxValue)
+        void Add(int axis, int plane, int material, int u0, int u1, int v0, int v1, int surfaceTop = int.MaxValue,float bottomInset=0)
         {
-            if (u0 >= u1 || v0 >= v1) return;
+            float topInset=axis is >=1 and <=4 && v1==surfaceTop ? models.Info(material).LiquidInset : 0;
+            if (u0 >= u1 || v0-bottomInset >= v1-topInset) return;
             int rgb = models.Info(material).Color;
             int color = unchecked((int)0xff000000) | (rgb & 255) << 16 | (rgb & 0xff00) | rgb >> 16;
-            faces.Add(new(axis, plane, material, color, surfaceTop, u0, u1, v0, v1));
+            faces.Add(new(axis, plane, material, color, surfaceTop, u0, u1, v0, v1,bottomInset));
         }
 
         var mesh = buffer?.Clear() ?? new MeshData(128,192,withUv:true,withRgba:true,withFlags:true);
@@ -139,8 +152,12 @@ internal static class SurveyMesher
             faces.Clear();
             if (Column(tile.X + cx, tile.Z + cz) is not { } column) continue;
             bool hasFaces = false;
-            bool readableModels=column.Step==1 && view is {ProjectionScale:>0} &&
-                view.ProjectedPixels(1,view.SurfaceDistance(tile.X+cx,tile.Z+cz,32,column.MinY,column.MaxY))>=4;
+            // A leaf-level tile can still carry coarse voxel profiles. Those
+            // profiles are suitable for distant silhouette, but using box
+            // faces for visible model blocks creates conspicuous cubes.
+            bool readableModels=column.Step==1;
+            bool modelDetail=view==null || view.ProjectedPixels(1,
+                view.SurfaceDistance(tile.X+cx,tile.Z+cz,32,column.MinY,column.MaxY))>=2;
             for (int z = cz; z < Math.Min(depth, cz + 32); z += column.Step)
             for (int x = cx; x < Math.Min(width, cx + 32); x += column.Step)
             {
@@ -157,7 +174,7 @@ internal static class SurveyMesher
                     if (witnessY == 0) { witness = ColumnPos.At(tile.X + x, tile.Z + z); witnessY = run.Top; }
                     if (readableModels && models.Info(run.Material).Model)
                     {
-                        AddModels(x,z,run);
+                        AddModels(x,z,run,modelDetail);
                         continue;
                     }
                     int upper = i + 1 < runs.Length && runs[i + 1].Bottom == run.Top ? runs[i + 1].Material : 0;
@@ -181,8 +198,7 @@ internal static class SurveyMesher
                         var other = At(ox,oz);
                         // A pending column is not an exposed cliff down to bedrock.
                         // Its arrival invalidates this edge and reveals any real walls.
-                        if (other==null && view?.SurveyAssistance==true &&
-                            (uint)(tile.X+ox)<mapX && (uint)(tile.Z+oz)<mapZ) break;
+                        bool unknown=other==null && (uint)(tile.X+ox)<mapX && (uint)(tile.Z+oz)<mapZ;
                         int next = other is { } adjacent ? Math.Min(end, (u & -adjacent.Step) + adjacent.Step) : end;
                         ReadOnlySpan<Run> opposing = other is {} neighbor ? neighbor.Runs : [];
                         int first = 0;
@@ -191,19 +207,23 @@ internal static class SurveyMesher
                             var run = runs[i];
                             var info = models.Info(run.Material);
                             if (info.Hidden || readableModels && info.Model) continue;
+                            if (unknown && run.Bottom<=Math.Max(0,column.Floor)) continue;
                             int upper = i+1<runs.Length && runs[i+1].Bottom==run.Top ? runs[i+1].Material : 0;
                             int surfaceTop = (info.TopSoil || info.LiquidInset>0) && !Culls(upper,run.Material) ? run.Top : int.MaxValue;
                             int bottom = run.Bottom;
+                            float bottomInset=0;
                             while (first<opposing.Length && opposing[first].Top<=bottom) first++;
                             for (int j=first;j<opposing.Length && opposing[j].Bottom<run.Top;j++)
                             {
                                 var occupied=opposing[j];
                                 if (!Culls(occupied.Material,run.Material)) continue;
-                                if (occupied.Bottom>bottom) Add(side,plane,run.Material,u,next,bottom,occupied.Bottom,surfaceTop);
+                                if (occupied.Bottom>bottom) Add(side,plane,run.Material,u,next,bottom,occupied.Bottom,surfaceTop,bottomInset);
+                                if (occupied.Top>bottom) bottomInset=models.Info(occupied.Material).LiquidInset;
                                 bottom=Math.Max(bottom,occupied.Top);
                                 if (bottom>=run.Top) break;
                             }
-                            if (bottom < run.Top) Add(side, plane, run.Material, u, next, bottom, run.Top, surfaceTop);
+                            if (bottom-bottomInset < run.Top-(surfaceTop==run.Top ? info.LiquidInset : 0))
+                                Add(side, plane, run.Material, u, next, bottom, run.Top, surfaceTop,bottomInset);
                         }
                         u = next;
                     }
@@ -230,7 +250,7 @@ internal static class SurveyMesher
             SourceMesh = null
         };
 
-        void AddModels(int x,int z,Run run)
+        void AddModels(int x,int z,Run run,bool detail)
         {
             var info=models.Info(run.Material);
             int rgb=info.Color;
@@ -257,7 +277,7 @@ internal static class SurveyMesher
                 }
                 if (enclosed || occupied==63) continue;
                 int shade=info.Cutout ? VoxelModels.CanopyLight(run.Top-y-1,blockers) : 255;
-                if (!models.Append(mesh,tile,run.Material,x,y,z,occupied,false,shade,color,
+                if (!models.Append(mesh,tile,run.Material,x,y,z,occupied,detail,shade,color,
                     blockers:info.Cutout?blockers:0,bounded:false)) break;
                 low=Math.Min(low,y-1); high=Math.Max(high,y+2);
             }
@@ -282,7 +302,7 @@ internal static class SurveyMesher
                 {
                     var info = models.Info(face.Material);
                     float top = face.V1 - (face.V1 == face.SurfaceTop ? info.LiquidInset : 0);
-                    SurfaceMesher.AddWall(mesh, face.Axis, face.Plane, face.U0, face.U1, face.V0, top,
+                    SurfaceMesher.AddWall(mesh, face.Axis, face.Plane, face.U0, face.U1, face.V0-face.BottomInset, top,
                         face.SurfaceTop, face.Material, face.Color, info.TopSoil, rectangles);
                     continue;
                 }
@@ -320,6 +340,7 @@ internal static class SurveyMesher
             if (key == 0) key = a.Plane.CompareTo(b.Plane);
             if (key == 0) key = a.Material.CompareTo(b.Material);
             if (key == 0) key = a.SurfaceTop.CompareTo(b.SurfaceTop);
+            if (key == 0) key = a.BottomInset.CompareTo(b.BottomInset);
             if (key == 0) key = (vertical ? a.U0 : a.V0).CompareTo(vertical ? b.U0 : b.V0);
             if (key == 0) key = (vertical ? a.U1 : a.V1).CompareTo(vertical ? b.U1 : b.V1);
             if (key == 0) key = (vertical ? a.V0 : a.U0).CompareTo(vertical ? b.V0 : b.U0);
@@ -333,7 +354,7 @@ internal static class SurveyMesher
             {
                 var previous = faces[written - 1];
                 bool same = previous.Axis == next.Axis && previous.Plane == next.Plane && previous.Material == next.Material &&
-                    previous.SurfaceTop == next.SurfaceTop;
+                    previous.SurfaceTop == next.SurfaceTop && previous.BottomInset == next.BottomInset;
                 if (same && (vertical ? previous.U0 == next.U0 && previous.U1 == next.U1 && previous.V1 == next.V0 :
                     previous.V0 == next.V0 && previous.V1 == next.V1 && previous.U1 == next.U0))
                 {

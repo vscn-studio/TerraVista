@@ -1,0 +1,99 @@
+using System.Diagnostics;
+using HarmonyLib;
+using OpenTK.Graphics.OpenGL;
+using Vintagestory.API.Client;
+
+namespace TerraVista.Tests;
+
+// Timestamp queries never wait for the GPU. Sampling every eighth frame and
+// checking availability later bounds profiler overhead and avoids glFinish.
+internal sealed class RenderCosts : IDisposable
+{
+    private readonly ICoreClientAPI api;
+    private readonly string directory;
+    private readonly Func<string> phase;
+    private readonly List<(IRenderer Renderer,EnumRenderStage Stage)> hooks=[];
+    private readonly Queue<(int A,int B,string Phase,string Pass,double Cpu)> pending=[];
+    private readonly List<(string Phase,string Pass,double Cpu,double Gpu)> rows=[];
+    private int frame,a,b;
+    private long begin;
+    private string sampledPhase="";
+    private readonly Harmony profiler=new("terravista.tests.render-costs");
+    private static RenderCosts? current;
+    private sealed record DrawSample(int A,int B,long Start,string Phase,string Pass);
+    public RenderCosts(ICoreClientAPI api,string directory,Func<string> phase)
+    {
+        this.api=api; this.directory=directory; this.phase=phase;
+        Hook(EnumRenderStage.Before,-.2,()=>{ frame++; Poll(); });
+        Hook(EnumRenderStage.Opaque,.379,()=>Begin("opaque"));
+        Hook(EnumRenderStage.Opaque,.381,()=>End("opaque"));
+        Hook(EnumRenderStage.OIT,.379,()=>Begin("transparent"));
+        Hook(EnumRenderStage.OIT,.381,()=>End("transparent"));
+        var batch=AccessTools.TypeByName("TerraVista.HorizonBatch");
+        if(batch!=null)
+        {
+            current=this;
+            profiler.Patch(AccessTools.Method(batch,"Draw"),
+                prefix:new HarmonyMethod(typeof(RenderCosts),nameof(BeginDraw)),
+                postfix:new HarmonyMethod(typeof(RenderCosts),nameof(EndDraw)));
+        }
+    }
+    private static void BeginDraw(bool cull,bool transparent,out DrawSample? __state)
+    {
+        __state=null;
+        if(current is not {} p || p.frame%8!=0 || p.pending.Count>=32) return;
+        int a=GL.GenQuery(),b=GL.GenQuery();
+        GL.QueryCounter(a,QueryCounterTarget.Timestamp);
+        __state=new(a,b,Stopwatch.GetTimestamp(),p.phase(),transparent?"draw-transparent":cull?"draw-depth":"draw-color");
+    }
+    private static void EndDraw(DrawSample? __state)
+    {
+        if(__state is not {} q || current is not {} p) return;
+        double cpu=Stopwatch.GetElapsedTime(q.Start).TotalMilliseconds;
+        GL.QueryCounter(q.B,QueryCounterTarget.Timestamp);
+        p.pending.Enqueue((q.A,q.B,q.Phase,q.Pass,cpu));
+    }
+    private void Hook(EnumRenderStage stage,double order,Action action)
+    {
+        var hook=new DummyRenderer {RenderOrder=order,RenderRange=100000,action=_=>action()};
+        api.Event.RegisterRenderer(hook,stage,"terravista-cost-"+stage+order);
+        hooks.Add((hook,stage));
+    }
+    private void Begin(string pass)
+    {
+        if(frame%8!=0 || pending.Count>=32) return;
+        a=GL.GenQuery(); b=GL.GenQuery(); sampledPhase=phase();
+        GL.QueryCounter(a,QueryCounterTarget.Timestamp);
+        begin=Stopwatch.GetTimestamp();
+    }
+    private void End(string pass)
+    {
+        if(a==0) return;
+        double cpu=Stopwatch.GetElapsedTime(begin).TotalMilliseconds;
+        GL.QueryCounter(b,QueryCounterTarget.Timestamp);
+        pending.Enqueue((a,b,sampledPhase,pass,cpu)); a=b=0;
+    }
+    private void Poll()
+    {
+        while(pending.TryPeek(out var q))
+        {
+            GL.GetQueryObject(q.B,GetQueryObjectParam.QueryResultAvailable,out int available);
+            if(available==0) break;
+            GL.GetQueryObject(q.A,GetQueryObjectParam.QueryResult,out long start);
+            GL.GetQueryObject(q.B,GetQueryObjectParam.QueryResult,out long end);
+            rows.Add((q.Phase,q.Pass,q.Cpu,(end-start)/1e6));
+            GL.DeleteQuery(q.A); GL.DeleteQuery(q.B); pending.Dequeue();
+        }
+    }
+    public void Dispose()
+    {
+        profiler.UnpatchAll(profiler.Id); current=null;
+        foreach(var hook in hooks) api.Event.UnregisterRenderer(hook.Renderer,hook.Stage);
+        Poll();
+        using var csv=File.CreateText(Path.Combine(directory,"render-costs.csv"));
+        csv.WriteLine("phase,pass,cpu_submit_ms,gpu_interval_ms");
+        foreach(var r in rows) csv.WriteLine(FormattableString.Invariant($"{r.Phase},{r.Pass},{r.Cpu:F4},{r.Gpu:F4}"));
+        while(pending.TryDequeue(out var q)) { GL.DeleteQuery(q.A); GL.DeleteQuery(q.B); }
+        if(a!=0) { GL.DeleteQuery(a); GL.DeleteQuery(b); a=b=0; }
+    }
+}

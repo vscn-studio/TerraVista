@@ -151,7 +151,7 @@ internal static class FarMesher
             borders[(x,z)]=next;
             return next;
         }
-        bool fineModels=view.NeedsFineModels(tile) && tile.Step<=2;
+        bool fineModels=view.NeedsFineModels(tile);
         int modelBudget=lightweight?8192:32768;
         var patchCaps=new Cap[Unit*Unit];
         int patchSize=Math.Min(32,tile.Size);

@@ -81,7 +81,14 @@ internal static class VoxelMesher
             void Model(int x,int y,int z,int id,int occ,int tint,ReadOnlySpan<int> neighboursByFace)
             {
                 var info=models.Info(id);
-                bool detailed=tile.Step<=2 && info.Collapse==default;
+                // LOD tile size is a batching choice, not a reason to replace
+                // visible block models with their coarse fallback. Use the
+                // projected size of one block so camera zoom/FOV can request
+                // the native model detail immediately, even in a larger tile.
+                bool modelVisible=view is {ProjectionScale:>0}
+                    ? view.ProjectedPixels(1,view.SurfaceDistance(tile.X+ox+x,tile.Z+oz+z,1,y,y+1))>=2
+                    : fineModels;
+                bool detailed=info.Collapse==default && (fineModels || modelVisible);
                 bool enclosed=farModels && info.HideEnclosedFoliage;
                 int blockers=0;
                 for (int side=0;side<6;side++)
@@ -90,7 +97,7 @@ internal static class VoxelMesher
                     var next=models.Info(adjacent);
                     if (enclosed && side<5 && (adjacent<=0 || !VoxelModels.CoversFoliage(info,next,side))) enclosed=false;
                     if (adjacent==-1 || next.Occludes || next.Cutout) blockers|=1<<side;
-                    if (side<5 && tile.Step<=2 && adjacent!=-1 && !next.Occludes && info.Collapse!=next.Collapse) detailed=true;
+                    if (side<5 && adjacent!=-1 && !next.Occludes && info.Collapse!=next.Collapse && modelVisible) detailed=true;
                 }
                 if (enclosed) return;
                 int shade=info.Cutout ? VoxelModels.CanopyLight((int)leaves[z*32+x].Height-y-1,blockers) : 255;
@@ -111,7 +118,7 @@ internal static class VoxelMesher
                     }
                 }
                 int before=mesh.VerticesCount;
-                if (!models.Append(mesh,tile,id,ox+x,y,oz+z,occ,fineModels && detailed,shade,tint,own>=0?light:default,info.Cutout?blockers:0))
+                if (!models.Append(mesh,tile,id,ox+x,y,oz+z,occ,detailed,shade,tint,own>=0?light:default,info.Cutout?blockers:0))
                 {
                     quality??=Enumerable.Repeat((byte)2,cols*cols).ToArray();
                     quality[(oz>>5)*cols+(ox>>5)]=1;

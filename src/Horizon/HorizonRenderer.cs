@@ -23,12 +23,14 @@ internal sealed class HorizonRenderer : IRenderer
     private readonly int[] indexOffset=new int[IntPtr.Size/sizeof(int)],indexCount=new int[1];
     private readonly List<HorizonTile> drop = [];
     private IShaderProgram? shader;
+    private IShaderProgram? depthShader,transparentShader;
+    private readonly Dictionary<int,(int Camera,int Geometry)> shaderLocations=[];
     private readonly HorizonBatch? batch;
     private readonly long geometryBudget;
     private readonly HorizonMaterials materials;
     private readonly IRenderer projectionPass;
     private readonly IRenderer skyPass;
-    private int cameraBlockLocation, geometryPageLocation, submissions;
+    private int submissions;
     private bool rendered;
     private bool compiled, disposed;
     private HorizonView? previousView;
@@ -86,6 +88,7 @@ internal sealed class HorizonRenderer : IRenderer
     {
         rendered=false;
         shader?.Dispose();
+        depthShader?.Dispose(); transparentShader?.Dispose(); shaderLocations.Clear();
         shader = api.Shader.NewShaderProgram();
         shader.AssetDomain = "terravista";
         shader.VertexShader = api.Shader.NewShader(EnumShaderType.VertexShader);
@@ -94,15 +97,41 @@ internal sealed class HorizonRenderer : IRenderer
         compiled = shader.Compile();
         if (compiled)
         {
-            // Use() binds both shadow maps before our other texture bindings.
-            // Keep those automatic bindings on the units we save and restore.
-            var units=((ShaderProgramBase)shader).textureLocations;
-            units["shadowMapFar"]=0;
-            units["shadowMapNear"]=1;
-            cameraBlockLocation = OpenTK.Graphics.OpenGL.GL.GetUniformLocation(shader.ProgramId,"cameraBlock");
-            geometryPageLocation = OpenTK.Graphics.OpenGL.GL.GetUniformLocation(shader.ProgramId,"geometryPage");
+            // Specialize the same source per pass. The depth shader should not
+            // carry the colour/water shader's register and instruction footprint.
+            var source=shader;
+            depthShader=Variant(1);
+            transparentShader=Variant(3);
+            shader=Variant(2);
+            source.Dispose();
+            compiled=depthShader!=null && transparentShader!=null && shader!=null;
         }
         return compiled;
+
+        IShaderProgram? Variant(int pass)
+        {
+            var program=api.Shader.NewShaderProgram();
+            program.AssetDomain="terravista";
+            program.VertexShader=api.Shader.NewShader(EnumShaderType.VertexShader);
+            program.FragmentShader=api.Shader.NewShader(EnumShaderType.FragmentShader);
+            program.VertexShader.Code=shader!.VertexShader.Code.Replace("uniform int depthPass;",$"uniform int depthPass;\n#define depthPass {pass}");
+            program.FragmentShader.Code=shader.FragmentShader.Code.Replace("uniform int depthPass;",$"uniform int depthPass;\n#define depthPass {pass}");
+            program.VertexShader.PrefixCode=shader.VertexShader.PrefixCode;
+            program.FragmentShader.PrefixCode=shader.FragmentShader.PrefixCode;
+            api.Shader.RegisterMemoryShaderProgram("terravista-pass-"+pass,program);
+            // Expanded source alone loses the include metadata used by Use()
+            // to upload native climate, season, wind and shadow uniforms.
+            ((ShaderProgramBase)program).includes.UnionWith(((ShaderProgramBase)shader).includes);
+            if(!program.Compile()) { program.Dispose(); return null; }
+            // Use() binds both shadow maps before our other texture bindings.
+            // Keep those automatic bindings on the units we save and restore.
+            var units=((ShaderProgramBase)program).textureLocations;
+            units["shadowMapFar"]=0;
+            units["shadowMapNear"]=1;
+            shaderLocations[program.ProgramId]=(OpenTK.Graphics.OpenGL.GL.GetUniformLocation(program.ProgramId,"cameraBlock"),
+                OpenTK.Graphics.OpenGL.GL.GetUniformLocation(program.ProgramId,"geometryPage"));
+            return program;
+        }
     }
 
     private void PrepareProjection()
@@ -151,91 +180,98 @@ internal sealed class HorizonRenderer : IRenderer
             TileGeometry g;
             if (transfer!=null) g=transfer.Mesh;
             else if (!stream.TryGetMesh(out g)) break;
-            var t = g.Tile;
-            if (!view.Resident.Contains(t))
+            try
             {
-                if (transfer!=null) { batch!.Release(transfer.Slot); pendingUpload=null; spaceFreed=true; }
-                continue;
-            }
-            uploaded.TryGetValue(t, out var old);
-            if (old is {Lightweight:false} && g.Lightweight)
-            {
-                if (transfer!=null)
+                var t = g.Tile;
+                if (!view.Resident.Contains(t))
                 {
-                    if (transfer.Slot!=old.Slot) batch!.Release(transfer.Slot);
-                    pendingUpload=null;
-                    spaceFreed=true;
-                }
-                continue;
-            }
-            if (g.Survey && transfer==null && old!=null && view.Refines(t) && ready[t]?.Contains((byte)2)==true) continue;
-            if (transfer==null && old!=null && !HorizonOwnership.CanReplace(ready[t],versions.GetValueOrDefault(t),
-                g.ColumnCoverage,g.Revisions,g.SurfaceTriangles>0)) continue;
-            if (g.SurfaceTriangles > 0)
-            {
-                var packed=g.Packed;
-                if (batch!=null && packed==null)
-                {
-                    packed=GpuGeometry.Pack(g,models);
-                    g=g with { Packed=packed,SourceMesh=null };
-                }
-                int bytes=packed!=null ? packed.Records*GeometryTexel.Bytes : g.Mesh.VerticesCount*40;
-                if (transfer==null && !g.Lightweight && bytes>32768 && ReservedBytes>geometryBudget-(80L<<20) && bytes>(old?.Bytes??0))
-                {
-                    stream.Reduce(t);
+                    if (transfer!=null) { batch!.Release(transfer.Slot); pendingUpload=null; spaceFreed=true; }
                     continue;
                 }
-                // Reuse a visible slot only for a complete single-frame replacement.
-                // A partially uploaded tile has no draw commands or coverage yet.
-                var slot=transfer?.Slot??batch?.Reserve(packed!.Records,packed.Records<=remainingRecords ? old?.Slot : null);
-                if (batch!=null ? slot==null : tileBytes-(old?.Bytes??0)+bytes>geometryBudget)
+                uploaded.TryGetValue(t, out var old);
+                if (old is {Lightweight:false} && g.Lightweight)
                 {
-                    stream.Reduce(t);
-                    if (g.Lightweight) waitingForSpace.Add(t);
-                    foreach (var other in uploaded.Where(e=>!e.Value.Lightweight && e.Value.Bytes>32768)
-                        .OrderByDescending(e=>e.Value.Bytes).Take(4)) stream.Reduce(other.Key);
-                    continue;
-                }
-                if (packed!=null)
-                {
-                    int first=transfer?.Written??0;
-                    int count=Math.Min(packed.Records-first,remainingRecords);
-                    slot!.Page.Upload(slot,packed,first,count);
-                    remainingRecords-=count;
-                    if (first+count<packed.Records)
+                    if (transfer!=null)
                     {
-                        pendingUpload=new(g,slot,first+count);
-                        break;
+                        if (transfer.Slot!=old.Slot) batch!.Release(transfer.Slot);
+                        pendingUpload=null;
+                        spaceFreed=true;
                     }
-                    HorizonBatch.Publish(slot,packed);
-                    pendingUpload=null;
+                    continue;
                 }
-                var draws=g.DrawData;
-                if (packed==null && draws==null) draws=TileDrawData.Prepare(g.Mesh,models);
-                materials.Include(packed?.Materials??draws!.Materials);
-                bool water=packed?.Water??draws!.Water;
-                bool transparent=packed!=null ? packed.Clusters.Any(c=>c.Direction>=8) : draws!.TransparentIndices>0;
-                uploaded[t] = new(batch == null ? r.UploadMesh(g.Mesh) : null, slot,
-                    g.MinY, g.MaxY, g.Witness, g.WitnessY,g.Volumetric,bytes,g.Lightweight,water,transparent,
-                    draws?.OpaqueIndices??0,draws?.TransparentIndices??0,g.SampleSteps);
-                if (old?.Slot is {} previous && slot!=previous) batch!.Release(previous);
-                if (old!=null && (old.Bytes>bytes || old.Slot!=slot)) spaceFreed=true;
-                tileBytes+=bytes;
+                if (g.Survey && transfer==null && old!=null && view.Refines(t) && ready[t]?.Contains((byte)2)==true) continue;
+                if (transfer==null && old!=null && !HorizonOwnership.CanReplace(ready[t],versions.GetValueOrDefault(t),
+                    g.ColumnCoverage,g.Revisions,g.SurfaceTriangles>0)) continue;
+                if (g.SurfaceTriangles > 0)
+                {
+                    var packed=g.Packed;
+                    if (batch!=null && packed==null)
+                    {
+                        packed=GpuGeometry.Pack(g,models);
+                        g=g with { Packed=packed,SourceMesh=null };
+                    }
+                    int bytes=packed!=null ? packed.Records*GeometryTexel.Bytes : g.Mesh.VerticesCount*40;
+                    if (transfer==null && !g.Lightweight && bytes>32768 && ReservedBytes>geometryBudget-(80L<<20) && bytes>(old?.Bytes??0))
+                    {
+                        stream.Reduce(t);
+                        continue;
+                    }
+                    // Keep the visible mesh intact until its replacement is
+                    // uploaded. Released GPU slots retire behind a fence.
+                    var slot=transfer?.Slot??batch?.Reserve(packed!.Records);
+                    if (batch!=null ? slot==null : tileBytes-(old?.Bytes??0)+bytes>geometryBudget)
+                    {
+                        stream.Reduce(t);
+                        if (g.Lightweight) waitingForSpace.Add(t);
+                        foreach (var other in uploaded.Where(e=>!e.Value.Lightweight && e.Value.Bytes>32768)
+                            .OrderByDescending(e=>e.Value.Bytes).Take(4)) stream.Reduce(other.Key);
+                        continue;
+                    }
+                    if (packed!=null)
+                    {
+                        int first=transfer?.Written??0;
+                        int count=Math.Min(packed.Records-first,remainingRecords);
+                        slot!.Page.Upload(slot,packed,first,count);
+                        remainingRecords-=count;
+                        if (first+count<packed.Records)
+                        {
+                            pendingUpload=new(g,slot,first+count);
+                            break;
+                        }
+                        HorizonBatch.Publish(slot,packed);
+                        pendingUpload=null;
+                    }
+                    var draws=g.DrawData;
+                    if (packed==null && draws==null) draws=TileDrawData.Prepare(g.Mesh,models);
+                    materials.Include(packed?.Materials??draws!.Materials);
+                    bool water=packed?.Water??draws!.Water;
+                    bool transparent=packed!=null ? packed.Clusters.Any(c=>c.Direction>=8) : draws!.TransparentIndices>0;
+                    uploaded[t] = new(batch == null ? r.UploadMesh(g.Mesh) : null, slot,
+                        g.MinY, g.MaxY, g.Witness, g.WitnessY,g.Volumetric,bytes,g.Lightweight,water,transparent,
+                        draws?.OpaqueIndices??0,draws?.TransparentIndices??0,g.SampleSteps);
+                    if (old?.Slot is {} previous && slot!=previous) batch!.Release(previous);
+                    if (old!=null && (old.Bytes>bytes || old.Slot!=slot)) spaceFreed=true;
+                    tileBytes+=bytes;
+                }
+                else
+                {
+                    uploaded.Remove(t);
+                    if (old?.Slot != null) batch!.Release(old.Slot);
+                    if (old!=null) spaceFreed=true;
+                }
+                waitingForSpace.Remove(t);
+                old?.Ref?.Dispose(); tileBytes-=old?.Bytes??0;
+                coverageChanged = true;
+                changedRegions.Add(HorizonOwnership.Region(t));
+                ready[t] = g.ColumnCoverage;
+                coverage.SetHeights(t,g.ColumnHeights);
+                if (g.Revisions!=null) versions[t]=g.Revisions; else versions.Remove(t);
+                if (Stopwatch.GetElapsedTime(start).TotalMilliseconds >= budgetMs) break;
             }
-            else
+            finally
             {
-                uploaded.Remove(t);
-                if (old?.Slot != null) batch!.Release(old.Slot);
-                if (old!=null) spaceFreed=true;
+                if (!ReferenceEquals(pendingUpload?.Mesh,g)) g.Packed?.Dispose();
             }
-            waitingForSpace.Remove(t);
-            old?.Ref?.Dispose(); tileBytes-=old?.Bytes??0;
-            coverageChanged = true;
-            changedRegions.Add(HorizonOwnership.Region(t));
-            ready[t] = g.ColumnCoverage;
-            coverage.SetHeights(t,g.ColumnHeights);
-            if (g.Revisions!=null) versions[t]=g.Revisions; else versions.Remove(t);
-            if (Stopwatch.GetElapsedTime(start).TotalMilliseconds >= budgetMs) break;
         }
         bool climateChanged=false;
         for (int i=0;i<8 && stream.TryClimate(out var climate);i++)
@@ -262,7 +298,7 @@ internal sealed class HorizonRenderer : IRenderer
     private void Render(HorizonView view,Vec3d camera,bool transparent)
     {
         var r=api.Render;
-        var shader=this.shader!;
+        var shader=transparent ? transparentShader! : depthShader!;
         var primary = r.FrameBuffers[(int)EnumFrameBuffer.Primary];
         if (primary.Width <= 0 || primary.Height <= 0) return;
         var active = r.CurrentActiveShader;
@@ -274,7 +310,7 @@ internal sealed class HorizonRenderer : IRenderer
         try
         {
             r.GLEnableDepthTest(); r.GLDepthMask(!transparent); r.GlDisableCullFace();
-            if (!transparent) SetFrameUniforms(view,camera,shader,primary);
+            SetFrameUniforms(view,camera,shader,primary,!transparent);
             materials.Bind(shader);
             shader.BindTexture2D("coverageMap",coverage.Texture,13);
             shader.BindTexture2D("liquidDepth",r.FrameBuffers[(int)EnumFrameBuffer.LiquidDepth].DepthTextureId,14);
@@ -285,6 +321,12 @@ internal sealed class HorizonRenderer : IRenderer
                 depth.Begin(primary.Width,primary.Height);
                 try { shader.Uniform("depthPass",1); Draw(false); }
                 finally { depth.End(); }
+                shader.Stop(); shader=this.shader!; shader.Use();
+                SetFrameUniforms(view,camera,shader,primary,false);
+                materials.Bind(shader);
+                shader.BindTexture2D("coverageMap",coverage.Texture,13);
+                shader.BindTexture2D("liquidDepth",r.FrameBuffers[(int)EnumFrameBuffer.LiquidDepth].DepthTextureId,14);
+                shader.BindTexture2D("nativeSections",nativeSections.Texture,15);
             }
             shader.BindTexture2D("horizonDepth",depth.Texture,3);
             shader.Uniform("depthPass",transparent?3:2);
@@ -295,7 +337,7 @@ internal sealed class HorizonRenderer : IRenderer
             {
                 if (batch!=null)
                 {
-                    batch.Draw(shader.ProgramId,cameraBlockLocation,viewProjection,camera,view.CullRadius,nativeSections,!color,transparent,
+                    batch.Draw(shader.ProgramId,shaderLocations[shader.ProgramId].Camera,viewProjection,camera,view.CullRadius,nativeSections,!color,transparent,
                         primary,r.CurrentProjectionMatrix);
                     submissions+=batch.Submissions;
                     return;
@@ -333,8 +375,9 @@ internal sealed class HorizonRenderer : IRenderer
         }
     }
 
-    // Program uniforms persist between the opaque and OIT draws of this frame.
-    private void SetFrameUniforms(HorizonView view,Vec3d camera,IShaderProgram shader,FrameBufferRef primary)
+    // Each specialized program receives the same native frame inputs. Refresh
+    // ownership once, before the first pass, and reuse it for colour and OIT.
+    private void SetFrameUniforms(HorizonView view,Vec3d camera,IShaderProgram shader,FrameBufferRef primary,bool updateNative)
     {
         var r=api.Render;
         // Preserve the game's near/far planes and depth buffer. Extending the native
@@ -343,13 +386,14 @@ internal sealed class HorizonRenderer : IRenderer
         float nearPlane=projection[14]/(projection[10]-1);
         float nativeFar=projection[14]/(projection[10]+1);
         float farPlane=Math.Max(nativeFar,view.CullRadius*1.6f+Math.Abs((float)camera.Y)+512);
+        shader.Uniform("reversedDepth",depth.ReversedDepth?1:0);
         CloudNear=nearPlane; CloudFar=nativeFar; CloudReach=farPlane;
         Array.Copy(projection,horizonProjection,16);
         horizonProjection[10]=-(farPlane+nearPlane)/(farPlane-nearPlane);
         horizonProjection[14]=-2*farPlane*nearPlane/(farPlane-nearPlane);
         var rotation=r.CameraMatrixOriginf;
         Mat4f.Multiply(viewProjection,horizonProjection,rotation);
-        nativeSections.Update(camera.X,camera.Y,camera.Z,Math.Min(Native,Distance),nativeFar);
+        if(updateNative) nativeSections.Update(camera.X,camera.Y,camera.Z,Math.Min(Native,Distance),nativeFar);
 
         shader.UniformMatrix("view", rotation); shader.UniformMatrix("projection", horizonProjection);
         shader.Uniform("nativePlanes",nearPlane,nativeFar);
@@ -366,9 +410,9 @@ internal sealed class HorizonRenderer : IRenderer
         shader.Uniform("terrainLight",api.Settings.Int["shadowMapQuality"]>0 ? 0.34f+(1-shadow)/8 : 0.45f,
             1+Math.Max(0,2*shadow-1.66f)/1.5f);
         shader.Uniform("radius", (float)Distance);
+        shader.Uniform("modelProjectionScale",(float)ProjectionScale);
         shader.Uniform("overview",view.Overview?1:0);
         shader.Uniform("worldBounds",new Vec4f(-(float)camera.X,-(float)camera.Z,(float)(view.MapX-camera.X),(float)(view.MapZ-camera.Z)));
-        shader.Uniform("fineModelDistance",view.FineModelDistance);
         int localClimate=((ClientMain)api.World).WorldMap.GetClimate((int)camera.X,(int)camera.Z);
         shader.Uniform("fallbackClimate",(float)((localClimate>>16)&255),(float)((localClimate>>8)&255));
         shader.Uniform("waterPhase",r.ShaderUniforms.WaterStillCounter,r.ShaderUniforms.WaterFlowCounter,r.ShaderUniforms.WaterWaveCounter);
@@ -383,7 +427,7 @@ internal sealed class HorizonRenderer : IRenderer
         shader.Uniform("windSpeed",r.ShaderUniforms.WindSpeed);
         shader.Uniform("foamOrigin",r.ShaderUniforms.PlayerPosForFoam);
         shader.Uniform("pooled", batch != null ? 1 : 0);
-        OpenTK.Graphics.OpenGL.GL.Uniform1(geometryPageLocation,HorizonBatch.GeometryUnit);
+        OpenTK.Graphics.OpenGL.GL.Uniform1(shaderLocations[shader.ProgramId].Geometry,HorizonBatch.GeometryUnit);
         shader.Uniform("nativeCamera",(float)(camera.X-nativeSections.X*32),(float)(camera.Z-nativeSections.Z*32));
         shader.Uniform("depthProjection",projection[10],projection[14]);
         shader.Uniform("frameSize",(float)primary.Width,(float)primary.Height);
@@ -510,7 +554,9 @@ internal sealed class HorizonRenderer : IRenderer
         api.Event.UnregisterRenderer(this, EnumRenderStage.Opaque);
         api.Event.UnregisterRenderer(this, EnumRenderStage.OIT);
         foreach (var mesh in uploaded.Values) mesh.Ref?.Dispose();
+        pendingUpload?.Mesh.Packed?.Dispose();
         pendingUpload=null;
         uploaded.Clear(); batch?.Dispose(); nativeSections.Dispose(); coverage.Dispose(); depth.Dispose(); models.UseSprite=null; materials.Dispose(); shader?.Dispose();
+        depthShader?.Dispose(); transparentShader?.Dispose();
     }
 }

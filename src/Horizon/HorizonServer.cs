@@ -380,9 +380,12 @@ public sealed class HorizonServer : ModSystem
     {
         if (closed) return;
         if (snapshot!=null) { Finish(key,snapshot); return; }
-        if (exists.HasValue || generateMissing) { LoadColumn(key,exists==true); return; }
-        api.WorldManager.TestMapChunkExists(key.X,key.Z,onDisk =>
-            api.Event.EnqueueMainThreadTask(() => LoadColumn(key,onDisk), "terravista-check-save"));
+        // Saved-only assistance must not enqueue the engine worldgen pipeline
+        // for an incomplete/unreadable saved column. Even an existing column
+        // can require neighbor generation and repeated stage retries there.
+        // Live captures and later committed snapshots can fill it normally.
+        if (!generateMissing) { Finish(key,null); return; }
+        LoadColumn(key,exists==true);
     }
 
     private void LoadColumn(ColumnPos key, bool exists)

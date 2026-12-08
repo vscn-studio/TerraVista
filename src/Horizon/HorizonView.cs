@@ -55,8 +55,9 @@ internal sealed class HorizonView
 
     // The view center is snapped to a chunk. Keep a margin for the real camera
     // and protruding branches. The shader fades only the extra native LOD0 mesh.
-    public bool NeedsFineModels(HorizonTile tile) => Altitude<FineModelDistance && FineModelDistance>0 &&
-        tile.Distance(CenterX,CenterZ)<=FineModelDistance*0.8+32;
+    public bool NeedsFineModels(HorizonTile tile) => ProjectionScale>0
+        ? ProjectedPixels(1,Math.Sqrt(tile.DistanceSquared(CenterX,CenterZ,CameraMargin)+(double)Altitude*Altitude))>=2
+        : Altitude<FineModelDistance && FineModelDistance>0 && tile.Distance(CenterX,CenterZ)<=FineModelDistance*0.8+32;
     // The native far pool omits the interior of collapse-material foliage.
     // Use the nearest edge and account for snapping the camera to a column.
     public bool UsesFarModels(HorizonTile tile)
@@ -293,9 +294,14 @@ internal sealed class HorizonView
             Tiles=tiles.ToArray();
             if (Tiles.Length>0)
             {
-                int x0=Tiles.Min(t=>t.X), z0=Tiles.Min(t=>t.Z);
-                Bounds=(x0,z0,(Math.Min(mapX,Tiles.Max(t=>t.X+t.Size))-x0)/32,
-                    (Math.Min(mapZ,Tiles.Max(t=>t.Z+t.Size))-z0)/32);
+                // Small camera steps must not resize/reupload a multi-megabyte
+                // ownership texture. Keep the storage aligned to root regions;
+                // actual coverage remains defined by the selected tiles.
+                const int root=HorizonTile.MaxSize;
+                int x0=Tiles.Min(t=>t.X) & -root, z0=Tiles.Min(t=>t.Z) & -root;
+                int x1=(Tiles.Max(t=>t.X+t.Size)+root-1) & -root;
+                int z1=(Tiles.Max(t=>t.Z+t.Size)+root-1) & -root;
+                Bounds=(x0,z0,(Math.Min(mapX,x1)-x0)/32,(Math.Min(mapZ,z1)-z0)/32);
             }
             Selected = [.. Tiles];
             Resident = [.. Selected];

@@ -10,6 +10,7 @@
     <Reference Include="VintagestoryAPI" HintPath="$(GamePath)/VintagestoryAPI.dll" Private="false" />
     <Reference Include="VintagestoryLib" HintPath="$(GamePath)/VintagestoryLib.dll" Private="false" />
     <Reference Include="OpenTK.Graphics" HintPath="$(GamePath)/Lib/OpenTK.Graphics.dll" Private="false" />
+    <Reference Include="0Harmony" HintPath="$(GamePath)/Lib/0Harmony.dll" Private="false" />
     <Reference Include="Microsoft.Data.Sqlite" HintPath="$(GamePath)/Lib/Microsoft.Data.Sqlite.dll" Private="false" />
     <None Update="modinfo.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

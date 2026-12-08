@@ -16,6 +16,7 @@ uniform int depthPass;
 uniform ivec2 cameraBlock;
 uniform vec3 cameraOffset;
 uniform float nativeRadius;
+uniform int reversedDepth;
 uniform vec2 nativePlanes;
 uniform vec3 sun;
 uniform vec2 terrainLight;
@@ -118,14 +119,9 @@ void main() {
     }
     vec4 truePos=vec4(relativePos,1.0);
     vec4 drawnPos=model && (attributes&15)!=0 ? applyVertexWarping((attributes&127)<<25,truePos) : truePos;
-    if (!model && (flags&(1<<17))!=0 && side%6!=5) {
-        // Fade the far-water displacement through the native/LOD overlap. The
-        // native liquid pass owns this band and has per-vertex oceanity data.
-        float distanceToCamera=length(relativePos.xz);
-        float waterReach=2.0*nativeRadius+64.0;
-        float weight=1.0-smoothstep(0.75*waterReach,waterReach,distanceToCamera);
-        if (weight>0.0) drawnPos.y=mix(drawnPos.y,applyLiquidWarping(true,truePos,5.0).y,weight);
-    }
+    // LOD liquid caps have different edge lengths. Displacing only their
+    // corners creates different wave chords at T-junctions. Keep the measured
+    // plane continuous; animate distant waves in the fragment normal instead.
     vec4 shadowPos=drawnPos;
     // Greedy faces meet at T-junctions at every tile size. Cover subpixel rounding
     // while sampling UVs, ownership and lighting at the original position.
@@ -162,7 +158,13 @@ void main() {
         if ((flags & (1<<28))!=0 && gl_Position.z>-1.0)
             gl_Position.w+=float((flags>>15)&7)*0.00025/((gl_Position.z+3.0)*0.05);
     }
-    if (depthPass==1) return;
+    if (depthPass==1) {
+        // Zero-to-one reversed perspective depth preserves distant precision
+        // and interpolation on sloped faces. The eye-depth colour attachment
+        // remains in world units for water and the main colour pass.
+        if(reversedDepth!=0) gl_Position.z=nativePlanes.x;
+        return;
+    }
     eyeNormal = mat3(view) * faceNormal;
     modelLight=max(max(terrainLight.x,0.5+0.5*dot(faceNormal,sun)),faceNormal.y*0.95);
     if (!model && (flags&(1<<20))!=0) {

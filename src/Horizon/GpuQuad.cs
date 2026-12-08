@@ -69,8 +69,44 @@ internal sealed record TileDrawData(int OpaqueIndices,int TransparentIndices,boo
     }
 }
 
-internal sealed class GpuGeometry
+internal sealed class GpuGeometry : IDisposable
 {
+    // Exact lengths keep shader-relative addresses unchanged. Bound retained
+    // arrays across producer/render threads rather than allocating LOH buffers
+    // for every replacement mesh. Published GPU data no longer needs these.
+    private static readonly object bufferLock=new();
+    private static readonly Dictionary<int,Stack<GeometryTexel[]>> buffers=[];
+    private static long retained;
+    private bool disposed;
+    private static GeometryTexel[] Rent(int count)
+    {
+        lock (bufferLock)
+            if (buffers.TryGetValue(count,out var group) && group.TryPop(out var data))
+            {
+                retained-=count*(long)GeometryTexel.Bytes;
+                if (group.Count==0) buffers.Remove(count);
+                return data;
+            }
+        return new GeometryTexel[count];
+    }
+    private static void Return(GeometryTexel[] data)
+    {
+        long bytes=data.Length*(long)GeometryTexel.Bytes;
+        if (bytes<16384 || bytes>(16L<<20)) return;
+        lock (bufferLock)
+        {
+            if (retained+bytes>(32L<<20)) { buffers.Clear(); retained=0; }
+            if (!buffers.TryGetValue(data.Length,out var group)) buffers.Add(data.Length,group=new());
+            if (group.Count>=2) return;
+            group.Push(data); retained+=bytes;
+        }
+    }
+    public void Dispose()
+    {
+        if (disposed) return;
+        disposed=true;
+        Return(Geometry); Return(Attributes);
+    }
     internal const int ClusterQuads=1024;
     private const int OwnerBits=unchecked((int)0xec000000);
     [ThreadStatic] private static Dictionary<GeometryTexel,int>? modelPalette;
@@ -211,7 +247,7 @@ internal sealed class GpuGeometry
         }
         int modelQuads=0;
         for (int i=0;i<regions;i++) modelQuads+=counts[modelGroup*regions+i]+counts[transparentModel*regions+i];
-        var geometry=new GeometryTexel[rectangleRecords+groups.Length+modelQuads*3];
+        var geometry=Rent(rectangleRecords+groups.Length+modelQuads*3);
         var ends=new int[counts.Length];
         for (int g=1;g<ends.Length;g++) ends[g]=ends[g-1]+counts[g-1];
         for (int q=0;q<groups.Length;q++) order[ends[groups[q]]++]=q;
@@ -266,7 +302,7 @@ internal sealed class GpuGeometry
                 first=at; quads=0; water=false; lo=new(float.MaxValue); hi=new(float.MinValue);
             }
         }
-        var attributes=new GeometryTexel[palette.Count+rectangleAttributes];
+        var attributes=Rent(palette.Count+rectangleAttributes);
         foreach (var entry in palette) attributes[entry.Value]=entry.Key;
         var finalClusters=new GpuCluster[rectangleClusters+clusters.Count];
         clusters.CopyTo(finalClusters,rectangleClusters);

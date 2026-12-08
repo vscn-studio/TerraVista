@@ -12,7 +12,9 @@ param(
     [ValidateRange(1,1440)][int]$TimeoutMinutes=15,
     [ValidateSet(16384,32768)][int]$Radius=32768,
     [ValidateRange(1,3)][int]$Shadows=1,
-    [switch]$RequireStable60
+    [switch]$RequireStable60,
+    [switch]$MaterialAudit,
+    [switch]$CaptureTransitions
 )
 $ErrorActionPreference='Stop'
 if (($Route -eq 'Walk' -and ($Save -or $CacheRoot)) -or ($Route -ne 'Walk' -and !$Save)) {
@@ -61,6 +63,8 @@ if ($Route -eq 'Overview') {
     $results=(Get-ChildItem -LiteralPath "$directory/TerraVistaOverview" -Directory | Select-Object -First 1).FullName
 } else {
     $variables=@{TERRAVISTA_MOTION_OUTPUT=$directory;TERRAVISTA_MOTION_ROUTE=$Route;TERRAVISTA_TEST_SECONDS=$Seconds}
+    if($MaterialAudit) { $variables.TERRAVISTA_MATERIAL_AUDIT='1' }
+    if($CaptureTransitions) { $variables.TERRAVISTA_CAPTURE_TRANSITIONS='1' }
     if ($FlightStart) { $variables.TERRAVISTA_FLIGHT_START=$FlightStart -join ',' }
     & "$PSScriptRoot/Invoke-Probe.ps1" -ProfilePath $directory -GameDir $game -RunnerPath $runner -World route `
         -RunDir $directory -Variables $variables -TimeoutMinutes $TimeoutMinutes

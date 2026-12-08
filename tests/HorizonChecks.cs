@@ -928,10 +928,10 @@ internal static class HorizonChecks
         var near=Build(view:Camera(512,512,1536));
         var distant=Build(view:Camera(14000,14000,1536));
         var zoomed=Build(view:Camera(14000,14000,6144));
-        Require(near.SurfaceTriangles>distant.SurfaceTriangles && zoomed.SurfaceTriangles>distant.SurfaceTriangles,
-            $"voxel LOD ignored distance or projected screen size ({near.SurfaceTriangles}, {distant.SurfaceTriangles}, {zoomed.SurfaceTriangles})");
-        Require(Build(view:Camera(512,512,1536,20000)).SurfaceTriangles<near.SurfaceTriangles,
-            "voxel LOD ignored vertical distance");
+        Require(near.SurfaceTriangles==0 && distant.SurfaceTriangles>0 && zoomed.SurfaceTriangles==0,
+            $"readable coarse-only data became oversized pillars ({near.SurfaceTriangles}, {distant.SurfaceTriangles}, {zoomed.SurfaceTriangles})");
+        Require(Build(view:Camera(512,512,1536,20000)).SurfaceTriangles>0,
+            "subpixel coarse data was rejected at high altitude");
         CheckPacking(distant,Build(true,Camera(14000,14000,1536)).Packed!);
 
         string path=Path.Combine(Path.GetTempPath(),"terravista-voxels-"+Guid.NewGuid()+".sqlite");
@@ -995,7 +995,7 @@ internal static class HorizonChecks
             }
             using var restored=new SurfaceStore(path,voxelPriorities:priority);
             var far=SurveyMesher.Build(restored.Survey,new(0,0,32),32,32,models,false,
-                view:Camera(14000,14000,1536));
+                view:Camera(28000,28000,1536));
             Require(far.SurfaceTriangles>0 && restored.Survey.ResidentBytes<native.ResidentBytes/4,
                 "distant LOD decoded the dense native column instead of the cached coarse level");
             var close=SurveyMesher.Build(restored.Survey,new(0,0,32),32,32,models,false,

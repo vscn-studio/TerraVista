@@ -52,7 +52,8 @@ internal sealed class HorizonCoverage(int mapHeight) : IDisposable
         {
             changed=null;
             width=map.Width; height=map.Height; originX=map.X>>5; originZ=map.Z>>5;
-            if (resized) pixels=new ushort[bufferLength]; else Array.Clear(pixels);
+            // The overflow guard returns bytes, not ushort elements.
+            if (resized) pixels=new ushort[bufferLength/sizeof(ushort)]; else Array.Clear(pixels);
             for (long z=(long)originZ & -SurfaceClimate.Width;z<(long)originZ+height;z+=SurfaceClimate.Width)
             for (long x=(long)originX & -SurfaceClimate.Width;x<(long)originX+width;x+=SurfaceClimate.Width)
                 if (x is >=int.MinValue and <=int.MaxValue && z is >=int.MinValue and <=int.MaxValue &&

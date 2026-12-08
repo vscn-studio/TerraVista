@@ -579,6 +579,7 @@ internal sealed class SurfaceStream : IDisposable
                     var revisions=store.SnapshotRevisions(selected);
                     if (revisions!=null || mesh.ColumnCoverage==null || mesh.ColumnCoverage.AsSpan().ContainsAnyExcept((byte)0))
                         meshes.Enqueue(mesh with { Revisions = revisions });
+                    else mesh.Packed?.Dispose();
                     worked=true;
                 }
             }
@@ -597,6 +598,7 @@ internal sealed class SurfaceStream : IDisposable
         lock (gate) closing = true;
         wake.Set();
         thread.Join();
+        while (meshes.TryDequeue(out var mesh)) mesh.Packed?.Dispose();
         wake.Dispose();
     }
 }

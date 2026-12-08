@@ -9,6 +9,7 @@ internal static class GeometryChecks
 
     private static void Main(string[] args)
     {
+        if(args is ["--material-matrix",var output]) { MaterialChecks.Run(output); return; }
         if (args.Length is 3 or 4 && args[0]=="--snapshot-route")
         {
             NativeSaveChecks.Snapshot(args[1],args[2],args.ElementAtOrDefault(3));
@@ -65,6 +66,7 @@ internal static class GeometryChecks
         CheckLightingGradient();
         CheckUnsupportedGeometry();
         HorizonChecks.Run();
+        LoadingRegressionChecks.Run();
         Console.WriteLine("All geometry checks passed.");
     }
 

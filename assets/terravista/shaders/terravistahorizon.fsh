@@ -102,7 +102,7 @@ uniform float radius;
 uniform float nativeRadius;
 uniform int overview;
 uniform vec4 worldBounds;
-uniform float fineModelDistance;
+uniform float modelProjectionScale;
 // The game binds different draw buffers for opaque terrain and OIT. The
 // first four native OIT outputs occupy the same locations as the G-buffer.
 #include oit.fsh
@@ -285,6 +285,7 @@ vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shad
     if (page < 0) return albedo;
     vec2 size = rect.zw - rect.xy;
     int flags=int(info.w);
+#if !defined(depthPass) || depthPass == 3
     if ((flags&32)!=0) {
         isWater=true;
         float waterFootprint=spriteFootprint(dx,dy);
@@ -376,6 +377,7 @@ vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shad
         }
         return surface;
     }
+#endif
     // Explicit derivatives preserve tiling on greedy quads. Limit the far mip footprint
     // to the tile's own texels so adjacent sprites never bleed into the horizon.
     vec2 gx,gy,axis; float minor;
@@ -507,7 +509,7 @@ void main() {
             } else modelTex=sprite(page,uv,dx,dy);
         }
         const float cuts[8]=float[8](0.001,0.25,0.42,0.20,0.0625,0.105,0.05,0.001);
-        float fade=(modelFlags&(1<<21))!=0 ? clamp(10.0*d/max(0.001,fineModelDistance)-7.0,0.0,1.0) : 0.0;
+        float fade=(modelFlags&(1<<21))!=0 ? 1.0-smoothstep(1.0,2.0,modelProjectionScale/max(1.0,length(relativePos))) : 0.0;
         if (modelTex.a-fade<cuts[cut]) discard;
     }
     if (depthPass==1) {
