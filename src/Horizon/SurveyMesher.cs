@@ -213,8 +213,9 @@ internal static class SurveyMesher
                     {
                         int ox=alongZ ? normal : u, oz=alongZ ? u : normal;
                         var other = At(ox,oz);
-                        // A pending column is not an exposed cliff down to bedrock.
-                        // Its arrival invalidates this edge and reveals any real walls.
+                        // Sampled coarse footprints must not invent deep cliffs.
+                        // Exact block intervals already bound their real sides,
+                        // which remain visible while a neighbour is pending.
                         bool unknown=other==null && (uint)(tile.X+ox)<mapX && (uint)(tile.Z+oz)<mapZ;
                         int next = other is { } adjacent ? Math.Min(end, (u & -adjacent.Step) + adjacent.Step) : end;
                         ReadOnlySpan<Run> opposing = other is {} neighbor ? neighbor.Runs : [];
@@ -224,7 +225,8 @@ internal static class SurveyMesher
                             var run = runs[i];
                             var info = models.Info(run.Material);
                             if (info.Hidden || readableModels && info.Model) continue;
-                            if (unknown && run.Bottom<=Math.Max(0,column.Floor)) continue;
+                            if (unknown && !(column.Step==1 && column.MeasuredHeights && column.Floor>=0) &&
+                                run.Bottom<=Math.Max(0,column.Floor)) continue;
                             int upper = i+1<runs.Length && runs[i+1].Bottom==run.Top ? runs[i+1].Material : 0;
                             int surfaceTop = (info.TopSoil || info.LiquidInset>0) && !Culls(upper,run.Material) ? run.Top : int.MaxValue;
                             int bottom = run.Bottom;

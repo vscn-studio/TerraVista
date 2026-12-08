@@ -43,8 +43,7 @@ internal sealed class HorizonClient : IDisposable
     private SurfaceStream? stream;
     internal SurfaceStream? Stream => stream;
     private HorizonRenderer? renderer;
-    private readonly Queue<ColumnPos> captures = [];
-    private readonly HashSet<ColumnPos> captureKeys = [];
+    private readonly CaptureRequests captures = new();
     private readonly Dictionary<ColumnPos, long> awaiting = [];
     private readonly Dictionary<ColumnPos,(long Sent,long Ticket)> awaitingPatches=[];
     private long patchTicket;
@@ -126,7 +125,7 @@ internal sealed class HorizonClient : IDisposable
         var world=api.World.BlockAccessor;
         if (!p.InWorld(world.MapSizeX,world.MapSizeZ)) return;
         lock (captures)
-            if (!disposed && captureKeys.Count < 8192 && captureKeys.Add(p)) captures.Enqueue(p);
+            if (!disposed) captures.Enqueue(p);
     }
     private void ChunkDirty(Vec3i pos, IWorldChunk chunk, EnumChunkDirtyReason reason)
     {
@@ -428,10 +427,9 @@ internal sealed class HorizonClient : IDisposable
                 ColumnPos key;
                 lock (captures)
                 {
-                    if (!captures.TryDequeue(out key)) break;
-                    captureKeys.Remove(key);
+                    if (!captures.TryBegin(out key)) break;
+                    activeColumn=key;
                 }
-                activeColumn=key;
                 capture=SurfaceCapture.ReadSteps(b.MapSizeY,api.World.Blocks,key,b.GetMapChunk(key.X,key.Z),
                     y=>b.GetChunk(key.X,y,key.Z),SurfaceSource.Observed,api).GetEnumerator();
             }
@@ -442,12 +440,18 @@ internal sealed class HorizonClient : IDisposable
                 if (advanced && captured==null) continue;
                 capture.Dispose(); capture=null;
             }
-            if (captured==null) continue;
-            // A dirty event during a sliced read already queued a fresh sample.
-            lock (captures) if (captureKeys.Contains(activeColumn)) { captured=null; continue; }
-            // Keep a completed observation through worker backpressure.
-            if (!stream.Offer(activeColumn,captured)) break;
-            captured=null; observed++;
+            lock(captures)
+            {
+                // An invalidation is independent of queue capacity and remains
+                // active while a completed snapshot waits for worker capacity.
+                if(captured==null || captures.Invalidated)
+                {
+                    captured=null; captures.Complete(); continue;
+                }
+                // Publish and finish under the same lock as dirty events.
+                if(!stream.Offer(activeColumn,captured)) break;
+                captures.Complete(); captured=null; observed++;
+            }
             var patch=SurfaceClimate.Origin(activeColumn);
             if (!observedClimate.Contains(patch) &&
                 SurfaceClimate.Sample(patch,b.RegionSize,(x,z)=>b.GetMapRegion(x,z)?.ClimateMap) is {} climate)
@@ -517,7 +521,7 @@ internal sealed class HorizonClient : IDisposable
         capture?.Dispose(); capture=null; captured=null;
         renderer?.Dispose(); renderer = null;
         stream?.Dispose(); stream = null;
-        lock (captures) { captures.Clear(); captureKeys.Clear(); }
+        lock (captures) captures.Clear();
         awaiting.Clear(); awaitingPatches.Clear(); previous = null;
         observedClimate.Clear();
         surveyPending.Clear(); surveyed.Clear(); surveyPartial.Clear(); surveyAttempted.Clear(); surveyDetailDone.Clear();

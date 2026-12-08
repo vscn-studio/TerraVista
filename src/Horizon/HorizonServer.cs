@@ -85,8 +85,12 @@ public sealed class HorizonServer : ModSystem
     private readonly Dictionary<string,int> rayVersions=[];
     private readonly HashSet<ColumnPos> detailedRequests=[];
     private readonly Dictionary<ColumnPos,long> loading=[];
-    private readonly HashSet<ColumnPos> awaitingGeneration=[];
+    private readonly Dictionary<ColumnPos,long> awaitingGeneration=[];
+    private readonly Queue<(ColumnPos Pos,long Ticket)> generationQueue=[];
+    private long generationTicket;
     private readonly GenerationBudget generationBudget=new();
+    private NativeGenerationPressure? nativePressure;
+    private int ActiveColumns=>running.Count-awaitingGeneration.Count;
     private sealed class BackgroundColumn(ColumnPos pos,string player,int layer,long deadline)
     {
         public readonly ColumnPos Pos=pos;
@@ -117,6 +121,9 @@ public sealed class HorizonServer : ModSystem
     public override void StartServerSide(ICoreServerAPI api)
     {
         this.api = api;
+        nativePressure=new(api.World);
+        if(!nativePressure.Supported)
+            api.Logger.Warning("TerraVista optional terrain generation paused: native pending-queue layout is unsupported. Saved terrain reads remain available.");
         worldgenBackpressure=new(api.Logger);
         var config = TerraVistaSettings.Read(api, SettingsFile, new HorizonServerConfig()).Normalized();
         savedSettings = activeSettings = config;
@@ -278,7 +285,7 @@ public sealed class HorizonServer : ModSystem
         {
             long now=Environment.TickCount64;
             if (!generateMissing || background!=null || running.Count!=0 || pending.Count!=0 || now<nextBackground ||
-                generationBudget.Available(now,api.World.AllOnlinePlayers.Length,api.WorldManager.CurrentGeneratingChunkCount,1)==0)
+                AvailableGeneration(now,1)==0)
             {
                 channel.SendPacket(new SurfaceReply {X=key.X,Z=key.Z,Limit=limit},player);
                 return;
@@ -301,13 +308,15 @@ public sealed class HorizonServer : ModSystem
         }
     }
 
+    private int AvailableGeneration(long now,int slots)=>generationBudget.Available(now,
+        api.World.AllOnlinePlayers.Length,api.WorldManager.CurrentGeneratingChunkCount,slots,nativePressure?.Pending??true);
+
     private void Tick(float dt)
     {
         long now=Environment.TickCount64;
-        int preloadSlots=Math.Max(0,concurrency-running.Count-(background!=null ? 1 : 0));
+        int preloadSlots=Math.Max(0,concurrency-ActiveColumns-(background!=null ? 1 : 0));
         if (pending.Count>0) preloadSlots=Math.Max(0,preloadSlots-1);
-        int generationSlots=generationBudget.Available(now,api.World.AllOnlinePlayers.Length,
-            api.WorldManager.CurrentGeneratingChunkCount,preloadSlots);
+        int generationSlots=AvailableGeneration(now,preloadSlots);
         preload?.Tick(now,awaitingGeneration.Count>0 ? 0 : generationSlots);
         while (encoded.TryDequeue(out var payload)) Send(payload);
         if (background is {} quiet) PollBackground(quiet,now);
@@ -326,21 +335,30 @@ public sealed class HorizonServer : ModSystem
         }
         foreach (var (key,since) in loading)
         {
-            if (GenerationReady(key) && QueueLiveSurface(key,false)) { loading.Remove(key); awaitingGeneration.Remove(key); }
+            bool canCapture=GenerationBudget.CanCapture(ActiveColumns,concurrency,awaitingGeneration.ContainsKey(key));
+            if (canCapture && GenerationReady(key) && QueueLiveSurface(key,false)) { loading.Remove(key); awaitingGeneration.Remove(key); }
             else if (now-since>60000) { loading.Remove(key); awaitingGeneration.Remove(key); Finish(key,null); }
         }
         // Saved reads can continue while worldgen is busy. Only missing terrain
         // joins the ordinary engine queue, never its player-priority queue.
-        if(generationBudget.Available(now,api.World.AllOnlinePlayers.Length,
-            api.WorldManager.CurrentGeneratingChunkCount,concurrency-(loading.Count-awaitingGeneration.Count))>0 &&
-            awaitingGeneration.Count>0)
+        while(generationQueue.TryPeek(out var obsolete) &&
+            (!awaitingGeneration.TryGetValue(obsolete.Pos,out long ticket) || ticket!=obsolete.Ticket)) generationQueue.Dequeue();
+        if(AvailableGeneration(now,concurrency-ActiveColumns)>0 &&
+            generationQueue.TryDequeue(out var generated))
         {
-            var key=awaitingGeneration.First();
+            var key=generated.Pos;
             awaitingGeneration.Remove(key);
-            loading[key]=now;
-            api.WorldManager.LoadChunkColumn(key.X,key.Z,false);
+            if(running.TryGetValue(key,out var waiters) && waiters.Any(uid=>
+                api.World.PlayerByUid(uid) is IServerPlayer p && InRange(p,key)))
+            {
+                loading[key]=now;
+                api.WorldManager.LoadChunkColumn(key.X,key.Z,false);
+            }
+            else { loading.Remove(key); Finish(key,null); }
         }
-        for (int i = 0; i < concurrency && running.Count < concurrency && players.TryDequeue(out string? uid); i++)
+        // Waiting for optional worldgen must not monopolize the slots used to
+        // restore existing terrain. The deferred backlog has its own bound.
+        for (int i = 0; i < concurrency && ActiveColumns < concurrency && players.TryDequeue(out string? uid); i++)
         {
             var queue = pending[uid];
             var key = queue.Dequeue();
@@ -411,8 +429,9 @@ public sealed class HorizonServer : ModSystem
     {
         if (closed) return;
         if (!generateMissing && !exists) { Finish(key,null); return; }
+        if(awaitingGeneration.Count>=Math.Max(8,concurrency*4)) { Finish(key,null); return; }
         loading[key]=Environment.TickCount64;
-        awaitingGeneration.Add(key);
+        if(awaitingGeneration.TryAdd(key,++generationTicket)) generationQueue.Enqueue((key,generationTicket));
     }
 
     private bool GenerationReady(ColumnPos key)

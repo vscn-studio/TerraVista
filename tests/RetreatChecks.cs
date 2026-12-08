@@ -5,6 +5,8 @@ internal static class RetreatChecks
     private static void Check(bool value,string message) { if(!value) throw new Exception(message); }
     public static void Run()
     {
+        GenerationPressureChecks.Run();
+        CaptureRequestChecks.Run();
         CheckStagingEviction();
         var near=new HorizonView(16,16,32768,128,0,1,25000,25000,true,projectionScale:768,surveyAssistance:true,cameraHeight:80);
         var far=new HorizonView(8192,8192,32768,128,0,1,25000,25000,true,projectionScale:768,surveyAssistance:true,cameraHeight:80);

@@ -36,6 +36,7 @@ public sealed class MotionProbe : ModSystem
     private System.Func<int> readCache=null!;
     private System.Func<int,int,(int TileStep,int ProfileStep)> detail=null!;
     private WalkDepth? skyline;
+    private NearCoverageChecks? nearCoverage;
     private readonly record struct Movement(int Frame,double Time,string Phase,double X,double Y,double Z,double CameraY,
         float Pitch,float Yaw,bool Ground,bool Forward,int Fov,float Focal,int Cache,double Distance,bool Jump,bool JumpControl,
         bool Wall,int Attempts,int Takeoffs,int Turns,bool Wet,bool Swimming,int ShoreTurns);
@@ -65,6 +66,9 @@ public sealed class MotionProbe : ModSystem
     private readonly Dictionary<(int X,int Z),double> seenColumns=[];
     private readonly List<(double Time,int Seen,int Retreating,int Missing)> residency=[];
     private int lostRetreatSamples;
+    private readonly List<(double Time,double Moved,bool Loaded,bool Ahead,bool Collision)> flightWalls=[];
+    private double flightProgressAt,flightBlockedSeconds;
+    private int unloadedFlightSamples;
     private readonly TaauChecks taauChecks=new();
     private const BindingFlags Members=BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic;
     private static object? Field(object? o,string name)=>o?.GetType().GetField(name,Members)?.GetValue(o);
@@ -182,7 +186,7 @@ public sealed class MotionProbe : ModSystem
             path=new(api.World.BlockAccessor);
             if (flight)
             {
-                api.SendChatMessage("/gamemode 3");
+                api.SendChatMessage(streamingFlight ? "/gamemode 2" : "/gamemode 3");
                 if (flightStart==null)
                 {
                     var cam=player.CameraPos;
@@ -196,19 +200,24 @@ public sealed class MotionProbe : ModSystem
             }
         }
         if (game.IsPaused) api.PauseGame(false);
-        if (flight && started && flightStart is {} flightLevel) player.Pos.Y=flightLevel.Y;
+        if (flight && !streamingFlight && started && flightStart is {} flightLevel) player.Pos.Y=flightLevel.Y;
         var pos=player.Pos;
         if (!started && flight)
         {
             cacheHits=readCache();
             if (now-readyAt>100) { Finish(false,$"Flight setup timed out at {pos}, cache_reads={cacheHits}"); return; }
-            if (api.World.Player.WorldData.CurrentGameMode!=EnumGameMode.Spectator ||
+            if (api.World.Player.WorldData.CurrentGameMode!=(streamingFlight ? EnumGameMode.Creative : EnumGameMode.Spectator) ||
                 pos.SquareDistanceTo(flightStart!)>36 || cacheHits==0)
             {
                 if (now>=nextCheck) { Teleport(); nextCheck=now+5; }
                 return;
             }
             var data=api.World.Player.WorldData;
+            if(streamingFlight)
+            {
+                data.FreeMove=true;
+                data.NoClip=false;
+            }
             if (data.FreeMovePlaneLock!=EnumFreeMovAxisLock.Y || player.Controls.FlyPlaneLock!=EnumFreeMovAxisLock.Y)
             {
                 if (now>=nextFlightMode)
@@ -237,14 +246,21 @@ public sealed class MotionProbe : ModSystem
                 }
                 return;
             }
-            start=lastProgress=now; x=checkedX=pos.X; z=checkedZ=pos.Z; nextTurn=now+2; started=true;
+            start=lastProgress=flightProgressAt=now; x=checkedX=pos.X; z=checkedZ=pos.Z; nextTurn=now+2; started=true;
             if (flight)
             {
                 var file=Directory.GetFiles(Path.Combine(GamePaths.DataPath,".TerraVista"),"surface-v1.sqlite",SearchOption.AllDirectories).Single();
                 using var db=new SqliteConnection(new SqliteConnectionStringBuilder {DataSource=file,Mode=SqliteOpenMode.ReadOnly}.ToString());
                 db.Open();
                 using var q=db.CreateCommand();
-                q.CommandText="SELECT x,z FROM surface WHERE source>=2 AND x BETWEEN $x-64 AND $x+64 AND z BETWEEN $z-64 AND $z+64";
+                // Server preloads may live in per-column survey storage rather
+                // than the older full-surface table. Track both cache paths.
+                q.CommandText="""
+                    SELECT x,z FROM surface WHERE source>=2 AND x BETWEEN $x-64 AND $x+64 AND z BETWEEN $z-64 AND $z+64
+                    UNION
+                    SELECT (x/32)+(c%32) AS cx,(z/32)+(c/32) AS cz FROM surveycolumn
+                    WHERE cx BETWEEN $x-64 AND $x+64 AND cz BETWEEN $z-64 AND $z+64
+                    """;
                 q.Parameters.AddWithValue("$x",(int)flightStart!.X>>5); q.Parameters.AddWithValue("$z",(int)flightStart.Z>>5);
                 using var rows=q.ExecuteReader();
                 while (rows.Read()) cachedColumns.Add((rows.GetInt32(0),rows.GetInt32(1)));
@@ -262,6 +278,19 @@ public sealed class MotionProbe : ModSystem
         lowestY=Math.Min(lowestY,pos.Y); highestY=Math.Max(highestY,pos.Y);
         double dx=pos.X-x,dz=pos.Z-z;
         double moved=Math.Sqrt(dx*dx+dz*dz);
+        if(streamingFlight)
+        {
+            if(!forward || moved>.005) flightProgressAt=now;
+            else flightBlockedSeconds=Math.Max(flightBlockedSeconds,now-flightProgressAt);
+            if(frame%12==0)
+            {
+                bool Loaded(double bx,double bz)=>api.World.BlockAccessor.GetChunk((int)Math.Floor(bx)>>5,
+                    (int)Math.Floor(pos.Y)>>5,(int)Math.Floor(bz)>>5)!=null;
+                bool loaded=Loaded(pos.X,pos.Z),aheadLoaded=Loaded(pos.X+Math.Sin(yaw)*40,pos.Z+Math.Cos(yaw)*40);
+                if(!loaded || !aheadLoaded) unloadedFlightSamples++;
+                flightWalls.Add((now,moved,loaded,aheadLoaded,player.CollidedHorizontally));
+            }
+        }
         if (forward && moved<32) distance+=moved;
         x=pos.X; z=pos.Z;
         if (player.OnGround) groundFrames++;
@@ -298,16 +327,19 @@ public sealed class MotionProbe : ModSystem
                 result+=FormattableString.Invariant($" initial_cache_reads={initialCacheHits} cache_reads={readCache()} focal_normal={normalScale:F0} focal_zoom={zoomScale:F0} focal_wide={wideScale:F0} sampled_targets={targets.Count} initially_finest={initiallyFinest.Count} refined_in_hold={refined.Count} latest_refinement_s={latestRefinement:F4} lost_in_hold={lostInHold.Count} projection_change_s={projectionLatency:F4}");
                 double wideLatency=wideReady.Values.DefaultIfEmpty(-1).Max();
                 result+=FormattableString.Invariant($" wide_new_cached={wideTargets.Count} wide_ready={wideReady.Count} wide_latest_s={wideLatency:F4}");
-                result+=$" streaming={streamingFlight} tracked_cached={seenColumns.Count} retreat_missing_samples={lostRetreatSamples}";
+                result+=FormattableString.Invariant($" streaming={streamingFlight} tracked_cached={seenColumns.Count} retreat_missing_samples={lostRetreatSamples} loading_stall_s={flightBlockedSeconds:F3} unloaded_flight_samples={unloadedFlightSamples}");
                 ok &= initialCacheHits>0 && lostRetreatSamples==0 && (streamingFlight || targets.Count+initiallyFinest.Count>0) && zoomScale>1.6*normalScale && wideScale<.85*normalScale &&
                     projectionLatency>=0 && lostInHold.Count==0 && refined.Count==targets.Count && latestRefinement<=2.0 &&
                     (streamingFlight || wideTargets.Count>0) && wideReady.Count==wideTargets.Count && wideLatency<=2.0 &&
                     highestY-lowestY<.75 && lowestY>=(streamingFlight ? api.World.SeaLevel+48 : api.World.BlockAccessor.MapSizeY+1);
+                if(streamingFlight) ok &= !player.Controls.NoClip && player.Controls.IsFlying && flightBlockedSeconds<2;
             }
             else
             {
                 var checks=skyline!.Write(output);
-                ok &= groundFrames>5 && checks.Comparable>10 && longestStall<8;
+                var coverage=nearCoverage?.Write(output)??default;
+                ok &= groundFrames>5 && checks.Comparable>10 && longestStall<8 && coverage.Compared>0 && coverage.Repeated==0;
+                result+=$" nearby_compared={coverage.Compared} nearby_missing={coverage.Missing} nearby_repeated={coverage.Repeated}";
                 result+=FormattableString.Invariant($" jump_attempts={jumps} jump_takeoffs={takeoffs} avoidance_turns={turns} shoreline_turns={shorelineTurns} dry_start_moves={startMoves} longest_stall_s={longestStall:F2} depth_frames={checks.Samples} comparable_frames={checks.Comparable} reversal_candidates={checks.Candidates} jump_candidates={checks.JumpCandidates} skipped_depth_frames={skyline.Dropped}");
             }
             Finish(ok,result);
@@ -407,6 +439,8 @@ public sealed class MotionProbe : ModSystem
             skyline??=new(fb.Height);
             skyline.Capture(new(frame,now,cam.X,cam.Y,cam.Z,yaw,fb.Height/2d+focal*rot[6]/rot[5],
                 -0.25*focal*rot[4]/(rot[5]*proj[0]),fb.Height,entity.OnGround,jumpDown),fb.Width);
+            nearCoverage??=new(api);
+            nearCoverage.Capture(frame,now,fb.FboId,fb.Width,fb.Height,cam,rot,proj,api.Settings.Int["viewDistance"]);
         }
         if (pickTargets && now-stoppedAt>=.5)
         {
@@ -544,6 +578,11 @@ public sealed class MotionProbe : ModSystem
         renderCosts?.Dispose(); renderCosts=null;
         temporalFrames?.Dispose(); temporalFrames=null;
         timings.Write(output);
+        using(var walls=File.CreateText(Path.Combine(output,"flight-loading-walls.csv")))
+        {
+            walls.WriteLine("t_s,moved_blocks,current_loaded,ahead_loaded,collided");
+            foreach(var row in flightWalls) walls.WriteLine(FormattableString.Invariant($"{row.Time:F4},{row.Moved:F4},{row.Loaded},{row.Ahead},{row.Collision}"));
+        }
         using(var outputResidency=File.CreateText(Path.Combine(output,"retreat-coverage.csv")))
         {
             outputResidency.WriteLine("t_s,seen_cached_columns,retreating_columns,missing_columns");
@@ -582,6 +621,7 @@ public sealed class MotionProbe : ModSystem
                 wide.WriteLine(FormattableString.Invariant($"{p.X},{p.Z},{maximum:F2},{wideReady.GetValueOrDefault(p,-1):F4}"));
         }
         skyline?.Dispose();
+        nearCoverage?.Dispose(); nearCoverage=null;
         finalReport=(ok?"PASS ":"FAIL ")+message;
     }
 }

@@ -4,7 +4,8 @@
   "name": "TerraVista overview test",
   "authors": ["HansJack"],
   "version": "1.0.0",
-  "side": "Client",
+  "side": "Universal",
   "requiredOnServer": false,
+  "requiredOnClient": false,
   "dependencies": { "game": "1.23.0-pre.3", "terravista": "1.0.0-rc.1" }
 }

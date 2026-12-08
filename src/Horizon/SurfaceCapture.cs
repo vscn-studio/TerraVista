@@ -61,7 +61,7 @@ internal static class SurfaceCapture
         (data.blocksLayer?.paletteCount ?? 0)<=1 && (data.fluidsLayer?.paletteCount ?? 0)<=1;
 
     // Called while the chunk's solid and fluid layers are read-locked.
-    private static void CopyBlocks(IChunkBlocks data,Span<int> ids)
+    private static void CopyBlocks(IChunkBlocks data,Span<int> ids,int offset=0)
     {
         if (data is ChunkData native)
         {
@@ -70,12 +70,12 @@ internal static class SurfaceCapture
             var single=(solid?.paletteCount??0)<=1 ? fluid : (fluid?.paletteCount??0)<=1 ? solid : null;
             if (single?.palette!=null)
             {
-                for (int i=0;i<ids.Length;i++) ids[i]=single.GetUnsafe(i);
+                for (int i=0;i<ids.Length;i++) ids[i]=single.GetUnsafe(offset+i);
                 return;
             }
-            for (int i=0;i<ids.Length;i++) ids[i]=native.GetBlockIdUnsafe(i,BlockLayersAccess.Default);
+            for (int i=0;i<ids.Length;i++) ids[i]=native.GetBlockIdUnsafe(offset+i,BlockLayersAccess.Default);
         }
-        else for (int i=0;i<ids.Length;i++) ids[i]=data[i];
+        else for (int i=0;i<ids.Length;i++) ids[i]=data[offset+i];
     }
 
     private static byte[] ReadSunlight(IChunkLight light)
@@ -184,26 +184,39 @@ internal static class SurfaceCapture
                         if (sliced && source==SurfaceSource.Observed) yield break;
                         break;
                     }
-                    VoxelVolume.Section section;
+                    bool empty;
+                    bool sliceCopy=sliced && client!=null;
                     c!.AcquireBlockReadLock();
                     try
                     {
-                        var data = c.Data;
-                        if (AirPalette(data))
-                        {
-                            sections[cy-first]=new([0],[],0);
-                            continue;
-                        }
-                        CopyBlocks(data,ids.AsSpan(0,32768));
-                        // Outside the map a partial top section represents air.
-                        if (tall && mapHeight-cy*32<32) Array.Clear(ids,(mapHeight-cy*32)*1024,((cy+1)*32-mapHeight)*1024);
-                        section=VoxelVolume.Section.Pack(ids.AsSpan(0,32768));
-                        if (!tall && section.Palette.Any(id=>(uint)id<blocks.Count &&
-                            blocks[id].BlockMaterial is EnumBlockMaterial.Leaves or EnumBlockMaterial.Plant) &&
-                            c.Lighting is {IsNull:false} light)
-                            section.Sky=ReadSunlight(light);
+                        empty=AirPalette(c.Data);
+                        if(!sliceCopy && !empty) CopyBlocks(c.Data,ids.AsSpan(0,32768));
                     }
                     finally { c.ReleaseBlockReadLock(); }
+                    if(empty) { sections[cy-first]=new([0],[],0); continue; }
+                    if(sliceCopy)
+                    {
+                        // Never hold a native block lock while packing or across
+                        // a yield. Client dirty events invalidate a sliced copy.
+                        for(int offset=0;offset<32768;offset+=8192)
+                        {
+                            yield return null;
+                            if(!Available(c)) yield break;
+                            c.AcquireBlockReadLock();
+                            try { CopyBlocks(c.Data,ids.AsSpan(offset,8192),offset); }
+                            finally { c.ReleaseBlockReadLock(); }
+                        }
+                        yield return null;
+                    }
+                    // Packing only touches the private snapshot; it must not
+                    // make native chunk updates wait on palette construction.
+                    if (tall && mapHeight-cy*32<32) Array.Clear(ids,(mapHeight-cy*32)*1024,((cy+1)*32-mapHeight)*1024);
+                    var section=VoxelVolume.Section.Pack(ids.AsSpan(0,32768));
+                    if(sliced) yield return null;
+                    if (!tall && section.Palette.Any(id=>(uint)id<blocks.Count &&
+                        blocks[id].BlockMaterial is EnumBlockMaterial.Leaves or EnumBlockMaterial.Plant) &&
+                        c.Lighting is {IsNull:false} light)
+                        section.Sky=ReadSunlight(light);
                     sections[cy-first] = section;
                 }
                 if (sections[^1] != null) column.Volume = new(first,sections);

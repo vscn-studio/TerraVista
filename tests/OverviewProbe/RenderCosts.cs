@@ -43,7 +43,8 @@ internal sealed class RenderCosts : IDisposable
         }
         foreach(var (typeName,methodName) in new[]{("HorizonRenderer","PrepareTiles"),("HorizonRenderer","RebuildSelection"),
             ("HorizonCoverage","Upload"),("HorizonBatch","Reserve"),("HorizonBatch","SetSelection"),
-            ("HorizonBatch+Page","Upload"),("HorizonMaterials","Prepare"),("VoxelModels","ResolveNext")})
+            ("HorizonBatch+Page","Upload"),("HorizonMaterials","Prepare"),("VoxelModels","ResolveNext"),
+            ("HorizonClient","Capture")})
         {
             var type=AccessTools.TypeByName("TerraVista."+typeName);
             var method=type==null?null:AccessTools.Method(type,methodName);

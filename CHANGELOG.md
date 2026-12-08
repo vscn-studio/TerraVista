@@ -1,5 +1,43 @@
 # TerraVista changes / 更新日志
 
+## 1.0.0-rc.1 · 2026-12-09 · Measured boundaries and bounded streaming
+
+### 中文
+
+- 修复精细体素边缘遇到未知相邻列时被错误删面的行为：保留已测量方块的真实侧面，相邻实体到达后再剔除内部面；粗采样仍不向未知区域生成深柱侧墙。
+- 尚未完成模型烘焙、没有可绘制面的列不再抢占旧网格。区分“暂时无可用网格”和“明确撤销地形”，避免新版本或父级网格尚未准备好就抹掉已有覆盖；保留真正删除及新数据恢复的处理，不改变磁盘缓存格式。
+- 服务端等待补生成的请求不再占用已有存档读取槽位；增加有上限、带票据的等待队列。多个等待项同时就绪时仍遵守采集并发上限，过期或离线请求正常清理。
+- 检查原版尚未移交生成线程的请求及快速加载队列，采用非阻塞读取，让额外远景生成等待原版任务；不调用阻塞式优先区域生成，也不绕过原版未加载区块的移动限制。
+- 客户端分段复制区块，快照压缩移出原版读锁；即使采集队列已满或快照在等待后台接收，地形变化仍会使快照失效并保留重试。空气连通分析复用受限工作缓冲，最终缓存数组保持独立。
+- 模型属性上传缓冲改为按相近容量复用，避免长度微小变化不断分配大数组；维持 32 MiB 暂存池上限。新增带污染填充区的混合模型/矩形解码回归，检查缓冲复用和 GPU 页搬移后所有顶点、材质及相对地址正确，不改变真实形状。
+- 行走测试增加附近不透明地形深度检查；飞行加载墙测试改为保留碰撞的创造飞行，记录当前/前方区块就绪状态，并跟踪两种缓存表的远离覆盖。此前旁观飞行数据不能证明普通飞行加载墙已解决。新建世界测试支持明确生成种子，并记录真实运行时；测试启动器必须与游戏的 .NET 主版本一致。
+
+验证：完整几何回归、混合属性地址/复用、队列饱和及原版队列适配检查通过；Release 构建零警告/错误，无 OpenTK 的专用服务器类型发现通过。未导入 Voxy 代码或依赖。
+
+最终飞行实测使用 **.NET 10.0.15**、Vintage Story 1.23.0-pre.3、RTX 4070 Laptop / i7-12800HX / 16 GB、1080p、视距 128、双级阴影、TAAU，保留碰撞飞行 120 秒、约 **1846 格**；700 个已显示缓存列未记录到远离覆盖丢失。路线仍出现 94 次当前或前方区块未就绪采样，不能据此宣布所有原版加载墙已解决。普通/放大停留/放大飞行/宽视角平均 **155.0 / 241.8 / 162.7 / 189.2 FPS**，63 帧超过 16.67 ms；最慢 **1603.758 ms**，其中 **1596.108 ms** 为 GC 暂停。属性池调整前的同运行时单轮对照最慢为 1547.242 ms，平均帧率相近，**没有证据表明整体性能明显提升，全程稳定 60 FPS 仍未达标**。
+
+最终同包新世界行走 60 秒（视距 32、相同运行时与画质）：约 134 格，自动跳跃成功 35 次、涉水 0；875 次可核对的近处面采样，缺面候选及重复候选均为 0，天空线反转候选为 0。平均 **92.9 FPS**、P99 **15.732 ms**，最慢 **71.944 ms**，36 帧超过预算。生成种子为 1375158430；出生点和路线仍可随新世界变化，因此不将不同新世界的 FPS 差异作为优化比例。
+
+这些测试使用有限缓存路线，未验证整张 25,000² 地图或 GTX 1650 表现。附近深度检查仅覆盖已加载的不透明 Cube/TopSoil 面，排除透明和自定义模型；单次路线无缺面候选不等于所有缺面问题都已解决。此前使用 .NET 11 测试启动器的结果另行保留，不与本节 .NET 10 数据直接作性能比较。
+
+### English
+
+- Keep measured voxel boundary faces while adjacent columns are unknown, then cull internal faces when actual opaque neighbours arrive. Coarse sampled profiles still avoid inventing deep boundary curtains.
+- Prevent unresolved model-only columns from claiming drawable coverage. Distinguish pending meshes from explicit terrain withdrawals so newer or parent meshes cannot erase usable fallback geometry before they are ready. Preserve real deletions and subsequent updates without changing the cache format.
+- Separate deferred generation from saved-terrain read slots. Bound and ticket the deferred queue, respect capture concurrency when several waiting columns become ready together, and expire stale/offline requests.
+- Inspect native pending and fast-load queues without waiting on their lock. Optional LOD generation yields to native work; it does not invoke blocking priority-area generation or bypass movement restrictions at unloaded chunks.
+- Slice client block copies and pack private snapshots outside native block locks. Preserve invalidation and a retry even when the capture queue is full or publication is backpressured. Reuse bounded air-connectivity scratch storage while keeping cached results independent.
+- Bucket model attribute staging capacities so small length changes can reuse arrays within the existing 32 MiB pool. Mixed model/rectangle checks poison recycled padding and verify every vertex, material and relative address after reuse and GPU-page relocation; real geometry is unchanged.
+- Add nearby opaque-terrain depth checks and collision-enabled creative flight with native chunk readiness telemetry. Track both surface and survey-column cache coverage while retreating. Earlier spectator flights do not validate normal-flight loading walls. Fresh walks accept an explicit generation seed, log the runtime, and require the runner to match the game's .NET major version.
+
+Validation: the full geometry suite, mixed attribute/address reuse, saturated capture queues and native queue adapter checks pass. Release builds without warnings/errors, and dedicated-server type discovery without OpenTK passes. No Voxy code or dependency was imported.
+
+Final flight: **.NET 10.0.15**, Vintage Story 1.23.0-pre.3, RTX 4070 Laptop / i7-12800HX / 16 GB, 1080p, native distance 128, shadow quality 2 and TAAU. A collision-enabled 120-second route covered about **1,846 blocks** and tracked 700 displayed cached columns without recorded retreat coverage loss. There were still 94 samples with current/forward native chunks unavailable; this does not establish that all loading walls are fixed. Normal/zoom-hold/zoom-flight/wide phases averaged **155.0 / 241.8 / 162.7 / 189.2 FPS**, with 63 frames over 16.67 ms. The worst frame was **1603.758 ms**, including **1596.108 ms of GC pauses**. A same-runtime run before attribute bucketing had a 1547.242 ms maximum and similar average FPS: **no material overall performance gain is established; stable 60 FPS throughout loading remains unmet**.
+
+Final fresh-world walk with the same package: 60 seconds at native distance 32, otherwise the same runtime and quality, about 134 blocks, 35 successful automatic jumps and no water entry. All 875 eligible nearby face comparisons had zero missing/repeated candidates; skyline reversal candidates were also zero. Average **92.9 FPS**, **15.732 ms P99**, **71.944 ms maximum**, and 36 over-budget frames. Generation seed was 1375158430; fresh-world spawn points/routes still vary, so cross-world FPS differences are not reported as speedups.
+
+These limited-cache routes do not validate a full 25,000² world or GTX 1650 performance. Nearby depth checks cover loaded opaque Cube/TopSoil faces, excluding transparency and authored models; no candidates on one route is not proof that every missing-face bug is solved. Earlier .NET 11 runner results are retained separately and are not directly compared with these .NET 10 timings.
+
 ## 1.0.0-rc.1 · 2026-12-09 · Retreat LOD and streaming pressure
 
 ### 中文

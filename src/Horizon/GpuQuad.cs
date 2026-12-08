@@ -97,8 +97,9 @@ internal sealed class GpuGeometry : IDisposable
         lock (bufferLock)
         {
             int length=count;
-            // Closely sized geometry can share a staging allocation. Attribute
-            // tables require an exact size because rectangles occupy their tail.
+            // Closely sized geometry and attribute tables share staging capacity.
+            // Relative addresses use the rented capacity; rectangle attributes
+            // occupy the table's tail, after any unused model-attribute padding.
             if(bucket && !buffers.ContainsKey(length))
                 foreach(int available in buffers.Keys)
                     if(available>=count && available<=count+count/8 && (length==count || available<length)) length=available;
@@ -423,7 +424,7 @@ internal sealed class GpuGeometry : IDisposable
                 first=at; quads=0; water=false; lo=new(float.MaxValue); hi=new(float.MinValue);
             }
         }
-        var attributes=Rent(palette.Count+rectangleAttributes);
+        var attributes=Rent(palette.Count+rectangleAttributes,true);
         foreach (var entry in palette) attributes[entry.Value]=entry.Key;
         var finalClusters=new GpuCluster[rectangleClusters+clusters.Count];
         clusters.CopyTo(finalClusters,rectangleClusters);

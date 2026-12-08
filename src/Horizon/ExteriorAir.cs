@@ -1,3 +1,5 @@
+using System.Buffers;
+
 namespace TerraVista;
 
 // Connectivity of exact air/translucent intervals, not a height-map cutoff.
@@ -6,6 +8,7 @@ namespace TerraVista;
 internal sealed class ExteriorAir
 {
     private readonly record struct Gap(int Bottom,int Top);
+    [ThreadStatic] private static List<Gap>? gapScratch;
     private readonly int[] offsets;
     private readonly Gap[] gaps;
     private readonly bool[] exterior;
@@ -30,7 +33,8 @@ internal sealed class ExteriorAir
     {
         if(source.Step!=1 || source.Floor<0 || !source.MeasuredHeights) return null;
         var offsets=new int[1025];
-        var gaps=new List<Gap>();
+        var gaps=gapScratch??=new List<Gap>(1024);
+        gaps.Clear();
         for(int r=0;r<1024;r++)
         {
             offsets[r]=gaps.Count;
@@ -40,29 +44,38 @@ internal sealed class ExteriorAir
                 var info=models.Info(run.Material);
                 // Glass, liquids, foliage and authored models may admit sight.
                 if(!info.Occludes || info.Model) continue;
-                if(run.Bottom>bottom) gaps.Add(new(bottom,run.Bottom));
+                if(run.Bottom>bottom)
+                {
+                    if(gaps.Count==32768) return null;
+                    gaps.Add(new(bottom,run.Bottom));
+                }
                 bottom=Math.Max(bottom,run.Top);
             }
+            if(gaps.Count==32768) return null; // bounded fallback for complex worlds
             gaps.Add(new(bottom,65536));
-            if(gaps.Count>32768) return null; // bounded fallback for complex worlds
         }
         offsets[1024]=gaps.Count;
-        var parent=new int[gaps.Count];
         var open=new bool[gaps.Count];
-        for(int r=0;r<1024;r++)
-        for(int i=offsets[r];i<offsets[r+1];i++)
+        var parent=ArrayPool<int>.Shared.Rent(gaps.Count);
+        try
         {
-            parent[i]=i;
-            open[i]=r%32 is 0 or 31 || r/32 is 0 or 31 || gaps[i].Bottom==source.Floor || gaps[i].Top==65536;
+            for(int r=0;r<1024;r++)
+            for(int i=offsets[r];i<offsets[r+1];i++)
+            {
+                parent[i]=i;
+                open[i]=r%32 is 0 or 31 || r/32 is 0 or 31 || gaps[i].Bottom==source.Floor || gaps[i].Top==65536;
+            }
+            for(int z=0;z<32;z++) for(int x=0;x<32;x++)
+            {
+                int r=z*32+x;
+                if(x>0) Join(r,r-1);
+                if(z>0) Join(r,r-32);
+            }
+            for(int i=0;i<open.Length;i++) open[i]=open[Root(i)];
+            // Cached connectivity owns its arrays; scratch never escapes a build.
+            return new(source.Floor,offsets,gaps.ToArray(),open);
         }
-        for(int z=0;z<32;z++) for(int x=0;x<32;x++)
-        {
-            int r=z*32+x;
-            if(x>0) Join(r,r-1);
-            if(z>0) Join(r,r-32);
-        }
-        for(int i=0;i<open.Length;i++) open[i]=open[Root(i)];
-        return new(source.Floor,offsets,gaps.ToArray(),open);
+        finally { ArrayPool<int>.Shared.Return(parent); }
 
         int Root(int i)
         {

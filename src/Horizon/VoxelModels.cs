@@ -104,7 +104,9 @@ internal sealed class VoxelModels
         self.Collapse==other.Collapse || (other.OpaqueFaces&(1<<Opposite[side]))!=0;
     public bool CullsFace(int adjacent,int id,int side,bool solid)
     {
-        if (adjacent<=0) return adjacent==-1;
+        // Missing samples are not occluders. Exact measured edge blocks must
+        // keep their faces until the neighbouring occupancy is available.
+        if (adjacent<=0) return false;
         var other=Info(adjacent);
         var self=Info(id);
         if (self.CullMode==EnumFaceCullMode.NeverCull) return false;

@@ -6,6 +6,7 @@ param(
     [string]$GamePath=$env:VINTAGE_STORY,
     [string]$Save,
     [string]$CacheRoot,
+    [Nullable[int]]$Seed,
     [int[]]$FlightStart,
     [switch]$StreamingFlight,
     [ValidateRange(1,1000000)][int]$CameraAltitude,
@@ -23,6 +24,7 @@ param(
     [string]$ModPackage
 )
 $ErrorActionPreference='Stop'
+if ($null -ne $Seed -and $Route -ne 'Walk') { throw '-Seed applies only to a fresh Walk world.' }
 if($StreamingFlight -and ($Route -ne 'Flight' -or !$FlightStart)) { throw 'StreamingFlight requires Flight and an explicit dry FlightStart.' }
 if (($Route -eq 'Walk' -and ($Save -or $CacheRoot)) -or ($Route -ne 'Walk' -and !$Save)) {
     throw 'Walk creates a new survival world. Flight and Overview require -Save.'
@@ -36,10 +38,12 @@ $root=[IO.Path]::GetFullPath($OutputRoot)
 $directory=Join-Path $root ("$Route-" + [DateTime]::Now.ToString('yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0,8))
 foreach ($folder in 'Mods','ModConfig','Saves') { [void][IO.Directory]::CreateDirectory((Join-Path $directory $folder)) }
 $repository=(Get-Item -LiteralPath "$PSScriptRoot/..").FullName
-dotnet build "$repository/TerraVista.csproj" -c Release "-p:GamePath=$game" -v:q --nologo
-if ($LASTEXITCODE) { throw 'Mod build failed.' }
-Copy-Item -LiteralPath "$repository/artifacts/terravista_1.0.0-rc.1.zip" -Destination "$directory/Mods"
-if($ModPackage) { Copy-Item -LiteralPath $ModPackage -Destination "$directory/Mods/terravista_1.0.0-rc.1.zip" -Force }
+if(!$ModPackage) {
+    dotnet build "$repository/TerraVista.csproj" -c Release "-p:GamePath=$game" -v:q --nologo
+    if ($LASTEXITCODE) { throw 'Mod build failed.' }
+    $ModPackage="$repository/artifacts/terravista_1.0.0-rc.1.zip"
+}
+Copy-Item -LiteralPath $ModPackage -Destination "$directory/Mods/terravista_1.0.0-rc.1.zip"
 $settings=@{
     intSettings=@{viewDistance=$NativeDistance;vsyncMode=0;maxFPS=250;ssaoQuality=0;shadowMapQuality=$Shadows
         cloudRenderMode=0;fieldOfView=70;gameWindowMode=0;screenWidth=1920;screenHeight=1080}
@@ -71,6 +75,7 @@ if ($Route -eq 'Overview') {
     $results=(Get-ChildItem -LiteralPath "$directory/TerraVistaOverview" -Directory | Select-Object -First 1).FullName
 } else {
     $variables=@{TERRAVISTA_MOTION_OUTPUT=$directory;TERRAVISTA_MOTION_ROUTE=$Route;TERRAVISTA_TEST_SECONDS=$Seconds}
+    if ($null -ne $Seed) { $variables.TERRAVISTA_TEST_SEED=[string]$Seed }
     if($MaterialAudit) { $variables.TERRAVISTA_MATERIAL_AUDIT='1' }
     if($CaptureTransitions) { $variables.TERRAVISTA_CAPTURE_TRANSITIONS='1' }
     if($TaauCheck) { $variables.TERRAVISTA_TAAU_CHECK='1' }
@@ -79,6 +84,13 @@ if ($Route -eq 'Overview') {
     if ($FlightStart) { $variables.TERRAVISTA_FLIGHT_START=$FlightStart -join ',' }
     & "$PSScriptRoot/Invoke-Probe.ps1" -ProfilePath $directory -GameDir $game -RunnerPath $runner -World route `
         -RunDir $directory -Variables $variables -TimeoutMinutes $TimeoutMinutes
+    if ($null -ne $Seed) {
+        $seedRecord=Get-Content -LiteralPath "$directory/world-seed.txt" -Raw
+        if ($seedRecord -notmatch "(?:^| )generation_seed=$Seed(?: |$)" -or
+            $seedRecord -notmatch 'new_world=True explicit_seed=True') {
+            throw "The server did not confirm the requested fresh-world generation seed. See $directory/world-seed.txt"
+        }
+    }
     $results=$directory
 }
 $timings=Import-Csv -LiteralPath "$results/timings.csv"

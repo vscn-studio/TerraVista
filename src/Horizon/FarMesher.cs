@@ -5,7 +5,7 @@ namespace TerraVista;
 
 internal static class FarMesher
 {
-    internal readonly record struct Ray(FarSurface? Source,Cell Cell,Run[]? Direct,int Floor,int X,int Z,int Size)
+    internal readonly record struct Ray(FarSurface? Source,Cell Cell,Run[]? Direct,int Floor,int X,int Z,int Size,bool Exact=false)
     {
         public bool Known=>Source!=null || Direct!=null;
         public ReadOnlySpan<Run> Runs=>Source!=null ? Source.Runs(Cell) : Direct;
@@ -31,7 +31,7 @@ internal static class FarMesher
         if (size>1 && models!=null && profileStride==0)
             foreach (var run in column.Runs(cell))
                 if (models.Info(run.Material).Model) { size=1; sx=x; sz=z; break; }
-        return new(column,cell,null,floor,sx,sz,size);
+        return new(column,cell,null,floor,sx,sz,size,column.Data[0]>=4 && floor>=0 && profileStride<=1);
     }
 
     internal static int Occupant(Ray ray,int y,VoxelModels models)
@@ -64,7 +64,7 @@ internal static class FarMesher
             first=y; id=next;
         }
         if (id>0) runs.Add(new(first,volume.Top,id));
-        return new(null,new(column.Sample(x,z),0,0,0,runs.Count),runs.ToArray(),volume.Bottom,x,z,1);
+        return new(null,new(column.Sample(x,z),0,0,0,runs.Count),runs.ToArray(),volume.Bottom,x,z,1,true);
     }
 
     public static TileGeometry Build(SurfaceStore store,HorizonTile tile,int mapX,int mapZ,HorizonView view,VoxelModels? models,
@@ -104,6 +104,7 @@ internal static class FarMesher
         byte[]? mask=null;
         var sampleSteps=new byte[cols*cols];
         var heights=new ushort[cols*cols];
+        var drawable=new bool[cols*cols];
         int low=int.MaxValue,high=0,modelVertices=0;
         bool measured=false;
         int witnessY=0;
@@ -252,11 +253,14 @@ internal static class FarMesher
                         var other=At(ax,az);
                         int adjacentSize=other.Known?other.Size:unit;
                         int next=Math.Min(end,(u & -adjacentSize)+adjacentSize);
-                        if (other.Known)
+                        if (other.Known || ray.Exact)
                         {
                             float bottom=run.Bottom;
-                            if (other.Floor>=0) bottom=Math.Max(bottom,other.Floor);
-                            else if (other.Ground.Height>0)
+                            // Exact intervals bound real block faces. A missing
+                            // neighbour cannot hide them, and they never extend
+                            // below the captured band into an invented curtain.
+                            if (other.Known && other.Floor>=0 && !ray.Exact) bottom=Math.Max(bottom,other.Floor);
+                            else if (other.Known && other.Floor<0 && other.Ground.Height>0 && !ray.Exact)
                                 bottom=Math.Max(bottom,other.Ground.Height-(models?.Info(Math.Abs(other.Ground.Material)).LiquidInset??0));
                             foreach (var adjacent in other.Runs)
                             {
@@ -275,6 +279,7 @@ internal static class FarMesher
                             if(ray.Size==1 && next-u==1 && !VisibleAir(ax,az,(int)Math.Floor(bottom),(int)Math.Ceiling(height))) return;
                             SurfaceMesher.AddWall(mesh,side,plane,u,next,bottom,height,open?top:float.PositiveInfinity,
                                 run.Material,color,info.TopSoil,rectangles);
+                            drawable[(z>>5)*cols+(x>>5)]=true;
                             Bounds(bottom,height);
                         }
                     }
@@ -284,6 +289,9 @@ internal static class FarMesher
         // Only exactly coincident block faces with the same atlas material and
         // tint share a quad. A height change always ends the rectangle.
         MergeCaps(caps,nx,nx,nz,unit,0,0);
+        if (mask!=null)
+            for (int i=0;i<mask.Length;i++)
+                if (mask[i]==1 && !drawable[i]) mask[i]=0;
         var result=new TileGeometry(tile,mesh,low==int.MaxValue?0:low,high,mesh.IndicesCount/3+2*(rectangles?.Count??0),witness,witnessY,
             mask==null || !mask.AsSpan().Contains((byte)0),measured,mask,Lightweight:lightweight,SampleSteps:sampleSteps,ColumnHeights:heights);
         return rectangles!=null && result.SurfaceTriangles>0 ? result with { Packed=rectangles.Finish(result),SourceMesh=null } : result;
@@ -316,6 +324,8 @@ internal static class FarMesher
         }
         void Horizontal(int x,int z,int ex,int ez,float y,int id,int color,bool bottom,int light=0)
         {
+            for (int cz=z>>5;cz<=((ez-1)>>5);cz++)
+            for (int cx=x>>5;cx<=((ex-1)>>5);cx++) drawable[cz*cols+cx]=true;
             int start=mesh.VerticesCount,side=bottom?5:0,flags=0;
             if (light!=0)
             {
@@ -359,13 +369,14 @@ internal static class FarMesher
                     if (models.CullsFace(id,run.Material,side,false)) occupied|=1<<side;
                     var adjacent=models.Info(id);
                     if (enclosed && side<5 && (id<=0 || !VoxelModels.CoversFoliage(info,adjacent,side))) enclosed=false;
-                    if (id<0 || adjacent.Occludes || adjacent.Cutout) blockers|=1<<side;
+                    if (id>0 && (adjacent.Occludes || adjacent.Cutout)) blockers|=1<<side;
                 }
                 if (enclosed || occupied==63) continue;
                 int before=mesh.VerticesCount;
                 int shade=info.Cutout?VoxelModels.CanopyLight(run.Top-1-y,blockers):255;
                 models.Append(mesh,tile,run.Material,x,y,z,occupied,fineModels,shade,color,
                     blockers:info.Cutout?blockers:0,bounded:false,footprint:ray.Size);
+                if (mesh.VerticesCount>before) drawable[(z>>5)*cols+(x>>5)]=true;
                 if (info.Cutout) modelVertices+=mesh.VerticesCount-before;
                 Bounds(y-1,y+2);
             }

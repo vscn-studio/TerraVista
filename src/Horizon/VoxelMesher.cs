@@ -36,6 +36,8 @@ internal static class VoxelMesher
             count++;
             int before=mesh.VerticesCount;
             Append(col,vol,x*32,z*32);
+            if (quality?[z*cols+x]==1 && mesh.VerticesCount==before)
+                quality[z*cols+x]=0; // Pending models cannot own a drawable fallback.
             if (before==0 && mesh.VerticesCount>0) witnessColumn=key;
         }
         return count==0 ? null : new(tile,mesh,min==int.MaxValue?0:min,max,mesh.IndicesCount/3,witnessColumn,witness,count==cols*cols,true,quality,ColumnHeights:heights);
@@ -102,7 +104,7 @@ internal static class VoxelMesher
                     int adjacent=neighboursByFace[side];
                     var next=models.Info(adjacent);
                     if (enclosed && side<5 && (adjacent<=0 || !VoxelModels.CoversFoliage(info,next,side))) enclosed=false;
-                    if (adjacent==-1 || next.Occludes || next.Cutout) blockers|=1<<side;
+                    if (adjacent>0 && (next.Occludes || next.Cutout)) blockers|=1<<side;
                     if (side<5 && adjacent!=-1 && !next.Occludes && info.Collapse!=next.Collapse && modelVisible) detailed=true;
                 }
                 if (enclosed) return;

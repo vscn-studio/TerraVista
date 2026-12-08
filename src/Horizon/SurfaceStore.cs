@@ -377,7 +377,7 @@ internal sealed class SurfaceStore : IDisposable
         cmd.ExecuteNonQuery();
         oceans.Remove(pos);
         Survey.Observe(pos,Get(pos,true));
-        revisions[pos]=++Writes;
+        revisions[pos]=HasCoverage(pos) ? ++Writes : -(++Writes);
         return true;
     }
 
@@ -396,12 +396,15 @@ internal sealed class SurfaceStore : IDisposable
         Drop(pos);
         UpdateFar(pos,null);
         Survey.Observe(pos,oceans.GetValueOrDefault(pos));
-        revisions[pos]=++Writes;
+        revisions[pos]=HasCoverage(pos) ? ++Writes : -(++Writes);
         return true;
     }
 
     public int[]? SnapshotRevisions(HorizonTile tile)
     {
+        // Negative revisions are explicit source withdrawals. A positive
+        // revision with no drawable faces only means a remesh is incomplete
+        // (for example a native model is still baking), never confirmed air.
         int[]? snapshot = null;
         int span = tile.Size / 32;
         for (int z=0; z<span; z++)

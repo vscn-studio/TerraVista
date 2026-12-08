@@ -47,16 +47,23 @@ internal sealed class HorizonOwnership
     // changed. Preserve its usable cells until the replacements are ready.
     internal static bool CanReplace(byte[]? oldMask,int[]? oldVersions,byte[]? nextMask,int[]? nextVersions,bool hasFaces,bool allowCoarser=false)
     {
-        if (nextMask==null) return true;
-        for (int i=0;i<nextMask.Length;i++)
+        int count=nextMask?.Length??nextVersions?.Length??oldMask?.Length??oldVersions?.Length??0;
+        for (int i=0;i<count;i++)
         {
-            byte oldQuality=oldMask?[i]??2;
-            if (oldQuality==0 || nextMask[i]==2) continue;
-            if (nextMask[i]==1)
+            int oldVersion=oldVersions?[i]??0,nextVersion=nextVersions?[i]??0;
+            byte oldQuality=oldVersion<0 ? (byte)0 : oldMask?[i]??2;
+            byte nextQuality=nextVersion<0 ? (byte)0 : nextMask?[i]??2;
+            if (nextVersion<0)
             {
-                if (!hasFaces || oldQuality==2 && !allowCoarser || (nextVersions?[i]??0)<(oldVersions?[i]??0)) return false;
+                if (-nextVersion<Math.Abs(oldVersion) || oldQuality>0 && -nextVersion<=Math.Abs(oldVersion)) return false;
+                continue;
             }
-            else if ((nextVersions?[i]??0)<=(oldVersions?[i]??0)) return false;
+            // No faces from a newer observation can mean models are pending.
+            // Only an explicit withdrawal is allowed to erase old geometry.
+            if (nextQuality==0) { if (oldQuality>0 || oldVersion<0) return false; continue; }
+            if (nextVersion<Math.Abs(oldVersion) || oldVersion<0 && nextVersion==Math.Abs(oldVersion)) return false;
+            if (oldQuality==0 || nextQuality==2) continue;
+            if (!hasFaces || oldQuality==2 && !allowCoarser) return false;
         }
         return true;
     }
@@ -68,7 +75,11 @@ internal sealed class HorizonOwnership
         for (int z=0;z<span;z++) for (int x=0;x<span;x++)
         {
             int i=z*span+x,p=(z0+z)*parentSpan+x0+x;
-            if ((childMask?[i]??2)>0 && parentMask[p]==0 || (childVersions?[i]??0)>(parentVersions?[p]??0)) return false;
+            int childVersion=childVersions?[i]??0,parentVersion=parentVersions?[p]??0;
+            bool childCovered=childVersion>=0 && (childMask?[i]??2)>0;
+            if ((childCovered || childVersion<0) && parentMask[p]==0 && parentVersion>=0 ||
+                Math.Abs(childVersion)>Math.Abs(parentVersion) ||
+                childVersion<0 && parentVersion>=0 && -childVersion==parentVersion) return false;
         }
         return true;
     }
@@ -185,13 +196,15 @@ internal sealed class HorizonOwnership
             int i = z * Width + x;
             int local=(z-z0)*span+x-x0;
             if (wanted[i] == 0) continue;
-            int revision=versions?[local]??0;
+            int version=versions?[local]??0;
+            int revision=Math.Abs(version);
             byte available=mask?[local]??2; // 1 has ground but is waiting for native models.
-            bool covered=available!=0;
-            // A positive revision on a missing column withdraws a previously
-            // drawn survey. A stale parent must not fill that cell again.
+            bool covered=available!=0 && version>=0;
+            if (!covered && version>=0) continue;
+            // Only a source withdrawal can erase an older mesh. Missing models
+            // and partial remeshes retain the previous drawable coverage.
             if (covered ? revision<revisions[i] || revision==revisions[i] && available<=quality[i]
-                        : revision==0 || revision<=revisions[i]) continue;
+                        : revision==0 || revision<revisions[i] || revision==revisions[i] && quality[i]==byte.MaxValue) continue;
             if (Steps[i]!=0)
             {
                 int previousSize=Steps[i]*32;
@@ -199,7 +212,8 @@ internal sealed class HorizonOwnership
             }
             Steps[i] = covered ? (byte)tile.Step : (byte)0;
             revisions[i]=revision;
-            quality[i]=available;
+            // A withdrawal wins ties over any stale covered tile.
+            quality[i]=covered ? available : byte.MaxValue;
             if (covered) owned++;
         }
         if (owned>0) counts[tile]=owned;

@@ -56,6 +56,7 @@ internal static class HorizonChecks
         CheckCaptureAboveRain();
         CheckTallCapture();
         CheckHandoffOwnership();
+        BoundaryChecks.Run();
         CheckLiquidTop();
         CheckSurfaceCaps();
         CheckGrassFaces();
@@ -1518,8 +1519,9 @@ internal static class HorizonChecks
             for (int side=0;side<6;side++)
             {
                 int dx=x+(side==2?1:side==1?-1:0),dz=z+(side==4?1:side==3?-1:0),dy=y+(side==0?1:side==5?-1:0);
-                if ((uint)dx>=32 || (uint)dz>=32 || dy<0) continue; // Unknown neighbouring columns and capture floor.
-                if (dy>=32 || At(dx,dy,dz) is 0 or 3) expected.Add((x,y+64,z,side,id));
+                if (dy<0) continue; // The capture floor remains unknown below the measured band.
+                if ((uint)dx>=32 || (uint)dz>=32 || dy>=32 || At(dx,dy,dz) is 0 or 3)
+                    expected.Add((x,y+64,z,side,id));
             }
         }
         foreach (bool summaryOnly in new[]{false,true})
@@ -2192,11 +2194,11 @@ internal static class HorizonChecks
             !HorizonOwnership.InsideNativeRange(32,1024,32,128,512),"native sections below the far plane blanked the horizon");
         Require(!HorizonOwnership.CanReplace(null,null,[1],null,false) &&
             !HorizonOwnership.CanReplace(null,[5],[0],[5],false) &&
-            HorizonOwnership.CanReplace(null,[5],[0],[6],false) &&
+            HorizonOwnership.CanReplace(null,[5],[0],[-6],false) &&
             HorizonOwnership.CanReplace(null,[5],null,[6],false),"unready remesh, withdrawn survey, or confirmed air was misclassified");
         Require(!HorizonOwnership.CanReplace(null,[4,4],[2,0],[5,4],true) &&
             !HorizonOwnership.CanReplace(null,null,[2,1],null,true) &&
-            HorizonOwnership.CanReplace(null,[4,4],[2,0],[5,5],true) &&
+            HorizonOwnership.CanReplace(null,[4,4],[2,0],[5,-5],true) &&
             HorizonOwnership.CanReplace([1,0],null,[2,1],null,true),
             "a partially rebuilt tile erased an unchanged sibling or blocked newly available coverage");
     }
@@ -2228,7 +2230,7 @@ internal static class HorizonChecks
         owners.Select(view,ready,revisions);
         Require(Step(1,0)==2 && !owners.Owners.Contains(b),"matching revisions failed to return to requested LOD");
         ready[target]=[2,0,2,2];
-        revisions[target]=[0,8,0,0];
+        revisions[target]=[0,-8,0,0];
         owners.Select(view,ready,revisions);
         Require(Step(1,0)==0,"stale meshes restored a withdrawn water surface");
         revisions[b]=[9];
@@ -2493,8 +2495,9 @@ internal static class HorizonChecks
             solid.Volume=new(2,[new VoxelVolume.Section([1],[],0)]);
             edge.Put(new(3,3),solid);
             var lone=SurfaceMesher.Build(edge,new(96,96,32),2048,2048,null,models).Mesh;
-            Require(Enumerable.Range(0,lone.VerticesCount).All(i=>lone.Uv[i*2+1]==0),
-                "missing neighbour exposed a vertical wall through the entire volume");
+            Require(Enumerable.Range(0,lone.VerticesCount).Any(i=>lone.Uv[i*2+1]==2) &&
+                Enumerable.Range(0,lone.VerticesCount).All(i=>lone.xyz[3*i+1]>=64),
+                "unknown neighbour hid measured block sides or extended them below the capture");
             edge.Put(new(4,3),Flat(SurfaceSource.Saved,0));
             var airEdge=SurfaceMesher.Build(edge,new(96,96,32),2048,2048,null,models).Mesh;
             Require(Enumerable.Range(0,airEdge.VerticesCount).Any(i=>airEdge.Uv[i*2+1]==2),

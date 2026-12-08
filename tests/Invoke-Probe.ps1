@@ -22,6 +22,10 @@ $runnerConfig = Get-Content -LiteralPath ([IO.Path]::ChangeExtension($runnerPath
 $gameConfig = Get-Content -LiteralPath (Join-Path $gameDir 'Vintagestory.runtimeconfig.json') -Raw | ConvertFrom-Json
 $runtime = $runnerConfig.runtimeOptions
 $core = @($runtime.framework) + @($runtime.frameworks) | Where-Object name -eq 'Microsoft.NETCore.App' | Select-Object -First 1
+$gameCore = $gameConfig.runtimeOptions.frameworks | Where-Object name -eq 'Microsoft.NETCore.App' | Select-Object -First 1
+if (([version]$core.version).Major -ne ([version]$gameCore.version).Major) {
+    throw "The probe runner targets .NET $($core.version), but this game targets .NET $($gameCore.version). Supply a runner built for the game's runtime to keep GC and frame-time measurements comparable."
+}
 $gameConfig.runtimeOptions.tfm = $runtime.tfm
 foreach ($framework in $gameConfig.runtimeOptions.frameworks) { $framework.version = $core.version }
 $configPath = Join-Path $runDir 'desktop.runtimeconfig.json'
