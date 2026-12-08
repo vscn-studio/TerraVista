@@ -1,4 +1,6 @@
 using HarmonyLib;
+using System.Linq.Expressions;
+using System.Reflection;
 using OpenTK.Graphics.OpenGL;
 using Vintagestory.API.Client;
 using Vintagestory.Client.NoObf;
@@ -17,6 +19,7 @@ internal sealed class NativeSections : IDisposable
         AccessTools.FieldRefAccess<ClientWorldMap,Dictionary<long,ClientChunk>>("chunks");
     private static readonly AccessTools.FieldRef<ClientWorldMap,object> ChunksLock =
         AccessTools.FieldRefAccess<ClientWorldMap,object>("chunksLock");
+    private static readonly Func<ModelDataPoolLocation,int>? ReadLodLevel = CreateLodLevelReader();
     private readonly Dictionary<(int X,int Y,int Z),ClientChunk> uploaded=[];
     private readonly ClientMain game;
     private readonly int bands;
@@ -77,13 +80,24 @@ internal sealed class NativeSections : IDisposable
         bool visible=false;
         foreach (var p in parts)
         {
-            // Level 3 replaces level 2 at the far LOD threshold. Only hand
-            // off inside the near LOD, where all base and detail pools agree.
-            if (p.LodLevel==3) continue;
+            // Some engine versions expose the far-pool level on each location.
+            // Vintage Story 1.23 removed that field, so treat it as optional.
+            if (ReadLodLevel?.Invoke(p)==3) continue;
             if (p.Hide || !p.FrustumVisible || !p.CullVisible[ModelDataPoolLocation.VisibleBufIndex]) return false;
             visible=true;
         }
         return visible;
+    }
+
+    private static Func<ModelDataPoolLocation,int>? CreateLodLevelReader()
+    {
+        const BindingFlags flags=BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic;
+        var type=typeof(ModelDataPoolLocation);
+        var parameter=Expression.Parameter(type,"location");
+        Expression? value=type.GetField("LodLevel",flags) is {} field ? Expression.Field(parameter,field) :
+            type.GetProperty("LodLevel",flags) is {} property ? Expression.Property(parameter,property) : null;
+        return value==null ? null : Expression.Lambda<Func<ModelDataPoolLocation,int>>(
+            Expression.Convert(value,typeof(int)),parameter).Compile();
     }
 
     public void Update(double x,double y,double z,int native,float farPlane)
