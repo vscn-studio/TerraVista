@@ -464,6 +464,8 @@ internal static class HorizonChecks
             fullWorld.Resident.Contains(WorldSurvey.Tile(new(779,779))) && overview.SurveyAssistance &&
             overview.SurveyPages.Length==625 && fullWorld.RequestRadius>=edgeRadius,
             "full-world survey did not cover map corners in normal and overview views");
+        Require(fullWorldConfig.RenderRadius(16,16,1_000_000,1_000_000)==TerraVistaConfig.MaxRadius,
+            "full-world radius exceeded the supported coverage texture range on an oversized map");
         Require(new TerraVistaConfig { HorizonDistanceBlocks=256 }.RenderRadius(16,16,25000,25000)==256,
             "full-world radius changed while the option was disabled");
 

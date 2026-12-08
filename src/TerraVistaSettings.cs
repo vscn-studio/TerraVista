@@ -27,7 +27,7 @@ public sealed record TerraVistaConfig
         double dx=Math.Max(Math.Abs((double)x),Math.Abs((double)mapX-x));
         double dz=Math.Max(Math.Abs((double)z),Math.Abs((double)mapZ-z));
         int required=(int)Math.Ceiling(Math.Sqrt(dx*dx+dz*dz)/32)*32;
-        return Math.Max(HorizonDistanceBlocks,required);
+        return Math.Min(MaxRadius,Math.Max(HorizonDistanceBlocks,required));
     }
 }
 
