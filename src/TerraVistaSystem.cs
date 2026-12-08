@@ -60,6 +60,8 @@ public sealed class TerraVistaSystem : ModSystem
     private static void ApplyNativeFade(ShaderProgramBase __instance)
     {
         HorizonClouds.Bind(__instance);
+        if (__instance is ShaderProgramChunkliquid or ShaderProgramChunkliquiddepth && __instance.HasUniform("terraWaterRadius"))
+            __instance.Uniform("terraWaterRadius",HorizonRenderer.WaterRadius);
         float distance = HorizonRenderer.NativeFadeDistance;
         if (distance > 0 && __instance is ShaderProgramChunkopaque or ShaderProgramChunktopsoil or ShaderProgramChunkliquid)
             __instance.Uniform("viewDistance", distance);

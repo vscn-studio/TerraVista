@@ -174,7 +174,7 @@ public sealed class HorizonServer : ModSystem
             request.Columns.Sum(b=>System.Numerics.BitOperations.PopCount((uint)b))>WorldSurvey.FineBatch)) return;
         string uid=player.PlayerUID;
         int inFlight=surveyReads.GetValueOrDefault(uid);
-        if (inFlight>=4) return;
+        if (inFlight>=WorldSurvey.MaxInFlight) return;
         int radius=Math.Min(request.Radius,limit);
         int cx=request.X/32,cz=request.Z/32;
         var mask=new byte[WorldSurvey.Count/8];
@@ -300,7 +300,9 @@ public sealed class HorizonServer : ModSystem
     private void Tick(float dt)
     {
         long now=Environment.TickCount64;
-        preload?.Tick(now,pending.Count==0 ? concurrency-running.Count-(background!=null ? 1 : 0) : 0);
+        int preloadSlots=Math.Max(0,concurrency-running.Count-(background!=null ? 1 : 0));
+        if (pending.Count>0) preloadSlots=Math.Max(0,preloadSlots-1);
+        preload?.Tick(now,preloadSlots);
         while (encoded.TryDequeue(out var payload)) Send(payload);
         if (background is {} quiet) PollBackground(quiet,now);
         long start=System.Diagnostics.Stopwatch.GetTimestamp();
@@ -463,7 +465,7 @@ public sealed record HorizonServerConfig
     [ProtoMember(1, IsRequired = true)] public bool EnableWorldgenAssistance { get; set; } = true;
     [ProtoMember(2, IsRequired = true)] public bool GenerateMissingColumns { get; set; } = true;
     [ProtoMember(3)] public int MaxDistanceBlocks { get; set; } = TerraVistaConfig.MaxRadius;
-    [ProtoMember(4)] public int ConcurrentColumns { get; set; } = 2;
+    [ProtoMember(4)] public int ConcurrentColumns { get; set; } = 4;
 
     internal HorizonServerConfig Normalized() => this with
     {

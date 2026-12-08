@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.IO.Compression;
 using TerraVista;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
@@ -249,7 +250,7 @@ internal static class HorizonChecks
 
     private static void CheckCoverageBufferBounds()
     {
-        Require(HorizonOwnership.TryCoverageBufferLength(781,781,out int bytes) && bytes==781*781*4,
+        Require(HorizonOwnership.TryCoverageBufferLength(781,781,out int bytes) && bytes==781*781*4*sizeof(ushort),
             "valid full-map coverage dimensions were rejected");
         Require(!HorizonOwnership.TryCoverageBufferLength(int.MaxValue,int.MaxValue,out _) &&
             !HorizonOwnership.TryCoverageBufferLength(0,32,out _),"overflowing coverage texture dimensions were accepted");
@@ -800,6 +801,30 @@ internal static class HorizonChecks
         }
         var encoded=SurveyVoxels.Encode(columns,4);
         Require(bridge.SameAs(SurveyVoxels.Decode(encoded,4)[0]),"voxel cache round-trip changed occupancy");
+        var unmeasured=SurveyVoxels.FromProfiles(4,0,Enumerable.Range(0,WorldSurvey.Rays(4))
+            .Select(_=>new FarSurface.Run[]{new(0,32,1)}).ToArray(),measuredHeights:false);
+        var mixedQuality=new SurveyVoxels?[WorldSurvey.Count];
+        mixedQuality[0]=bridge; mixedQuality[1]=unmeasured;
+        var restoredQuality=SurveyVoxels.Decode(SurveyVoxels.Encode(mixedQuality,4),4);
+        Require(restoredQuality[0]!.MeasuredHeights && !restoredQuality[1]!.MeasuredHeights &&
+            !SurveyVoxels.DecodeColumn(SurveyVoxels.EncodeColumn(unmeasured),4).MeasuredHeights,
+            "mixed exact and sampled columns lost their shape accuracy in the cache");
+        using (var legacyBytes=new MemoryStream())
+        {
+            using (var compressed=new BrotliStream(legacyBytes,CompressionLevel.Fastest,true))
+            using (var writer=new BinaryWriter(compressed))
+            {
+                writer.Write((byte)2); writer.Write((byte)1); writer.Write((ushort)1); writer.Write((ushort)0);
+                writer.Write((ushort)0);
+                for (int i=0;i<WorldSurvey.Rays(1);i++)
+                {
+                    writer.Write((ushort)1); writer.Write((ushort)0); writer.Write((ushort)1); writer.Write(1);
+                }
+            }
+            var legacy=SurveyVoxels.Decode(legacyBytes.ToArray(),1);
+            Require(legacy[0] is {MeasuredHeights:false},
+                "legacy single-resolution caps were trusted as exact near-field geometry");
+        }
         bool malformed=false;
         try { SurveyVoxels.Decode(encoded,8); } catch (InvalidDataException) { malformed=true; }
         Require(malformed,"mismatched voxel resolution was accepted");
@@ -821,8 +846,19 @@ internal static class HorizonChecks
         {
             cold.Survey.Merge(Reply(onlyBroad,16));
             var provisional=SurveyMesher.Build(cold.Survey,new(0,0,64),2048,2048,models,false,1,1,nearby);
-            Require(provisional.ColumnCoverage![1]==1 && provisional.MaxY==68,
-                "the first measured survey lost its bridge or inflated its elevation while waiting for detail");
+            Require(provisional.ColumnCoverage![1]==0 && provisional.SurfaceTriangles==0,
+                "coarse survey voxels were rendered as large near-field blocks while finer shapes were pending");
+        }
+        using (var topsOnly=new SurfaceStore(null,voxelPriorities:priority))
+        {
+            var tops=new byte[WorldSurvey.PageSize(1)];
+            var checkedColumns=new byte[WorldSurvey.Count/8];
+            WorldSurvey.Write(tops,WorldSurvey.Index(new(1,0))*WorldSurvey.Rays(1),68,1);
+            WorldSurvey.Mark(checkedColumns,WorldSurvey.Index(new(1,0)));
+            topsOnly.Survey.Merge(new SurveyReply {X=0,Z=0,Step=1,Samples=tops,Checked=checkedColumns});
+            var capped=SurveyMesher.Build(topsOnly.Survey,new(0,0,64),2048,2048,models,false,1,1,nearby);
+            Require(capped.ColumnCoverage![1]==0 && capped.SurfaceTriangles==0,
+                "a one-block top cap at native resolution was mistaken for a measured near-field shape");
         }
         var fineGeometry=SurveyMesher.Build(store.Survey,tile,2048,2048,models,false,4,2);
         Require(Enumerable.Range(0,fineGeometry.Mesh.VerticesCount/4).Any(q=>

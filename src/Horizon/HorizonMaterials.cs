@@ -171,8 +171,10 @@ internal sealed class HorizonMaterials : IDisposable
         for (int i=0;i<16;i++) quarters[(i>>3)*2+((i&3)>>1)] += cells[i];
         var left=quarters[0]+quarters[2];
         var right=quarters[1]+quarters[3];
-        int whole=(left+right).Color(), k=SpriteIndex(sub);
+        var combined=left+right;
+        int whole=combined.Color(), k=SpriteIndex(sub);
         table[k+4]=whole; table[k+5]=left.Color(whole); table[k+6]=right.Color(whole); table[k+7]=1;
+        table[k+12]=whole; table[k+13]=combined.Opacity(width,height); table[k+15]=1;
         // A one-pixel-high strip fills every thumbnail row with its own texels.
         static int Bin(int index,int length,int bins)
         {

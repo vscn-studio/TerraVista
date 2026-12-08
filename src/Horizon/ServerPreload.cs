@@ -1,6 +1,7 @@
 using ProtoBuf;
 using Vintagestory.API.Common;
 using Vintagestory.API.Server;
+using Vintagestory.Server;
 
 namespace TerraVista;
 
@@ -12,6 +13,11 @@ internal sealed class ServerPreload(ICoreServerAPI api,HorizonServerConfig confi
     private readonly Dictionary<long,Pending> pending=[];
     private readonly HashSet<long> ready=[];
     private long next;
+    private Task<bool[]>? saveCheck;
+    private PreloadArea? checkedArea;
+    private long firstChecked;
+    private int checkCount;
+    private bool checkFailed;
 
     public void Register()
     {
@@ -96,38 +102,74 @@ internal sealed class ServerPreload(ICoreServerAPI api,HorizonServerConfig confi
     {
         if (area==null || !area.Active && pending.Count==0) return;
         var world=api.WorldManager;
-        bool emptyServer=api.World.AllOnlinePlayers.Length==0;
-        int slots=Math.Min(available,emptyServer ? config.ConcurrentColumns : 1);
-        // One requested column also queues neighbouring worldgen passes. On an
-        // empty server let the native workers drain those dependencies in parallel.
-        int queueLimit=emptyServer ? 96 : 2;
-        foreach (var (index,job) in pending)
+        int slots=Math.Min(available,config.ConcurrentColumns);
+        int queueLimit=api.World.AllOnlinePlayers.Length==0 ? 96 : Math.Max(4,config.ConcurrentColumns*8);
+        int layers=(world.MapSizeY+31)/32;
+        bool Loaded(ColumnPos p)
+        {
+            if (world.GetMapChunk(p.X,p.Z) is not {CurrentPass:>=EnumWorldGenPass.PreDone}) return false;
+            for (int y=0;y<layers;y++) if (world.GetChunk(p.X,y,p.Z)==null) return false;
+            return true;
+        }
+        foreach (var (index,job) in pending.ToArray())
         {
             var p=job.Pos;
-            if (world.GetMapChunk(p.X,p.Z) is {CurrentPass:>=EnumWorldGenPass.PreDone} &&
-                world.GetChunk(p.X,0,p.Z)!=null && world.GetChunk(p.X,(world.MapSizeY-1)/32,p.Z)!=null)
+            if (Loaded(p))
             {
                 pending.Remove(index); ready.Add(index);
             }
-            else if (area.Active && available>0 && now-job.Sent>=60000 && world.CurrentGeneratingChunkCount<=queueLimit)
+            else if (area.Active && available>0 && now-job.Sent>=60000 && world.CurrentGeneratingChunkCount<queueLimit)
             {
                 world.LoadChunkColumn(p.X,p.Z,false);
                 pending[index]=job with {Sent=now};
             }
         }
         while (ready.Remove(area.Completed)) area.Completed++;
+        // Saved columns use no worldgen slots. Bound both the save work and the
+        // server-thread bookkeeping, even when the entire map is already on disk.
+        if (area.Active && next<area.Total)
+        {
+            if (saveCheck is {IsCompleted:false}) return;
+            if (saveCheck?.IsFaulted==true)
+            {
+                api.Logger.Warning("TerraVista preload will verify columns through the world loader: {0}",
+                    saveCheck.Exception!.GetBaseException().Message);
+                checkFailed=true;
+                saveCheck=null;
+                checkedArea=null;
+                firstChecked=0;
+                checkCount=0;
+            }
+            if (!checkFailed && (checkedArea!=area || next>=firstChecked+checkCount))
+            {
+                var region=area;
+                long first=next;
+                int count=(int)Math.Min(128,area.Total-next);
+                string path=((ServerMain)api.World).GetSaveFilepath();
+                checkedArea=region; firstChecked=first; checkCount=count;
+                saveCheck=Task.Run(()=>PreloadSaveReader.Check(path,region,first,count,layers));
+                return;
+            }
+            long until=checkFailed ? Math.Min(area.Total,next+128) : firstChecked+checkCount;
+            var saved=saveCheck?.Result;
+            while (next<until && next-area.Completed<128)
+            {
+                var p=area.Column(next);
+                if (saved?[(int)(next-firstChecked)]==true || Loaded(p))
+                {
+                    ready.Add(next++);
+                    while (ready.Remove(area.Completed)) area.Completed++;
+                    continue;
+                }
+                if (pending.Count>=slots || world.CurrentGeneratingChunkCount>=queueLimit) break;
+                pending.Add(next++,new(p,now));
+                world.LoadChunkColumn(p.X,p.Z,false);
+            }
+        }
         if (area.Active && area.Completed==area.Total)
         {
-            area.Active=false; Save();
+            area.Active=false; saveCheck=null; checkedArea=null; firstChecked=0; checkCount=0; Save();
             api.Logger.Notification("TerraVista preload complete: {0} columns.",area.Total);
-        }
-        if (!area.Active || available<=0) return;
-        if (world.CurrentGeneratingChunkCount>queueLimit) return;
-        while (pending.Count<slots && next<area.Total && next-area.Completed<config.ConcurrentColumns*2)
-        {
-            var p=area.Column(next);
-            pending.Add(next++,new(p,now));
-            world.LoadChunkColumn(p.X,p.Z,false);
         }
     }
 }

@@ -62,6 +62,7 @@ in float heretemp;
 #undef frostAlpha
 #undef heretemp
 #include terravistaclimate.ash
+#include terravistalight.ash
 vec4 sprite(int page,vec2 uv,vec2 dx,vec2 dy) {
     switch(page) {
         case 0: return textureGrad(atlas0,uv,dx,dy);
@@ -286,9 +287,21 @@ vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shad
     int flags=int(info.w);
     if ((flags&32)!=0) {
         isWater=true;
-        vec2 border=1.0/(vec2(textureSize(atlas0,0))*size);
+        float waterFootprint=spriteFootprint(dx,dy);
+        vec2 flow=texelFetch(materialTable,ivec2((index&240)+14,at.y),0).xy;
+        if (normal.y<0.5) flow=vec2(0,-min(0.65,length(flow)));
         float detail=1.0-smoothstep(1.0,3.0,max(length(dx),length(dy)));
         vec3 pos=relativePos+foamOrigin;
+        vec4 tex=vec4(0.0);
+        float waterSourceWidth=max(size.x*textureSize(atlas0,0).x,size.y*textureSize(atlas0,0).y);
+        bool useMean=textureRange.x>=0.0 && sub>0 && requestedWidth(waterFootprint,waterSourceWidth)<=1.0;
+        if (useMean) {
+            vec4 mean=texelFetch(materialTable,spriteAddress(sub)+ivec2(3,0),0);
+            useMean=mean.w>0.5;
+            tex=vec4(unpackColor(mean.x),mean.y);
+        }
+        if (!useMean) {
+        vec2 border=1.0/(vec2(textureSize(atlas0,0))*size);
         // A grazing ray intersects the wave before it reaches the mean plane.
         // Offset UVs on the greedy surface without opening gaps at its edges.
         vec2 waveUv=worldUV;
@@ -296,20 +309,18 @@ vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shad
             float height=gnoise(vec3((relativePos.xz+playerpos.xz)/3.0,waterPhase.z/8.0+waterWind.x/4.0))*waterWind.y*0.2;
             waveUv+=clamp(relativePos.xz/max(1.0,abs(relativePos.y)),vec2(-8.0),vec2(8.0))*height*detail;
         }
-        vec2 flow=texelFetch(materialTable,ivec2((index&240)+14,at.y),0).xy;
-        if (normal.y<0.5) flow=vec2(0,-min(0.65,length(flow)));
         vec2 uv=clamp(fract(waveUv+flow*waterPhase.y),border,1.0-border);
         float weight=smoothstep(0.0,1.0,abs(mod(waterPhase.x+length(relativePos.xz+playerpos.xz)/3.0,2.0)-1.0));
         // Keep the grazing footprint inside this sprite's padded mip levels.
         float stretch=min(1.0,0.5/max(0.0001,max(length(dx),length(dy))));
         vec2 gx=dx*size*stretch,gy=dy*size*stretch;
-        vec4 tex=sprite(page,rect.xy+uv*size,gx,gy);
-        float waterFootprint=spriteFootprint(dx,dy);
+        tex=sprite(page,rect.xy+uv*size,gx,gy);
         tex.rgb=regionColor(sub,0,page,rect.xy,size,uv,waterFootprint,tex.rgb);
         if (flow==vec2(0.0)) {
             vec4 reverse=sprite(page,rect.xy+(1.0-uv)*size,-gx,-gy);
             reverse.rgb=regionColor(sub,0,page,rect.xy,size,1.0-uv,waterFootprint,reverse.rgb);
             tex=mix(reverse,tex,weight);
+        }
         }
         vec4 tint=getColorMapped(colorAtlas,vec4(1.0));
         vec3 eye=normalize(relativePos-vec3(0,3.5,0));
@@ -436,6 +447,8 @@ void main() {
     // The short-range native projection can quantize a far cave floor,
     // ceiling and ground to the same depth. Compare their actual distances.
     float eyeDepth=-eyePos.z;
+    float invZ=1.0/max(0.01,eyeDepth);
+    vec2 depthGradient=vec2(dFdx(invZ),dFdy(invZ));
     if (depthPass==1 && eyeDepth<256.0 && underwater>=0.7) discard;
     if (depthPass!=1 && eyeDepth>=256.0 &&
         eyeDepth>texelFetch(horizonDepth,ivec2(gl_FragCoord.xy),0).r+max(0.001,eyeDepth*0.000001)) discard;
@@ -443,21 +456,23 @@ void main() {
     if (any(lessThan(owner,worldBounds.xy)) || any(greaterThanEqual(owner,worldBounds.zw))) discard;
     ivec2 cell=ivec2(floor((owner+coverageCamera)/32.0));
     if (any(lessThan(cell,ivec2(0))) || any(greaterThanEqual(cell,textureSize(coverageMap,0)))) discard;
-    if (int(round(texelFetch(coverageMap,cell,0).r*255.0))!=lodStep) discard;
+    int ownerCode=int(round(texelFetch(coverageMap,cell,0).r*65535.0))&7;
+    if (ownerCode==0 || (1<<(ownerCode-1))!=lodStep) discard;
     bool waterTop=!model && (modelFlags&(1<<17))!=0 && faceNormal.y>0.5 && underwater<0.7;
     // Opaque chunk pools may be ready while the water pool is still missing.
     // Only the actual liquid prepass may take ownership of these pixels.
     if (!waterTop && nativeOwns(owner,model ? modelOwnerY : localPos.y-faceNormal.y*0.003,model)) discard;
-    if (waterTop) {
-        vec2 pixel=gl_FragCoord.xy/frameSize;
-        ivec2 size=textureSize(liquidDepth,0), p=ivec2(floor(pixel*size-0.5));
-        float depth=max(max(texelFetch(liquidDepth,clamp(p,ivec2(0),size-1),0).r,
-                            texelFetch(liquidDepth,clamp(p+ivec2(1,0),ivec2(0),size-1),0).r),
-                        max(texelFetch(liquidDepth,clamp(p+ivec2(0,1),ivec2(0),size-1),0).r,
-                            texelFetch(liquidDepth,clamp(p+1,ivec2(0),size-1),0).r));
-        float z=depthProjection.y/(depth*2.0-1.0+depthProjection.x);
-        float heightError=abs(z/max(0.01,-eyePos.z)-1.0)*abs(relativePos.y);
-        if (depth<1.0 && heightError<0.6 && abs(-eyePos.z-z)<max(1.0,0.08*z)) discard;
+    bool nativeWaterRange=length(relativePos.xz)<2.0*nativeRadius+64.0;
+    if (waterTop && nativeWaterRange) {
+        vec2 scale=frameSize/vec2(textureSize(liquidDepth,0));
+        ivec2 p=ivec2(gl_FragCoord.xy/scale);
+        float depth=texelFetch(liquidDepth,p,0).r;
+        float nativeZ=depthProjection.y/(depth*2.0-1.0+depthProjection.x);
+        // Compare both surfaces on the ray through the native depth texel.
+        // At a grazing angle the next quarter-resolution texel can be on shore.
+        vec2 offset=(vec2(p)+0.5)*scale-gl_FragCoord.xy;
+        float ratio=nativeZ*(invZ+dot(depthGradient,offset));
+        if (depth<1.0 && abs(ratio-1.0)<0.10 && abs((ratio-1.0)*relativePos.y)<0.6) discard;
     }
     float d = length(relativePos.xz);
     float edge=overview!=0 ? max(abs(relativePos.x),abs(relativePos.z)) : d;
@@ -509,6 +524,13 @@ void main() {
     float nativeFog=clamp(fogMin+max(min(0.04,weather),weather-proximity),0.0,1.0);
     setFaceClimate(model);
     float shadow=getBrightnessFromShadowMap();
+#if SHADOWQUALITY > 0
+    float cascades=shadowCoordsFar.w;
+#if SHADOWQUALITY > 1
+    cascades+=shadowCoordsNear.w;
+#endif
+    shadow=min(shadow,terrainVisibility(relativePos.xz,localPos.y,sun,cascades));
+#endif
     if (model) {
         if (knownSprite) {
             vec2 extent=modelRect.zw-modelRect.xy;
@@ -524,6 +546,12 @@ void main() {
     float light=modelLight;
     vec3 lit=isWater ? surface : surface*ambientLight*(sunlight*lightContrast*min(light,shadow)*terrainLight.y);
     vec3 color=isWater ? lit : mix(lit,fogColor.rgb,nativeFog);
+    if (depthPass==2 && underwater<0.7 && nativeWaterRange) {
+        float liquid=max(texture(liquidDepth,gl_FragCoord.xy/frameSize).r,
+            texture(liquidDepth,(gl_FragCoord.xy+vec2(0,3))/frameSize).r);
+        float nativeZ=depthProjection.y/(liquid*2.0-1.0+depthProjection.x);
+        if (liquid<1.0) color=mix(color,murkColor*0.4,clamp((eyeDepth-nativeZ)*350.0/zFar,0.0,1.0));
+    }
     float extra=distanceToEye-max(nativeRadius,250.0);
     if (overview==0 && underwater<0.7 && extra>0.0 && skySize.x>0.0) {
         vec2 tableSize=vec2(textureSize(materialTable,0));
@@ -537,7 +565,8 @@ void main() {
     }
     if (depthPass==3) {
         if (opacity<=0.001) discard;
-        OIT(vec4(color,opacity),0.0);
+        float clipDepth=(gl_FragCoord.z*2.0-1.0)/gl_FragCoord.w;
+        OIT(vec4(color,opacity),0.0,horizonBlendDepth(clipDepth));
     } else {
         OITreveal=vec4(color,1.0);
         outReveal=vec4(0.0,0.0,0.0,1.0);

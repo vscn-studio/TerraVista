@@ -21,6 +21,7 @@ internal static class VoxelMesher
         var faces=new Face[6*1024];
         int min=int.MaxValue,max=0,witness=0,count=0;
         byte[]? quality=null;
+        var heights=new ushort[cols*cols];
         var witnessColumn=ColumnPos.At(tile.X,tile.Z);
         for (int z=0;z<cols;z++)
         for (int x=0;x<cols;x++)
@@ -28,12 +29,13 @@ internal static class VoxelMesher
             var key=new ColumnPos((tile.X>>5)+x,(tile.Z>>5)+z);
             if (!key.InWorld(mapX,mapZ) || store.Get(key) is not { Volume:{} vol } col) continue;
             volumetric[z*cols+x]=true;
+            heights[z*cols+x]=(ushort)col.Sample(16,16).Height;
             count++;
             int before=mesh.VerticesCount;
             Append(col,vol,x*32,z*32);
             if (before==0 && mesh.VerticesCount>0) witnessColumn=key;
         }
-        return count==0 ? null : new(tile,mesh,min==int.MaxValue?0:min,max,mesh.IndicesCount/3,witnessColumn,witness,count==cols*cols,true,quality);
+        return count==0 ? null : new(tile,mesh,min==int.MaxValue?0:min,max,mesh.IndicesCount/3,witnessColumn,witness,count==cols*cols,true,quality,ColumnHeights:heights);
 
         void Append(SurfaceColumn col,VoxelVolume vol,int ox,int oz)
         {

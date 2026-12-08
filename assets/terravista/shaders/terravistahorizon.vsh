@@ -119,8 +119,11 @@ void main() {
     vec4 truePos=vec4(relativePos,1.0);
     vec4 drawnPos=model && (attributes&15)!=0 ? applyVertexWarping((attributes&127)<<25,truePos) : truePos;
     if (!model && (flags&(1<<17))!=0 && side%6!=5) {
-        // Give shared shoreline vertices one wave phase across LOD levels.
-        float weight=1.0-smoothstep(nativeRadius,nativeRadius+128.0,length(relativePos.xz));
+        // Fade the far-water displacement through the native/LOD overlap. The
+        // native liquid pass owns this band and has per-vertex oceanity data.
+        float distanceToCamera=length(relativePos.xz);
+        float waterReach=2.0*nativeRadius+64.0;
+        float weight=1.0-smoothstep(0.75*waterReach,waterReach,distanceToCamera);
         if (weight>0.0) drawnPos.y=mix(drawnPos.y,applyLiquidWarping(true,truePos,5.0).y,weight);
     }
     vec4 shadowPos=drawnPos;
@@ -168,16 +171,15 @@ void main() {
         rise*=rise;
         vec3 slopeNormal=normalize(vec3(rise.x-rise.y,1.0,rise.z-rise.w));
         float relief=clamp(0.95+0.55*(dot(slopeNormal,sun)-sun.y),0.55,1.05);
-#if SHADOWQUALITY > 0
-        vec4 towards=max(vec4(-sun.x,sun.x,-sun.z,sun.z),vec4(0.0));
-        float blocked=smoothstep(-0.06,0.08,dot(rise,towards)-sun.y);
-        relief*=1.0-0.32*blocked*smoothstep(0.0,0.15,sun.y);
-#endif
         modelLight=mix(modelLight,relief,smoothstep(nativeRadius,nativeRadius+256.0,length(relativePos.xz)));
     }
     calcShadowMapCoords(view,shadowPos);
 #if SHADOWQUALITY > 0
+    shadowCoordsFar.w*=smoothstep(0.0,0.03,shadowCoordsFar.z);
     blockBrightness=0.0;
+#endif
+#if SHADOWQUALITY > 1
+    shadowCoordsNear.w*=smoothstep(0.0,0.03,shadowCoordsNear.z);
 #endif
     bool texturedModel=model && ((flags>>12)&7)!=7;
     albedo=texturedModel ? vec3(color.r) : color.rgb;

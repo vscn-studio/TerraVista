@@ -24,6 +24,7 @@ internal static class SurveyMesher
         int span=tile.Size/32;
         var mask = new byte[span*span];
         var sampleSteps = new byte[mask.Length];
+        var heights = new ushort[mask.Length];
         int width = Math.Clamp(mapX - tile.X, 0, tile.Size), depth = Math.Clamp(mapZ - tile.Z, 0, tile.Size);
         int low = int.MaxValue, high = 0, witnessY = 0;
         var witness = ColumnPos.At(tile.X, tile.Z);
@@ -70,16 +71,20 @@ internal static class SurveyMesher
                         rays[r] = visible ? [new(Math.Max(0, top.Height - 1), top.Height, top.Block)] : [];
                         any |= visible;
                     }
-                    if (any) source = SurveyVoxels.FromProfiles(s, -1, rays);
+                    if (any) source = SurveyVoxels.FromProfiles(s, -1, rays,measuredHeights:false);
                     break;
                 }
             }
-            if (view is { ProjectionScale: > 0 } && (source==null || source.Step>1 &&
-                view.ProjectedPixels(source.Step,view.SurfaceDistance(p.X*32,p.Z*32,32,source.MinY,source.MaxY))>VoxelPixels))
+            bool needsFinerShape=source==null || view is {ProjectionScale:>0} &&
+                (source.Step>1 || !source.MeasuredHeights) &&
+                view.ProjectedPixels(source.Step,view.SurfaceDistance(p.X*32,p.Z*32,32,source.MinY,source.MaxY))>VoxelPixels;
+            if (needsFinerShape && view is { ProjectionScale: > 0 })
             {
-                // Older local caches can already have an exact shape even
-                // before the server supplies the corresponding voxel batch.
-                source=survey.ReadMeasured(p) ?? (view.SurveyAssistance && source is {MeasuredHeights:false} ? null : source);
+                // Prefer local, complete block profiles. A coarse volume sample
+                // or an unmeasured surface cap must not become a large visible
+                // voxel while the finer server reply is pending.
+                source=survey.ReadMeasured(p) ??
+                    (source is {MeasuredHeights:false} || view.SurveyAssistance && source is {Step:>1} ? null : source);
             }
             if (source != null && source.Floor >= 0)
             {
@@ -209,6 +214,8 @@ internal static class SurveyMesher
                 int index=(cz/32)*span+cx/32;
                 mask[index]=1;
                 sampleSteps[index]=(byte)column.Step;
+                var center=column.Ray((16/column.Step)*(32/column.Step)+16/column.Step);
+                if (!center.IsEmpty) heights[index]=(ushort)center[^1].Top;
             }
             Emit(faces,true);
         }
@@ -216,7 +223,7 @@ internal static class SurveyMesher
 
         var result = new TileGeometry(tile, mesh, low == int.MaxValue ? 0 : low, high,
             mesh.IndicesCount / 3 + 2 * (rectangles?.Count ?? 0), witness, witnessY, false,
-            ColumnCoverage: mask, Lightweight: true, Survey: true, SampleSteps: sampleSteps);
+            ColumnCoverage: mask, Lightweight: true, Survey: true, SampleSteps: sampleSteps,ColumnHeights:heights);
         return rectangles == null ? result : result with
         {
             Packed = result.SurfaceTriangles > 0 ? rectangles.Finish(result) : null,

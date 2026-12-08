@@ -41,7 +41,7 @@ internal sealed class HorizonRenderer : IRenderer
     private long ReservedBytes=>batch?.ReservedBytes??tileBytes;
     internal static float CloudNear, CloudFar, CloudReach;
     private readonly VoxelModels models;
-    private readonly HorizonCoverage coverage=new();
+    private readonly HorizonCoverage coverage;
     private readonly HorizonDepth depth=new();
     private readonly HorizonOwnership ownership = new();
     private readonly NativeSections nativeSections;
@@ -50,6 +50,7 @@ internal sealed class HorizonRenderer : IRenderer
     public void SetTextureSettings(TextureOptimizationSettings settings) => materials.SetTextureSettings(settings);
     public int ProjectionScale { get; private set; }
     internal static float NativeFadeDistance { get; private set; }
+    internal static float WaterRadius { get; private set; }
     private int drawn, beyond, farthest;
     private ColumnPos? witness;
     private int witnessY;
@@ -57,6 +58,7 @@ internal sealed class HorizonRenderer : IRenderer
     public HorizonRenderer(ICoreClientAPI api, SurfaceStream stream, int distance,VoxelModels models,TextureOptimizationSettings textures)
     {
         this.api = api; this.stream = stream; Distance = distance; this.models=models;
+        coverage=new(api.World.BlockAccessor.MapSizeY);
         api.Event.ReloadShader += LoadShader;
         LoadShader();
         materials = new HorizonMaterials(api,textures);
@@ -106,9 +108,10 @@ internal sealed class HorizonRenderer : IRenderer
     private void PrepareProjection()
     {
         NativeFadeDistance = 0;
+        WaterRadius = 0;
         CloudReach=0;
         if (disposed || !compiled || api.World.Player?.Entity?.Pos.Dimension != 0 || stream.View == null) return;
-        if (drawList.Count > 0 && Distance > Native) NativeFadeDistance = Native * 2f + 64;
+        if (drawList.Count > 0 && Distance > Native) { NativeFadeDistance = Native * 2f + 64; WaterRadius=NativeFadeDistance; }
     }
 
     public void OnRenderFrame(float dt, EnumRenderStage stage)
@@ -230,6 +233,7 @@ internal sealed class HorizonRenderer : IRenderer
             coverageChanged = true;
             changedRegions.Add(HorizonOwnership.Region(t));
             ready[t] = g.ColumnCoverage;
+            coverage.SetHeights(t,g.ColumnHeights);
             if (g.Revisions!=null) versions[t]=g.Revisions; else versions.Remove(t);
             if (Stopwatch.GetElapsedTime(start).TotalMilliseconds >= budgetMs) break;
         }
@@ -356,7 +360,7 @@ internal sealed class HorizonRenderer : IRenderer
         shader.Uniform("fogDensity", view.Overview ? 0f : api.Ambient.BlendedFogDensity);
         shader.Uniform("fogLayer", view.Overview ? 0f : r.ShaderUniforms.FlagFogDensity, r.ShaderUniforms.FlatFogStartYPos - (float)camera.Y);
         shader.Uniform("ambientLight",api.Ambient.BlendedAmbientColor[0],api.Ambient.BlendedAmbientColor[1],api.Ambient.BlendedAmbientColor[2]);
-        shader.Uniform("outdoorLight",models.OpenSky/255f);
+        shader.Uniform("outdoorLight",models.Sunlight(Math.Clamp(api.World.SunBrightness,0,31))/255f);
         shader.Uniform("sun", r.ShaderUniforms.LightPosition3D);
         float shadow=r.ShaderUniforms.DropShadowIntensity;
         shader.Uniform("terrainLight",api.Settings.Int["shadowMapQuality"]>0 ? 0.34f+(1-shadow)/8 : 0.45f,
@@ -385,6 +389,7 @@ internal sealed class HorizonRenderer : IRenderer
         shader.Uniform("frameSize",(float)primary.Width,(float)primary.Height);
         shader.Uniform("nativeRadius",(float)Native);
         shader.Uniform("coverageCamera",(float)(camera.X-ownership.X),(float)(camera.Z-ownership.Z));
+        shader.Uniform("terrainHeightScale",(float)coverage.HeightScale);
         if (batch!=null)
             shader.Uniform("cameraOffset",(float)(camera.X-Math.Floor(camera.X)),(float)camera.Y,(float)(camera.Z-Math.Floor(camera.Z)));
     }
@@ -429,6 +434,7 @@ internal sealed class HorizonRenderer : IRenderer
         void Release(HorizonTile t)
         {
             ready.Remove(t);
+            coverage.SetHeights(t,null);
             versions.Remove(t);
             if (!uploaded.Remove(t,out var g)) return;
             spaceFreed=true;
@@ -498,6 +504,7 @@ internal sealed class HorizonRenderer : IRenderer
         if (disposed) return;
         disposed = true; api.Event.ReloadShader -= LoadShader; CloudReach=0;
         NativeFadeDistance = 0;
+        WaterRadius = 0;
         api.Event.UnregisterRenderer(projectionPass, EnumRenderStage.Before);
         api.Event.UnregisterRenderer(skyPass, EnumRenderStage.Opaque);
         api.Event.UnregisterRenderer(this, EnumRenderStage.Opaque);

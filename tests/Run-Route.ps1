@@ -32,7 +32,7 @@ if ($LASTEXITCODE) { throw 'Mod build failed.' }
 Copy-Item -LiteralPath "$repository/artifacts/terravista_1.0.0-rc.1.zip" -Destination "$directory/Mods"
 $settings=@{
     intSettings=@{viewDistance=128;vsyncMode=0;maxFPS=250;ssaoQuality=0;shadowMapQuality=$Shadows
-        cloudRenderMode=1;fieldOfView=70;gameWindowMode=0;screenWidth=1920;screenHeight=1080}
+        cloudRenderMode=0;fieldOfView=70;gameWindowMode=0;screenWidth=1920;screenHeight=1080}
     boolSettings=@{allowSSBOs=$true;wavyWater=$true;wavingStuff=$true}
     floatSettings=@{ssaa=1.0}
 }

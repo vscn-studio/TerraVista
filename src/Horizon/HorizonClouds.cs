@@ -14,6 +14,19 @@ internal static class HorizonClouds
 
     private static void AdaptShader(ShaderProgram program,EnumShaderType shaderType)
     {
+        if (program.PassName is "chunkliquid" or "chunkliquiddepth" && shaderType==EnumShaderType.VertexShader &&
+            program.VertexShader is {} liquid)
+        {
+            const string camera="vec4 cameraPos = modelViewMatrix * worldPos;";
+            if (liquid.Code.Contains(camera,StringComparison.Ordinal))
+                liquid.Code=liquid.Code.Replace("uniform vec3 origin;","uniform float terraWaterRadius;\nuniform vec3 origin;")
+                    .Replace(camera,"""
+                        if (terraWaterRadius>0.0) {
+                            float edge=smoothstep(0.75*terraWaterRadius,terraWaterRadius,length(worldPos.xz));
+                            worldPos.y=mix(worldPos.y,xyz.y+origin.y,edge);
+                        }
+                        """+"\n"+camera);
+        }
         const string uniforms="uniform vec3 terraCloudPlanes;\n";
         if (program.PassName=="clouds" && shaderType==EnumShaderType.VertexShader && program.VertexShader is {} vertex)
         {

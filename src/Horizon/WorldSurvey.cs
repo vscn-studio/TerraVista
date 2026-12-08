@@ -39,6 +39,7 @@ internal static class WorldSurvey
 {
     public const int Size=1024, Columns=Size/32, Count=Columns*Columns, ColumnBytes=4*6, Bytes=Count*ColumnBytes;
     internal const int MinStep=1, MeshSize=256, FineBatch=16;
+    internal const int MaxInFlight=4;
     // At the transition a parent spans at most four framebuffer pixels.
     // Near the camera even the two-block level is too large and stays native.
     internal const double VoxelPixels=4;

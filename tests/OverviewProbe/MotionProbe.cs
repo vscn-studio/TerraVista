@@ -1,8 +1,10 @@
 using System.Diagnostics;
 using System.Reflection;
+using Microsoft.Data.Sqlite;
 using OpenTK.Graphics.OpenGL;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
+using Vintagestory.API.Config;
 using Vintagestory.API.MathTools;
 using Vintagestory.Client;
 using Vintagestory.Client.NoObf;
@@ -18,7 +20,7 @@ public sealed class MotionProbe : ModSystem
     private readonly Stopwatch clock=new();
     private readonly FrameTimings timings=new();
     private long lastFrame;
-    private int frame,seconds,groundFrames,oldFov;
+    private int frame,seconds,groundFrames,oldFov,oldCloudRenderMode;
     private double start,nextCheck,nextTelemetry,distance,x,z,checkedX,checkedZ;
     private double lastProgress,nextTurn,jumpAt=double.NegativeInfinity,jumpY,longestStall;
     private bool jumpDown,awaitTakeoff;
@@ -43,10 +45,17 @@ public sealed class MotionProbe : ModSystem
     private readonly HashSet<(int,int)> lostInHold=new();
     private readonly Dictionary<(int X,int Z),(int Tile,int Profile)> targets=new();
     private readonly Dictionary<(int,int),double> refined=new();
+    private readonly List<(int X,int Z)> cachedColumns=[];
+    private readonly Dictionary<(int X,int Z),double> wideTargets=[];
+    private readonly Dictionary<(int X,int Z),double> wideReady=[];
+    private float narrowX,narrowY;
+    private double widenedAt;
+    private bool pickedWide;
     private Vec3d? flightStart;
     private double zoomAt=-1,stoppedAt,projectionLatency=-1,readyAt,launchToProbe;
     private int width,height;
     private string? finalReport;
+    private bool zoomImageSaved,wideImageSaved;
     private const BindingFlags Members=BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic;
     private static object? Field(object? o,string name)=>o?.GetType().GetField(name,Members)?.GetValue(o);
 
@@ -61,25 +70,41 @@ public sealed class MotionProbe : ModSystem
         seconds=int.Parse(Environment.GetEnvironmentVariable("TERRAVISTA_TEST_SECONDS")??"60");
         telemetry.EnsureCapacity(Math.Min(32768,seconds*(flight?12:250)));
         oldFov=api.Settings.Int["fieldOfView"];
+        oldCloudRenderMode=api.Settings.Int["cloudRenderMode"];
         var pos=Environment.GetEnvironmentVariable("TERRAVISTA_FLIGHT_START")?.Split(',');
         if (pos?.Length==3) flightStart=new(int.Parse(pos[0]),int.Parse(pos[1]),int.Parse(pos[2]));
         Register(EnumRenderStage.Before,-0.1,"movement",Update);
         Register(EnumRenderStage.Opaque,0.39,"terrain",Observe);
         api.Event.RegisterRenderer(new DummyRenderer { RenderOrder=2.02,RenderRange=100000,action=_=>
         {
+            if (flight && started && zoomAt>=0 && phase=="zoom-hold" && !zoomImageSaved)
+            {
+                SaveFrame("flight-zoom.png");
+                zoomImageSaved=true;
+            }
+            if (flight && started && phase=="fly-wide" && !wideImageSaved && clock.Elapsed.TotalSeconds-start>17)
+            {
+                SaveFrame("flight-wide.png");
+                wideImageSaved=true;
+            }
             if (finalReport is not {} report) return;
             finalReport=null;
             try
             {
-                var platform=ScreenManager.Platform;
-                platform.LoadFrameBuffer((EnumFrameBuffer)(-1));
-                try { platform.SaveScreenshot(output,Path.Combine(output,flight?"flight.png":"walk.png"),false,true,null); }
-                finally { platform.UnloadFrameBuffer((EnumFrameBuffer)(-1)); }
+                SaveFrame(flight?"flight.png":"walk.png");
             }
             finally
             {
                 api.Settings.Int["fieldOfView"]=oldFov;
+                api.Settings.Int["cloudRenderMode"]=oldCloudRenderMode;
                 OverviewProbe.ExitAfterSave(game,()=>File.WriteAllText(Path.Combine(output,"result.txt"),report));
+            }
+            void SaveFrame(string name)
+            {
+                var platform=ScreenManager.Platform;
+                platform.LoadFrameBuffer((EnumFrameBuffer)(-1));
+                try { platform.SaveScreenshot(output,Path.Combine(output,name),false,true,null); }
+                finally { platform.UnloadFrameBuffer((EnumFrameBuffer)(-1)); }
             }
         }},EnumRenderStage.Done,"terravista-route-snapshot");
     }
@@ -112,6 +137,11 @@ public sealed class MotionProbe : ModSystem
                 .CreateDelegate<System.Func<int,int,(int,int)>>(renderer);
             game.ShouldRender2DOverlays=false;
             api.Settings.Int["fieldOfView"]=70;
+            api.Settings.Int["cloudRenderMode"]=0;
+            api.SendChatMessage("/time set 12");
+            api.SendChatMessage("/time speed 0");
+            api.SendChatMessage("/weather set clearsky");
+            api.SendChatMessage("/weather setprecip -1");
             ready=true; readyAt=now;
             path=new(api.World.BlockAccessor);
             if (flight)
@@ -120,13 +150,17 @@ public sealed class MotionProbe : ModSystem
                 if (flightStart==null)
                 {
                     var cam=player.CameraPos;
-                    flightStart=new(cam.X,Math.Max(cam.Y,api.World.SeaLevel)+72,cam.Z);
+                    flightStart=CachedFlightStart(Math.Max(cam.Y,api.World.SeaLevel)+72) ??
+                        new(cam.X,Math.Max(cam.Y,api.World.SeaLevel)+72,cam.Z);
                 }
-                flightStart.Y=Math.Max(flightStart.Y,api.World.BlockAccessor.MapSizeY+2);
+                flightStart.Y=Math.Max(flightStart.Y,api.World.BlockAccessor.MapSizeY+128);
+                yaw=MathF.Atan2(api.World.BlockAccessor.MapSizeX/2f-(float)flightStart.X,
+                    api.World.BlockAccessor.MapSizeZ/2f-(float)flightStart.Z);
                 Teleport();
             }
         }
         if (game.IsPaused) api.PauseGame(false);
+        if (flight && started && flightStart is {} flightLevel) player.Pos.Y=flightLevel.Y;
         var pos=player.Pos;
         if (!started && flight)
         {
@@ -168,6 +202,17 @@ public sealed class MotionProbe : ModSystem
                 return;
             }
             start=lastProgress=now; x=checkedX=pos.X; z=checkedZ=pos.Z; nextTurn=now+2; started=true;
+            if (flight)
+            {
+                var file=Directory.GetFiles(Path.Combine(GamePaths.DataPath,".TerraVista"),"surface-v1.sqlite",SearchOption.AllDirectories).Single();
+                using var db=new SqliteConnection(new SqliteConnectionStringBuilder {DataSource=file,Mode=SqliteOpenMode.ReadOnly}.ToString());
+                db.Open();
+                using var q=db.CreateCommand();
+                q.CommandText="SELECT x,z FROM surface WHERE source>=2 AND x BETWEEN $x-64 AND $x+64 AND z BETWEEN $z-64 AND $z+64";
+                q.Parameters.AddWithValue("$x",(int)flightStart!.X>>5); q.Parameters.AddWithValue("$z",(int)flightStart.Z>>5);
+                using var rows=q.ExecuteReader();
+                while (rows.Read()) cachedColumns.Add((rows.GetInt32(0),rows.GetInt32(1)));
+            }
             initialCacheHits=cacheHits;
             if (!flight && api.World.Player.WorldData.CurrentGameMode!=EnumGameMode.Survival)
                 throw new InvalidDataException("The fresh walk world must use survival movement.");
@@ -190,7 +235,7 @@ public sealed class MotionProbe : ModSystem
         {
             phase=nextPhase;
             if (phase=="zoom-hold") { pickTargets=true; stoppedAt=now; }
-            if (phase=="fly-wide") api.Settings.Int["fieldOfView"]=95;
+            if (phase=="fly-wide") { widenedAt=now; api.Settings.Int["fieldOfView"]=95; }
         }
         if (applyZoom)
         {
@@ -199,7 +244,11 @@ public sealed class MotionProbe : ModSystem
             api.Settings.Int["fieldOfView"]=25;
         }
         if (!flight) WalkPastObstacles(player,now);
-        api.Input.MousePitch=player.Pos.Pitch=MathF.PI+(flight ? .17f : .015f);
+        // Keep the surface in frame at every flight zoom level. A high camera
+        // looking along the horizon produces sky-only captures and invalidates
+        // the terrain detail checks.
+        float flightLookDown=flight ? 1.20f : 0f;
+        api.Input.MousePitch=player.Pos.Pitch=MathF.PI+(flight ? flightLookDown : .015f);
         api.Input.MouseYaw=player.Pos.Yaw=yaw;
         SetForward(flight ? phase!="zoom-hold" : canWalk && now>=holdUntil);
         if (t>=1)
@@ -209,10 +258,13 @@ public sealed class MotionProbe : ModSystem
             bool ok=distance>=(flight ? 64 : 8);
             if (flight)
             {
-                int fine=targets.Count(k=>k.Value.Profile==1);
-                result+=FormattableString.Invariant($" initial_cache_reads={initialCacheHits} cache_reads={readCache()} focal_normal={normalScale:F0} focal_zoom={zoomScale:F0} focal_wide={wideScale:F0} sampled_targets={targets.Count} initially_finest={fine} refined_in_hold={refined.Count} lost_in_hold={lostInHold.Count} projection_change_s={projectionLatency:F4}");
+                double latestRefinement=refined.Count==0 ? 0 : refined.Values.Max();
+                result+=FormattableString.Invariant($" initial_cache_reads={initialCacheHits} cache_reads={readCache()} focal_normal={normalScale:F0} focal_zoom={zoomScale:F0} focal_wide={wideScale:F0} sampled_targets={targets.Count} refined_in_hold={refined.Count} latest_refinement_s={latestRefinement:F4} lost_in_hold={lostInHold.Count} projection_change_s={projectionLatency:F4}");
+                double wideLatency=wideReady.Values.DefaultIfEmpty(-1).Max();
+                result+=FormattableString.Invariant($" wide_new_cached={wideTargets.Count} wide_ready={wideReady.Count} wide_latest_s={wideLatency:F4}");
                 ok &= initialCacheHits>0 && targets.Count>0 && zoomScale>1.6*normalScale && wideScale<.85*normalScale &&
-                    projectionLatency>=0 && lostInHold.Count==0 && (fine==targets.Count || refined.Count>0) &&
+                    projectionLatency>=0 && lostInHold.Count==0 && refined.Count==targets.Count && latestRefinement<=2.0 &&
+                    wideTargets.Count>0 && wideReady.Count==wideTargets.Count && wideLatency<=2.0 &&
                     highestY-lowestY<.75 && lowestY>=api.World.BlockAccessor.MapSizeY+1;
             }
             else
@@ -226,6 +278,31 @@ public sealed class MotionProbe : ModSystem
     }
 
     private void Teleport()=>api.SendChatMessage($"/tp ={(int)flightStart!.X} ={(int)flightStart.Y} ={(int)flightStart.Z}");
+
+    private Vec3d? CachedFlightStart(double y)
+    {
+        string root=Path.Combine(GamePaths.DataPath,".TerraVista");
+        if (!Directory.Exists(root)) return null;
+        string[] databases=Directory.GetFiles(root,"surface-v1.sqlite",SearchOption.AllDirectories);
+        if (databases.Length==0) return null;
+        using var db=new SqliteConnection(new SqliteConnectionStringBuilder {DataSource=databases[0],Mode=SqliteOpenMode.ReadOnly}.ToString());
+        db.Open();
+        using var page=db.CreateCommand();
+        page.CommandText="SELECT x>>5,z>>5 FROM surface WHERE source>=2 GROUP BY x>>5,z>>5 ORDER BY count(*) DESC LIMIT 1";
+        int pageX,pageZ;
+        using (var row=page.ExecuteReader())
+        {
+            if (!row.Read()) return null;
+            pageX=row.GetInt32(0); pageZ=row.GetInt32(1);
+        }
+        using var center=db.CreateCommand();
+        center.CommandText="SELECT avg(x),avg(z) FROM surface WHERE source>=2 AND (x>>5)=$x AND (z>>5)=$z";
+        center.Parameters.AddWithValue("$x",pageX); center.Parameters.AddWithValue("$z",pageZ);
+        using var average=center.ExecuteReader();
+        if (!average.Read() || average.IsDBNull(0) || average.IsDBNull(1)) return null;
+        double x=(average.GetDouble(0)+0.5)*32,z=(average.GetDouble(1)+0.5)*32;
+        return new(x,y,z);
+    }
 
     private void WalkPastObstacles(EntityPlayer player,double now)
     {
@@ -282,8 +359,12 @@ public sealed class MotionProbe : ModSystem
         float focal=fb.Height*proj[5]/2;
         if (flight && zoomAt>=0 && projectionLatency<0 && focal>1.6*normalScale) projectionLatency=now-zoomAt;
         if (flight && phase=="fly-normal") normalScale=focal;
-        if (flight && phase=="fly-zoom") zoomScale=focal;
-        if (flight && phase=="fly-wide") wideScale=focal;
+        if (flight && phase=="fly-zoom") { zoomScale=focal; narrowX=proj[0]; narrowY=proj[5]; }
+        if (flight && phase=="fly-wide")
+        {
+            wideScale=focal;
+            if (wideScale<.85*normalScale) ObserveWide(cam,rot,proj,now);
+        }
         if (!flight)
         {
             skyline??=new(fb.Height);
@@ -293,7 +374,7 @@ public sealed class MotionProbe : ModSystem
         if (pickTargets && now-stoppedAt>=.5)
         {
             pickTargets=false;
-            SelectVisibleTargets(fb,proj,rot,cam);
+            SelectVisibleTargets(proj,rot,cam);
             applyZoom=true;
         }
         if (phase=="zoom-hold")
@@ -326,36 +407,55 @@ public sealed class MotionProbe : ModSystem
         }
     }
 
-    // Reconstruct fixed, visible world columns from the renderer's linear eye
-    // depth just before zoom. Sampling only the central region keeps the targets
-    // inside the narrower frustum while the camera is stationary.
-    private void SelectVisibleTargets(FrameBufferRef fb,float[] projection,float[] rotation,Vec3d camera)
+    private void ObserveWide(Vec3d cam,float[] rot,float[] proj,double now)
     {
-        if (Field(Field(renderer,"depth"),"framebuffer") is not int fbo || fbo==0) return;
-        int old=GL.GetInteger(GetPName.ReadFramebufferBinding);
-        var depths=new float[fb.Width/4];
-        GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer,fbo);
-        try
+        if (!pickedWide)
         {
-            for (int row=0;row<9;row++)
+            pickedWide=true;
+            foreach (var p in cachedColumns)
             {
-                int py=fb.Height*(72+7*row)/200;
-                GL.ReadPixels(3*fb.Width/8,py,depths.Length,1,PixelFormat.Red,PixelType.Float,depths);
-                for (int i=0;i<depths.Length;i+=Math.Max(1,depths.Length/24))
+                double x=p.X*32+16-cam.X,z=p.Z*32+16-cam.Z;
+                bool inside=true, outside=true;
+                double nearest=double.MaxValue;
+                for (int y=0;y<=api.World.BlockAccessor.MapSizeY;y+=api.World.BlockAccessor.MapSizeY)
                 {
-                    double d=depths[i];
-                    if (!(d>0 && d<36864)) continue;
-                    double vx=(2*(3*fb.Width/8+i+.5)/fb.Width-1)*d/projection[0];
-                    double vy=(2*(py+.5)/fb.Height-1)*d/projection[5];
-                    vx-=rotation[12]; vy-=rotation[13]; d+=rotation[14];
-                    int cx=(int)Math.Floor((camera.X+rotation[0]*vx+rotation[1]*vy-rotation[2]*d)/32);
-                    int cz=(int)Math.Floor((camera.Z+rotation[8]*vx+rotation[9]*vy-rotation[10]*d)/32);
-                    var q=detail(cx,cz);
-                    if (q.ProfileStep>0) targets.TryAdd((cx,cz),q);
+                    double dy=y-cam.Y;
+                    double depth=-(rot[2]*x+rot[6]*dy+rot[10]*z+rot[14]);
+                    double u=Math.Abs((rot[0]*x+rot[4]*dy+rot[8]*z+rot[12])/depth);
+                    double v=Math.Abs((rot[1]*x+rot[5]*dy+rot[9]*z+rot[13])/depth);
+                    inside &= depth>0 && u*proj[0]<.9 && v*proj[5]<.9;
+                    outside &= u*narrowX>1.05 || v*narrowY>1.05;
+                    nearest=Math.Min(nearest,depth);
                 }
+                if (inside && outside) wideTargets[p]=Math.Max(1,4*nearest/wideScale);
             }
         }
-        finally { GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer,old); }
+        foreach (var (p,maximum) in wideTargets)
+        {
+            if (wideReady.ContainsKey(p)) continue;
+            var actual=detail(p.X,p.Z);
+            if (actual.TileStep>0 && actual.ProfileStep>0 && actual.ProfileStep<=maximum)
+                wideReady.Add(p,now-widenedAt);
+        }
+    }
+
+    // Select cached columns from the zoom's central screen region. The horizon
+    // depth buffer is rendered after this callback on 1.23, so reading it here
+    // can silently produce an empty target set.
+    private void SelectVisibleTargets(float[] projection,float[] rotation,Vec3d camera)
+    {
+        double surfaceY=api.World.SeaLevel-camera.Y;
+        foreach (var p in cachedColumns)
+        {
+            double x=p.X*32+16-camera.X,z=p.Z*32+16-camera.Z;
+            double depth=-(rotation[2]*x+rotation[6]*surfaceY+rotation[10]*z+rotation[14]);
+            if (depth<=0) continue;
+            double screenX=(rotation[0]*x+rotation[4]*surfaceY+rotation[8]*z+rotation[12])/depth*projection[0];
+            double screenY=(rotation[1]*x+rotation[5]*surfaceY+rotation[9]*z+rotation[13])/depth*projection[5];
+            if (Math.Abs(screenX)>.4 || Math.Abs(screenY)>.4) continue;
+            var q=detail(p.X,p.Z);
+            if (q.TileStep>0 && q.ProfileStep>1) targets.TryAdd((p.X,p.Z),q);
+        }
     }
 
     private void Finish(bool ok,string message)
@@ -390,6 +490,10 @@ public sealed class MotionProbe : ModSystem
                 string elapsed=refined.TryGetValue(p,out double time) ? FormattableString.Invariant($"{time:F4}") : "";
                 f.WriteLine($"{p.X},{p.Z},{initial.Tile},{initial.Profile},{elapsed}");
             }
+            using var wide=File.CreateText(Path.Combine(output,"wide-fov.csv"));
+            wide.WriteLine("column_x,column_z,maximum_profile_step,first_ready_s");
+            foreach (var (p,maximum) in wideTargets)
+                wide.WriteLine(FormattableString.Invariant($"{p.X},{p.Z},{maximum:F2},{wideReady.GetValueOrDefault(p,-1):F4}"));
         }
         skyline?.Dispose();
         finalReport=(ok?"PASS ":"FAIL ")+message;

@@ -30,8 +30,8 @@ internal sealed class HorizonOwnership
         bytes=0;
         if (width<=0 || height<=0) return false;
         long pixels=(long)width*height;
-        if (pixels>Array.MaxLength/4L) return false;
-        bytes=(int)(pixels*4);
+        if (pixels>Array.MaxLength/(4L*sizeof(ushort))) return false;
+        bytes=(int)(pixels*4*sizeof(ushort));
         return true;
     }
 
@@ -80,7 +80,7 @@ internal sealed class HorizonOwnership
         {
             if (layout==null || layout.Bounds!=view.Bounds) changed=null;
             (X,Z,Width,Height)=view.Bounds;
-            if (wanted.Length != Width * Height)
+            if (wanted.Length != (long)Width * Height)
             {
                 wanted = new byte[Width * Height];
                 Steps = new byte[wanted.Length];

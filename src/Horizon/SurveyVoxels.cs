@@ -23,7 +23,7 @@ internal sealed class SurveyVoxels
 
     private SurveyVoxels(int step, int floor, RayRange[] rays, ArrayBufferWriter<Run> buffer,bool measuredHeights=true)
     {
-        Step=step; Floor=floor; this.rays=rays; MeasuredHeights=measuredHeights || step==1;
+        Step=step; Floor=floor; this.rays=rays; MeasuredHeights=measuredHeights;
         intervals=buffer.WrittenSpan.ToArray();
         // A completed column owns its storage. The worker can reuse its scratch
         // buffer while cached columns and mesh jobs continue reading this one.
@@ -48,7 +48,7 @@ internal sealed class SurveyVoxels
         return buffer;
     }
 
-    internal static SurveyVoxels FromProfiles(int step, int floor, Run[][] profiles)
+    internal static SurveyVoxels FromProfiles(int step, int floor, Run[][] profiles,bool measuredHeights=true)
     {
         var buffer=Buffer();
         var ranges=new RayRange[profiles.Length];
@@ -58,7 +58,7 @@ internal sealed class SurveyVoxels
             profiles[i].CopyTo(buffer.GetSpan(profiles[i].Length));
             ranges[i]=previous=Commit(buffer,profiles[i].Length,previous);
         }
-        return new(step,floor,ranges,buffer);
+        return new(step,floor,ranges,buffer,measuredHeights);
     }
 
     // Adjacent equal profiles share the same immutable slice, including during
@@ -169,7 +169,7 @@ internal sealed class SurveyVoxels
             if (material>0)
                 for (int i=0;i<rays.Length;i++) Append(i,floor,floor+32,material);
         }
-        public SurveyVoxels Finish(int? minimum = null, int maximum = ushort.MaxValue)
+        public SurveyVoxels Finish(int? minimum = null, int maximum = ushort.MaxValue, bool measuredHeights = true)
         {
             int low = minimum ?? floor;
             var ranges = new RayRange[rays.Length];
@@ -191,7 +191,7 @@ internal sealed class SurveyVoxels
                 }
                 ranges[i]=previous=Commit(buffer,length,previous);
             }
-            return new(step, low, ranges, buffer);
+            return new(step, low, ranges, buffer, measuredHeights);
         }
     }
 
@@ -295,7 +295,8 @@ internal sealed class SurveyVoxels
             }
             builder.Sample(cy,Read,priority);
         }
-        return builder.Finish(bottom);
+        bool measuredHeights = column.Volume != null || column.FarVoxels is {AllProfilesMeasured:true};
+        return builder.Finish(bottom, measuredHeights: measuredHeights);
     }
 
     // The versioned page is bounded before allocating ray arrays. Compression
@@ -346,7 +347,7 @@ internal sealed class SurveyVoxels
         using (var zip = new BrotliStream(bytes, CompressionLevel.Fastest, true))
         using (var writer = new BinaryWriter(new BufferedStream(zip, 16384)))
         {
-            writer.Write((byte)(columns.All(c=>c==null || c.MeasuredHeights) ? 2 : 1));
+            writer.Write((byte)3);
             writer.Write((byte)step);
             writer.Write((ushort)columns.Count(c => c != null));
             for (int i = 0; i < columns.Length; i++)
@@ -355,6 +356,7 @@ internal sealed class SurveyVoxels
                 if (column.Step != step || column.RayCount != WorldSurvey.Rays(step))
                     throw new InvalidDataException("Mismatched survey voxel resolution.");
                 writer.Write((ushort)i);
+                writer.Write(column.MeasuredHeights);
                 WriteColumn(writer, column);
             }
         }
@@ -368,7 +370,7 @@ internal sealed class SurveyVoxels
             throw new InvalidDataException("Invalid survey voxel page dimensions.");
         using var reader = new VoxelReader(bytes);
         int version=reader.ReadByte();
-        if (version is not (1 or 2) || reader.ReadByte() != step) throw new InvalidDataException("Unknown survey voxel format.");
+        if (version is not (1 or 2 or 3) || reader.ReadByte() != step) throw new InvalidDataException("Unknown survey voxel format.");
         int count = reader.ReadUInt16(), total = 0;
         if (count > WorldSurvey.Count) throw new InvalidDataException("Too many survey columns.");
         var columns = new SurveyVoxels?[WorldSurvey.Count];
@@ -391,8 +393,9 @@ internal sealed class SurveyVoxels
         using (var zip = new BrotliStream(bytes, CompressionLevel.Fastest, true))
         using (var writer = new BinaryWriter(new BufferedStream(zip, 16384)))
         {
-            writer.Write((byte)(column.MeasuredHeights ? 2 : 1));
+            writer.Write((byte)3);
             writer.Write((byte)column.Step);
+            writer.Write(column.MeasuredHeights);
             WriteColumn(writer, column);
         }
         return bytes.ToArray();
@@ -404,7 +407,7 @@ internal sealed class SurveyVoxels
             throw new InvalidDataException("Invalid cached survey column dimensions.");
         using var reader = new VoxelReader(bytes);
         int version=reader.ReadByte();
-        if (version is not (1 or 2) || reader.ReadByte() != step)
+        if (version is not (1 or 2 or 3) || reader.ReadByte() != step)
             throw new InvalidDataException("Unknown cached survey column format.");
         int total = 0;
         var column = ReadColumn(reader, step, ushort.MaxValue, 16777216, ref total, version);
@@ -421,8 +424,17 @@ internal sealed class SurveyVoxels
         {
             using var reader=new VoxelReader(bytes);
             int version=reader.ReadByte();
-            if (version is not (1 or 2) || (version==2 || column.Step==1)!=column.MeasuredHeights ||
-                reader.ReadByte()!=column.Step || reader.ReadUInt16()!=column.Floor) return false;
+            if (version is not (1 or 2 or 3) || reader.ReadByte()!=column.Step) return false;
+            bool measured=version switch
+            {
+                1 => false,
+                // Older step-1 data may be a surface-only cap. The previous
+                // format inferred exactness from the resolution and cannot
+                // distinguish that fallback from a complete vertical profile.
+                2 => column.Step>1,
+                _ => reader.ReadByte() switch { 0=>false, 1=>true, _=>throw new InvalidDataException("Invalid measurement flag.") }
+            };
+            if (measured!=column.MeasuredHeights || reader.ReadUInt16()!=column.Floor) return false;
             for (int i=0;i<column.RayCount;i++)
             {
                 var ray=column.Ray(i);
@@ -453,6 +465,12 @@ internal sealed class SurveyVoxels
 
     private static SurveyVoxels ReadColumn(VoxelReader reader, int step, int height, int materials, ref int total,int version)
     {
+        bool measured=version switch
+        {
+            1 => false,
+            2 => step>1,
+            _ => reader.ReadByte() switch { 0=>false, 1=>true, _=>throw new InvalidDataException("Invalid measurement flag.") }
+        };
         int floor = reader.ReadUInt16();
         if (floor > height) throw new InvalidDataException("Invalid survey voxel floor.");
         var ranges = new RayRange[WorldSurvey.Rays(step)];
@@ -476,6 +494,6 @@ internal sealed class SurveyVoxels
             }
             ranges[r]=previousRange=Commit(buffer,length,previousRange);
         }
-        return new(step, floor, ranges, buffer,version==2);
+        return new(step, floor, ranges, buffer,measured);
     }
 }

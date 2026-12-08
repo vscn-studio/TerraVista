@@ -25,6 +25,7 @@ internal sealed class HorizonSwatches : IDisposable
         }
         public readonly int Color(int fallback = 0) => weight == 0 ? fallback :
             (int)((r + weight / 2) / weight) | (int)((g + weight / 2) / weight) << 8 | (int)((b + weight / 2) / weight) << 16;
+        public readonly float Opacity(int width,int height) => (float)(weight/(255.0*width*height));
         public static Mean operator +(Mean a, Mean b) => new()
         {
             r = a.r + b.r, g = a.g + b.g, b = a.b + b.b, weight = a.weight + b.weight

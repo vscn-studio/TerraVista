@@ -33,6 +33,7 @@ internal sealed class HorizonView
     public readonly HashSet<HorizonTile> Selected;
     public readonly HorizonTile[] BuildOrder;
     public readonly HorizonTile[] SurveyPages;
+    public readonly HorizonTile[] DetailPages;
     public readonly HorizonTile[] SurveyTiles;
     public readonly bool SurveyAssistance;
     public readonly HashSet<HorizonTile> Resident;
@@ -334,6 +335,10 @@ internal sealed class HorizonView
             BuildOrder=Tiles.Where(t=>(overview || t.Size!=WorldSurvey.Size) && Refines(t))
                 .OrderBy(t=>Priority(t.X+t.Size/2,t.Z+t.Size/2)).ToArray();
         }
+        DetailPages=!SurveyAssistance ? [] :
+            previous?.SurveyPages==SurveyPages && previous.SamePriorityOrder(this) && previous.ProjectionScale==ProjectionScale
+                ? previous.DetailPages : SurveyPages.Where(t=>SurveyResolution(t)<16)
+                    .OrderBy(t=>Priority(t.X+t.Size/2,t.Z+t.Size/2)).ToArray();
         // Dedicated voxel reads and the broad, saved-world survey have independent ranges.
         RequestRadius=Math.Min(overview && !fullWorldLoad ? (int)Math.Ceiling(radius*Math.Sqrt(2)) : radius+preloadBlocks,serverLimit);
         if (!assistance) { Requests=[]; Patches=[]; AheadPatches=[]; return; }

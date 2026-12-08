@@ -4,7 +4,7 @@ namespace TerraVista;
 
 internal sealed record TileGeometry(HorizonTile Tile, MeshData? SourceMesh, int MinY, int MaxY,
     int SurfaceTriangles, ColumnPos Witness, int WitnessY, bool Complete = true, bool Volumetric = false,
-    byte[]? ColumnCoverage = null, int[]? Revisions = null,bool Lightweight=false,GpuGeometry? Packed=null,TileDrawData? DrawData=null,bool Survey=false,byte[]? SampleSteps=null)
+    byte[]? ColumnCoverage = null, int[]? Revisions = null,bool Lightweight=false,GpuGeometry? Packed=null,TileDrawData? DrawData=null,bool Survey=false,byte[]? SampleSteps=null,ushort[]? ColumnHeights=null)
 {
     public MeshData Mesh=>SourceMesh??throw new InvalidOperationException("Tile already packed for the GPU.");
 }
@@ -117,13 +117,16 @@ internal static class SurfaceMesher
         if (volume!=null) { wx=volume.Witness.X*32; wz=volume.Witness.Z*32; }
         var owned=new byte[cols*cols];
         var sampleSteps=new byte[cols*cols];
+        var heights=volume?.ColumnHeights ?? new ushort[cols*cols];
         bool complete=true;
         for (int z=0;z<cols;z++)
         for (int x=0;x<cols;x++)
         {
             int px=tile.X+x*32,pz=tile.Z+z*32;
             if (volumetric[z*cols+x]) sampleSteps[z*cols+x]=1;
-            if ((uint)px>=mapX || (uint)pz>=mapZ || sampler.At(px,pz)!=null) owned[z*cols+x]=volume?.ColumnCoverage?[z*cols+x]??2;
+            var col=sampler.At(px,pz);
+            if (col!=null) heights[z*cols+x]=(ushort)col.Sample(16,16).Height;
+            if ((uint)px>=mapX || (uint)pz>=mapZ || col!=null) owned[z*cols+x]=volume?.ColumnCoverage?[z*cols+x]??2;
             else complete=false;
         }
         var cells=new SurfacePoint[n*n];
@@ -370,6 +373,6 @@ internal static class SurfaceMesher
             }
         }
         return new(tile,mesh,low==int.MaxValue?0:low,high,topTriangles,ColumnPos.At(wx,wz),witnessY,complete,volume!=null,
-            complete && !owned.AsSpan().Contains((byte)1) ? null : owned,SampleSteps:sampleSteps);
+            complete && !owned.AsSpan().Contains((byte)1) ? null : owned,SampleSteps:sampleSteps,ColumnHeights:heights);
     }
 }

@@ -26,6 +26,8 @@ internal sealed class HorizonClient : IDisposable
     private int detailSurveyCursor;
     private int surveyCursor,surveyRadius,surveyX,surveyZ;
     private int surveyHeading=int.MinValue,surveyPitch=int.MinValue;
+    private int surveyProjectionScale=int.MinValue;
+    private long detailBoostUntil;
     private long nextSurveyRefresh;
     private long detailAfter;
     private long nextBackground;
@@ -270,31 +272,31 @@ internal sealed class HorizonClient : IDisposable
             surveyed.Clear(); surveyPartial.Clear(); surveyAttempted.Clear(); surveyDetailDone.Clear();
             surveyCursor=detailSurveyCursor=0; nextSurveyRefresh=now+120000;
         }
-        bool changedPlan=surveyPlan!=plan.SurveyPages || surveyRadius!=radius || surveyX!=plan.CenterX || surveyZ!=plan.CenterZ;
+        bool changedProjection=surveyProjectionScale!=plan.ProjectionScale;
+        bool changedPlan=surveyPlan!=plan.SurveyPages || surveyRadius!=radius || surveyX!=plan.CenterX ||
+            surveyZ!=plan.CenterZ || changedProjection;
         bool changedDirection=surveyHeading!=plan.Heading || surveyPitch!=plan.Pitch;
         if (changedPlan)
         {
             if (surveyRadius!=radius || surveyX!=plan.CenterX || surveyZ!=plan.CenterZ) surveyPartial.Clear();
             surveyPlan=plan.SurveyPages; surveyCursor=0; surveyRadius=radius; surveyX=plan.CenterX; surveyZ=plan.CenterZ;
-            surveyDetails=surveyPlan.Where(t=>plan.SurveyResolution(t)<16)
-                .OrderBy(t=>plan.Priority(t.X+t.Size/2,t.Z+t.Size/2)).ToArray();
             detailSurveyCursor=0; surveyDetailDone.Clear();
         }
-        else if (changedDirection)
-        {
-            surveyDetails=surveyPlan!.Where(t=>plan.SurveyResolution(t)<16)
-                .OrderBy(t=>plan.Priority(t.X+t.Size/2,t.Z+t.Size/2)).ToArray();
-            detailSurveyCursor=0;
-        }
+        else if (changedDirection) detailSurveyCursor=0;
+        surveyDetails=plan.DetailPages;
         surveyHeading=plan.Heading;
         surveyPitch=plan.Pitch;
+        if (changedProjection && surveyProjectionScale>0) detailBoostUntil=now+4000;
+        surveyProjectionScale=plan.ProjectionScale;
         var pages=surveyPlan!;
         foreach (var (t,job) in surveyPending)
             if (now-job.Sent>30000) { surveyPending.Remove(t); surveyCursor=0; }
         // Broad coverage and fine column batches share four bounded server slots.
         // Finish nearby pages before spending fine reads on smaller projections.
-        int slots=2;
-        for (int scan=0;scan<48 && surveyPending.Count(j=>j.Key.Step==16)<slots && surveyCursor<pages.Length;scan++)
+        bool boosting=now<detailBoostUntil && !stream.UnderFramePressure;
+        int slots=boosting ? 1 : 2;
+        int broad=surveyPending.Count(j=>j.Key.Step==16);
+        for (int scan=0;scan<48 && broad<slots && surveyPending.Count<WorldSurvey.MaxInFlight && surveyCursor<pages.Length;scan++)
         {
             var t=pages[surveyCursor++];
             var key=(t,16);
@@ -302,11 +304,13 @@ internal sealed class HorizonClient : IDisposable
                 t.DistanceSquared(plan.CenterX,plan.CenterZ,16)>(double)radius*radius) continue;
             long ticket=++patchTicket;
             surveyPending[key]=(ticket,now,null);
+            broad++;
             surveyChannel.SendPacket(new SurveyRequest {X=t.X,Z=t.Z,Ticket=ticket,Radius=radius,IncludeVoxels=true});
         }
-        int fineSlots=stream.UnderFramePressure ? 1 : 2;
+        int fineSlots=stream.UnderFramePressure ? 1 : WorldSurvey.MaxInFlight-slots;
         int cursor=detailSurveyCursor;
-        for (int scan=0;scan<Math.Min(8,surveyDetails.Length) && surveyPending.Count<4 && surveyPending.Count(j=>j.Key.Step<16)<fineSlots;scan++)
+        for (int scan=0;scan<Math.Min(8,surveyDetails.Length) && surveyPending.Count<WorldSurvey.MaxInFlight &&
+            surveyPending.Count-broad<fineSlots;scan++)
         {
             int index=cursor;
             var t=surveyDetails[cursor++];
@@ -380,7 +384,7 @@ internal sealed class HorizonClient : IDisposable
             if (now-pair.Value.Sent>HorizonView.PatchTimeout || new HorizonTile(pair.Key.X*32,pair.Key.Z*32,HorizonView.PatchWidth*32)
                 .Distance(cam.X,cam.Z)>requestRange+32) awaitingPatches.Remove(pair.Key);
         if (stream.View is not {} plan || plan.CenterX!=view.X || plan.CenterZ!=view.Z ||
-            plan.RequestRadius!=requestRadius || plan.Overview!=overview) return;
+            plan.RequestRadius!=requestRadius || plan.Overview!=overview || plan.ProjectionScale!=view.ProjectionScale) return;
         if (plan.SurveyAssistance)
         {
             Survey(plan,now,Math.Min(view.Radius,serverLimit));
@@ -517,7 +521,8 @@ internal sealed class HorizonClient : IDisposable
         surveyPending.Clear(); surveyed.Clear(); surveyPartial.Clear(); surveyAttempted.Clear(); surveyDetailDone.Clear();
         missingPages.Clear(); surveyPlan=null; nextSurveyRefresh=nextBackground=0;
         surveyDetails=[]; surveyCursor=detailSurveyCursor=surveyRadius=0;
-        surveyHeading=surveyPitch=int.MinValue;
+        surveyHeading=surveyPitch=surveyProjectionScale=int.MinValue;
+        detailBoostUntil=0;
         observed = saved = 0; serverLimit = TerraVistaConfig.MaxRadius; overview=false;
         background=null; extended=0; generatesMissing=false;
     }
