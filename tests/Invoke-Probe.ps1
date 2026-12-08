@@ -55,6 +55,7 @@ $game.StartInfo = $start
 $result = Join-Path $runDir 'result.txt'
 try {
     [void]$game.Start()
+    [IO.File]::WriteAllText((Join-Path $runDir 'process-id.txt'),[string]$game.Id)
     $stdout = $game.StandardOutput.BaseStream.CopyToAsync($log)
     $stderr = $game.StandardError.BaseStream.CopyToAsync($errors)
     Write-Output "Vintage Story benchmark at $runDir"

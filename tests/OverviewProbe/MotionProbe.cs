@@ -511,6 +511,15 @@ public sealed class MotionProbe : ModSystem
     {
         if (finished) return;
         finished=true; SetForward(false); SetKey(GlKeys.Space,false,ref jumpDown);
+        var pressure=typeof(MotionProbe).Assembly.GetType("TerraVista.WorldgenBackpressure")??
+            AppDomain.CurrentDomain.GetAssemblies().Select(a=>a.GetType("TerraVista.WorldgenBackpressure")).FirstOrDefault(t=>t!=null);
+        if(pressure!=null)
+            File.WriteAllText(Path.Combine(output,"worldgen-backpressure.txt"),
+                $"stalled_scans={pressure.GetProperty("Passes",BindingFlags.NonPublic|BindingFlags.Static)!.GetValue(null)} yields={pressure.GetProperty("Yields",BindingFlags.NonPublic|BindingFlags.Static)!.GetValue(null)}");
+        var packing=AppDomain.CurrentDomain.GetAssemblies().Select(a=>a.GetType("TerraVista.GpuGeometry")).FirstOrDefault(t=>t!=null);
+        if(packing?.GetProperty("PackedModelQuads",BindingFlags.NonPublic|BindingFlags.Static)!=null)
+            File.WriteAllLines(Path.Combine(output,"model-packing.txt"),new[]{"PackedModelQuads","SharedModelQuads","ModelRecordsSaved"}
+                .Select(name=>$"{name}={packing.GetProperty(name,BindingFlags.NonPublic|BindingFlags.Static)!.GetValue(null)}"));
         renderCosts?.Dispose(); renderCosts=null;
         temporalFrames?.Dispose(); temporalFrames=null;
         timings.Write(output);

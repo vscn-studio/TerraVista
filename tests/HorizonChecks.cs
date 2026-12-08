@@ -71,6 +71,7 @@ internal static class HorizonChecks
         CheckEnclosedFoliage();
         CheckNativeIndices();
         CheckPackedFaces();
+        CheckSharedModels();
         CheckSpatialClusters();
         CheckMap();
         CheckIncompleteColumns();
@@ -779,6 +780,12 @@ internal static class HorizonChecks
             Require(exact[7]!.SameAs(SurveyVoxels.Decode(SurveyVoxels.Encode(exact,1),1)[7]),
                 "single-block foliage changed during transport");
             exactStore.Survey.Merge(Reply(exact,1));
+            var reduced=exactStore.Survey.Coarsen(exact[7]!,4);
+            Require(ReferenceEquals(reduced,exactStore.Survey.Coarsen(exact[7]!,4)) && reduced.SameAs(exact[7]!.Coarsen(4)),
+                "repeated LOD reduction was rebuilt or changed measured profiles");
+            Require(!ReferenceEquals(reduced,exactStore.Survey.Coarsen(exact[8]!,4)) &&
+                ReferenceEquals(exact[7],exactStore.Survey.Coarsen(exact[7]!,1)),
+                "reduction cache reused another column or changed the finest source");
             var patch=SurveyMesher.Build(exactStore.Survey,new(0,0,256),2048,2048,models,false,1,1);
             var detail=patch.Mesh;
             Require(patch.ColumnCoverage!.Length==64 && patch.ColumnCoverage[7]==1,
@@ -1694,6 +1701,84 @@ internal static class HorizonChecks
                 "tile draw changed index winding or assigned a face to the wrong pass");
             if (glassOrWater) transparent+=6; else opaque+=6;
         }
+    }
+
+    private static void CheckSharedModels()
+    {
+        var mesh=new MeshData(8192,12288,withUv:true,withRgba:true,withFlags:true);
+        for(int q=0;q<1024;q++)
+        for(int c=0;c<4;c++)
+        {
+            // Sloped foliage, fractional coordinates, multiple lights/UVs,
+            // native section residues and two material passes must survive.
+            int owner=((q/128)%4)<<26 | ((q/256)%4)<<29;
+            mesh.AddVertexWithFlags(q%32+(c>=2?.875f:.125f),70+q/32+(c>=2?.25f:0),c is 1 or 2 ?.8f:.1f,
+                c>=2?.375f:.25f,c is 1 or 2?.625f:.5f,unchecked((int)0x87654321)+(q%3)*256,
+                VoxelModels.ModelFlag|owner|((q&1)==0?0:VoxelModels.TransparentFlag)|17);
+            if(c==3) mesh.AddQuadIndices(q*4);
+        }
+        using var packed=GpuGeometry.Pack(new(new(0,0,64),mesh,70,104,2048,new(0,0),70),new VoxelModels([],[]));
+        Require(packed.Geometry.Length<mesh.VerticesCount*0.8,"repeated models were not shared");
+        var source=new Dictionary<(GeometryTexel,GeometryTexel),int>();
+        for(int v=0;v<mesh.VerticesCount;v++)
+        {
+            int flags=mesh.Flags[v],owner=((flags>>26)&3)|((flags>>>29)<<2);
+            var key=(new GeometryTexel(BitConverter.SingleToInt32Bits(mesh.xyz[v*3]),BitConverter.SingleToInt32Bits(mesh.xyz[v*3+1]),
+                BitConverter.SingleToInt32Bits(mesh.xyz[v*3+2]),owner),new GeometryTexel(BitConverter.SingleToInt32Bits(mesh.Uv[v*2]),
+                BitConverter.SingleToInt32Bits(mesh.Uv[v*2+1]),BitConverter.ToInt32(mesh.Rgba,v*4),flags&~unchecked((int)0xec000000)));
+            source[key]=source.GetValueOrDefault(key)+1;
+        }
+        foreach(var cluster in packed.Clusters)
+        {
+            Require(cluster.FirstRecord<0 && ((~cluster.FirstRecord)&GpuGeometry.TemplateFlag)!=0,"model template flag missing");
+            // Exercise relocation into a populated GPU page independently.
+            const int relocation=4194304;
+            int relocated=GpuGeometry.Relocate(cluster.FirstRecord,relocation);
+            int start=((~relocated)&0x3fffffff)-relocation;
+            for(int q=0;q<cluster.Count/6;q++)
+            {
+                int address=start+q*2;
+                var instance=packed.Geometry[address];
+                var cornerAttributes=packed.Geometry[address+1];
+                for(int c=0;c<4;c++)
+                {
+                    int vertex=address+instance.D+c;
+                    int attributes=c switch {0=>cornerAttributes.A,1=>cornerAttributes.B,2=>cornerAttributes.C,_=>cornerAttributes.D};
+                    var v=packed.Geometry[vertex];var a=packed.Attributes[address+1+(attributes>>5)-packed.Geometry.Length];
+                    int Add(int x,int y)=>BitConverter.SingleToInt32Bits(BitConverter.Int32BitsToSingle(x)+BitConverter.Int32BitsToSingle(y));
+                    var key=(new GeometryTexel(Add(v.A,instance.A),Add(v.B,instance.B),Add(v.C,instance.C),attributes&31),a);
+                    Require(source.TryGetValue(key,out int count) && count>0,"shared model changed geometry, UV, light, wind or ownership");
+                    source[key]=count-1;
+                }
+            }
+        }
+        Require(source.Values.All(n=>n==0),"shared model lost vertices");
+        Console.WriteLine($"Shared model fixture: {mesh.VerticesCount*16} -> {packed.Geometry.Length*16} geometry bytes; all vertices exact.");
+        // High-entropy shapes must abort sharing and remain renderable.
+        // Decode by unique UV, independently of the cluster's spatial ordering.
+        for(int v=0;v<mesh.VerticesCount;v++)
+        {
+            mesh.Uv[v*2]=v/4096f;
+            if(v%4==2) mesh.xyz[v*3]+=(v/4)/4096f;
+        }
+        using var fallback=GpuGeometry.Pack(new(new(0,0,64),mesh,70,104,2048,new(0,0),70),new VoxelModels([],[]));
+        var seen=new HashSet<int>();
+        foreach(var cluster in fallback.Clusters)
+        {
+            Require(cluster.FirstRecord<0 && ((~cluster.FirstRecord)&GpuGeometry.TemplateFlag)==0,"unique models retained shared encoding");
+            int start=GpuGeometry.ModelStart(cluster.FirstRecord);
+            for(int at=start;at<start+cluster.Count/6*4;at++)
+            {
+                var vertex=fallback.Geometry[at];
+                var attribute=fallback.Attributes[at+(vertex.D>>5)-fallback.Geometry.Length];
+                int v=(int)(BitConverter.Int32BitsToSingle(attribute.A)*4096);
+                Require(seen.Add(v) && vertex.A==BitConverter.SingleToInt32Bits(mesh.xyz[v*3]) &&
+                    vertex.B==BitConverter.SingleToInt32Bits(mesh.xyz[v*3+1]) && vertex.C==BitConverter.SingleToInt32Bits(mesh.xyz[v*3+2]) &&
+                    attribute.B==BitConverter.SingleToInt32Bits(mesh.Uv[v*2+1]) && attribute.C==BitConverter.ToInt32(mesh.Rgba,v*4),
+                    "template fallback lost a corner or its attributes");
+            }
+        }
+        Require(seen.Count==mesh.VerticesCount,"template fallback dropped vertices");
     }
 
     private static void CheckSpatialClusters()

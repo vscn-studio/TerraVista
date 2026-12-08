@@ -110,7 +110,7 @@ internal static class SurveyMesher
                 // Distant projection may accept fewer samples, but it must not
                 // replace measured block contours with cubes wider than 16 blocks.
                 target = Math.Min(target, 16);
-                source = source.Coarsen(target);
+                source = survey.Coarsen(source,target);
             }
             columns.Add(p, source);
             return source;

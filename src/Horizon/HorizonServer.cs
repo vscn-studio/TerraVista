@@ -109,11 +109,13 @@ public sealed class HorizonServer : ModSystem
     private ServerPreload? preload;
     private int limit, concurrency;
     private bool closed,generateMissing;
+    private WorldgenBackpressure? worldgenBackpressure;
 
     public override bool ShouldLoad(EnumAppSide side) => side == EnumAppSide.Server;
     public override void StartServerSide(ICoreServerAPI api)
     {
         this.api = api;
+        worldgenBackpressure=new(api.Logger);
         var config = TerraVistaSettings.Read(api, SettingsFile, new HorizonServerConfig()).Normalized();
         savedSettings = activeSettings = config;
         concurrency = config.ConcurrentColumns;
@@ -453,6 +455,7 @@ public sealed class HorizonServer : ModSystem
     public override void Dispose()
     {
         closed = true;
+        worldgenBackpressure?.Dispose();
         if (listener != 0) api.Event.UnregisterGameTickListener(listener);
         reader?.Dispose();
         surveyReader?.Dispose();

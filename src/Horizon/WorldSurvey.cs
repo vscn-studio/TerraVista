@@ -139,9 +139,12 @@ internal sealed class SurveyCache(SqliteConnection db,SurfaceStore store,bool[]?
     private readonly Dictionary<FarSurface,SurveyVoxels> measured=[];
     private readonly Queue<FarSurface> measuredOrder=new();
     private long measuredBytes;
+    private readonly Dictionary<(SurveyVoxels Source,int Step),SurveyVoxels> reduced=[];
+    private readonly Queue<(SurveyVoxels Source,int Step)> reducedOrder=new();
+    private long reducedBytes;
     private long resident;
     public int DiskHits { get; private set; }
-    internal long ResidentBytes=>resident+measuredBytes;
+    internal long ResidentBytes=>resident+measuredBytes+reducedBytes;
     private readonly byte[] priorities=voxelPriorities ?? visible?.Select(v=>v ? (byte)3 : (byte)0).ToArray() ?? [];
 
     private Page Get(HorizonTile t,int step=16)
@@ -304,6 +307,28 @@ internal sealed class SurveyCache(SqliteConnection db,SurfaceStore store,bool[]?
             measuredBytes+=bytes;
         }
         return column;
+    }
+    // Immutable source identity invalidates a reduction when a column changes.
+    // Repeated neighboring meshes and FOV changes reuse the same exact profiles.
+    // Account for retained sources too, even if another cache also owns them.
+    public SurveyVoxels Coarsen(SurveyVoxels source,int step)
+    {
+        if(step<=source.Step) return source;
+        var key=(source,step);
+        if(reduced.TryGetValue(key,out var result)) return result;
+        result=source.Coarsen(step);
+        long bytes=source.ResidentBytes+result.ResidentBytes+128;
+        while(reducedOrder.Count>0 && (reducedOrder.Count>=1024 || reducedBytes+bytes>(8L<<20)))
+        {
+            var oldest=reducedOrder.Dequeue();
+            reducedBytes-=oldest.Source.ResidentBytes+reduced[oldest].ResidentBytes+128;
+            reduced.Remove(oldest);
+        }
+        if(bytes<=(8L<<20))
+        {
+            reduced.Add(key,result); reducedOrder.Enqueue(key); reducedBytes+=bytes;
+        }
+        return result;
     }
     public SurveyVoxels?[]? ReadVoxels(HorizonTile tile,int step=16)
     {

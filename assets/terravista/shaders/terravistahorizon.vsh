@@ -55,14 +55,25 @@ void main() {
     int flags=vertexFlagsIn;
     if (pooled != 0) {
         bool nativeModel=firstRecord<0;
-        int address=nativeModel ? (~firstRecord)+gl_VertexID : firstRecord+(gl_VertexID>>2);
+        bool sharedModel=nativeModel && ((~firstRecord)&0x40000000)!=0;
+        int address=nativeModel ? ((~firstRecord)&0x3fffffff)+(sharedModel ? (gl_VertexID>>2)*2 : gl_VertexID) : firstRecord+(gl_VertexID>>2);
         uvec4 a=texelFetch(geometryPage,address);
-        uvec4 b=texelFetch(geometryPage,address+(nativeModel ? int(a.w)>>5 : int(a.w)));
+        vec3 translation=vec3(0);
+        int attributeAddress=address+(nativeModel ? int(a.w)>>5 : int(a.w));
+        if(sharedModel) {
+            translation=uintBitsToFloat(a.xyz);
+            uint attributes=texelFetch(geometryPage,address+1)[gl_VertexID&3];
+            attributeAddress=address+1+(int(attributes)>>5);
+            address+=int(a.w)+(gl_VertexID&3);
+            a=texelFetch(geometryPage,address);
+            a.w=attributes;
+        }
+        uvec4 b=texelFetch(geometryPage,attributeAddress);
         flags=int(b.w);
         material=uintBitsToFloat(b.xy);
         color=vec4((uvec4(b.z)>>uvec4(0,8,16,24))&255u)/255.0;
         if (nativeModel) {
-            position=uintBitsToFloat(a.xyz);
+            position=uintBitsToFloat(a.xyz)+translation;
             flags|=int(((a.w&3u)<<26)|((a.w&28u)<<27));
         } else {
             int corner=gl_VertexID&3, axis=int(material.y)%6;

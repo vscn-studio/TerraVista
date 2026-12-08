@@ -232,7 +232,7 @@ internal sealed class HorizonBatch : IDisposable
         for (int i=0;i<clusters.Length;i++)
         {
             int first=clusters[i].FirstRecord;
-            clusters[i]=clusters[i] with {FirstRecord=first<0 ? ~(slot.Start+~first) : slot.Start+first};
+            clusters[i]=clusters[i] with {FirstRecord=GpuGeometry.Relocate(first,slot.Start)};
         }
         slot.Clusters=clusters;
     }

@@ -71,15 +71,23 @@ internal sealed record TileDrawData(int OpaqueIndices,int TransparentIndices,boo
 
 internal sealed class GpuGeometry : IDisposable
 {
-    // Exact lengths keep shader-relative addresses unchanged. Bound retained
+    // Relative addresses account for pooled padding. Bound retained
     // arrays across producer/render threads rather than allocating LOH buffers
     // for every replacement mesh. Published GPU data no longer needs these.
     private static readonly object bufferLock=new();
     private static readonly Dictionary<int,Stack<GeometryTexel[]>> buffers=[];
     private static long retained;
     private bool disposed;
-    private static GeometryTexel[] Rent(int count)
+    private static GeometryTexel[] Rent(int count,bool bucket=false)
     {
+        if(bucket && count>0)
+        {
+            // Meshes of almost identical length should reuse the same staging
+            // allocation. Bound slack to about 12.5%; shader offsets use the
+            // actual array length, so padding never becomes a rendered face.
+            int quantum=count<1024 ? 64 : 1<<Math.Max(6,System.Numerics.BitOperations.Log2((uint)count)-3);
+            count=(count+quantum-1)&-quantum;
+        }
         lock (bufferLock)
             if (buffers.TryGetValue(count,out var group) && group.TryPop(out var data))
             {
@@ -108,6 +116,15 @@ internal sealed class GpuGeometry : IDisposable
         Return(Geometry); Return(Attributes);
     }
     internal const int ClusterQuads=256;
+    internal const int TemplateFlag=1<<30;
+    internal static int ModelStart(int first)=>(~first)&~TemplateFlag;
+    internal static int Relocate(int first,int offset)=>first>=0 ? first+offset : ~((ModelStart(first)+offset)|((~first)&TemplateFlag));
+    private readonly record struct ModelTemplate(GeometryTexel A,GeometryTexel B,GeometryTexel C,GeometryTexel D);
+    [ThreadStatic] private static Dictionary<ModelTemplate,int>? templatePalette;
+    private static long packedModelQuads,sharedModelQuads,modelRecordsSaved;
+    internal static long PackedModelQuads=>Interlocked.Read(ref packedModelQuads);
+    internal static long SharedModelQuads=>Interlocked.Read(ref sharedModelQuads);
+    internal static long ModelRecordsSaved=>Interlocked.Read(ref modelRecordsSaved);
     private const int OwnerBits=unchecked((int)0xec000000);
     [ThreadStatic] private static Dictionary<GeometryTexel,int>? modelPalette;
     [ThreadStatic] private static List<GpuCluster>? modelClusters;
@@ -209,15 +226,17 @@ internal sealed class GpuGeometry : IDisposable
         int quads=tile.Mesh.VerticesCount/4;
         var groups=ArrayPool<byte>.Shared.Rent(quads);
         var order=ArrayPool<int>.Shared.Rent(quads);
-        try { return Pack(tile,models,groups.AsSpan(0,quads),order,rectangleRecords,rectangleAttributes,rectangleClusters); }
+        var templateIds=ArrayPool<int>.Shared.Rent(quads);
+        try { return Pack(tile,models,groups.AsSpan(0,quads),order,templateIds,rectangleRecords,rectangleAttributes,rectangleClusters); }
         finally
         {
             ArrayPool<byte>.Shared.Return(groups);
             ArrayPool<int>.Shared.Return(order);
+            ArrayPool<int>.Shared.Return(templateIds);
         }
     }
 
-    private static GpuGeometry Pack(TileGeometry tile,VoxelModels models,Span<byte> groups,int[] order,
+    private static GpuGeometry Pack(TileGeometry tile,VoxelModels models,Span<byte> groups,int[] order,int[] templateIds,
         int rectangleRecords,int rectangleAttributes,int rectangleClusters)
     {
         var mesh=tile.Mesh;
@@ -247,7 +266,6 @@ internal sealed class GpuGeometry : IDisposable
         }
         int modelQuads=0;
         for (int i=0;i<regions;i++) modelQuads+=counts[modelGroup*regions+i]+counts[transparentModel*regions+i];
-        var geometry=Rent(rectangleRecords+groups.Length+modelQuads*3);
         var ends=new int[counts.Length];
         for (int g=1;g<ends.Length;g++) ends[g]=ends[g-1]+counts[g-1];
         for (int q=0;q<groups.Length;q++) order[ends[groups[q]]++]=q;
@@ -255,6 +273,69 @@ internal sealed class GpuGeometry : IDisposable
         var materials=modelMaterials??=new HashSet<int>();
         var clusters=modelClusters??=new List<GpuCluster>();
         palette.Clear(); materials.Clear(); clusters.Clear();
+        // Repeated model faces share exact local positions. Translation and
+        // per-corner attributes stay with each instance, so lighting, UVs and
+        // ownership do not prevent shape reuse or lose their original precision.
+        var templates=templatePalette??=new Dictionary<ModelTemplate,int>();
+        templates.Clear();
+        bool shared=false;
+        int templateStart=rectangleRecords+groups.Length+modelQuads;
+        if(modelQuads>=64)
+        {
+            // Stop early on high-entropy meshes instead of growing a large
+            // dictionary only to discard it on every tile. Keep bounded scratch
+            // for the next tile; fallback still preserves all original corners.
+            int limit=Math.Min(16384,modelQuads/4);
+            bool overflow=false;
+            Span<GeometryTexel> corners=stackalloc GeometryTexel[4];
+            for(int q=0;q<groups.Length;q++)
+            {
+                if(groups[q]/regions is not (modelGroup or transparentModel)) continue;
+                int i=q*4;
+                var anchor=Anchor(i);
+                // A distant fractional coordinate may not survive subtract/add
+                // exactly. Use zero translation for that face rather than round.
+                for(int c=0;c<4;c++)
+                {
+                    int p=(i+c)*3;
+                    var v=new Vector3(mesh.xyz[p],mesh.xyz[p+1],mesh.xyz[p+2]);
+                    if(v-anchor+anchor!=v) { anchor=Vector3.Zero; break; }
+                }
+                for(int c=0;c<4;c++)
+                {
+                    int v=i+c,p=v*3;
+                    corners[c]=new(BitConverter.SingleToInt32Bits(mesh.xyz[p]-anchor.X),
+                        BitConverter.SingleToInt32Bits(mesh.xyz[p+1]-anchor.Y),BitConverter.SingleToInt32Bits(mesh.xyz[p+2]-anchor.Z),
+                        0);
+                }
+                var key=new ModelTemplate(corners[0],corners[1],corners[2],corners[3]);
+                if(!templates.TryGetValue(key,out int id))
+                {
+                    if(templates.Count==limit) { overflow=true; break; }
+                    templates.Add(key,id=templates.Count);
+                }
+                templateIds[q]=anchor==Vector3.Zero ? ~id : id;
+            }
+            shared=!overflow && modelQuads*2+templates.Count*4<=modelQuads*3; // Save at least 25% of model records.
+        }
+        var geometry=Rent(shared ? templateStart+templates.Count*4 : rectangleRecords+groups.Length+modelQuads*3,true);
+        Interlocked.Add(ref packedModelQuads,modelQuads);
+        if(shared)
+        {
+            Interlocked.Add(ref sharedModelQuads,modelQuads);
+            Interlocked.Add(ref modelRecordsSaved,modelQuads*2L-templates.Count*4L);
+        }
+        if(shared)
+            foreach(var pair in templates)
+            {
+                int start=templateStart+pair.Value*4;
+                Write(pair.Key.A,0); Write(pair.Key.B,1); Write(pair.Key.C,2); Write(pair.Key.D,3);
+                void Write(GeometryTexel corner,int offset)
+                {
+                    int address=start+offset;
+                    geometry[address]=corner;
+                }
+            }
         var t=tile.Tile;
         int nativeY=tile.MinY<0 ? -1 : (tile.MinY>>5)|((tile.MaxY>>5)<<16);
         bool hasWater=false;
@@ -269,6 +350,22 @@ internal sealed class GpuGeometry : IDisposable
             for (int n=ends[bin]-counts[bin];n<ends[bin];n++)
             {
                 int i=order[n]*4;
+                if(model && shared)
+                {
+                    int id=templateIds[order[n]];
+                    var anchor=id<0 ? Vector3.Zero : Anchor(i);
+                    int template=templateStart+(id<0?~id:id)*4;
+                    geometry[at]=new(BitConverter.SingleToInt32Bits(anchor.X),BitConverter.SingleToInt32Bits(anchor.Y),
+                        BitConverter.SingleToInt32Bits(anchor.Z),template-at);
+                    at++;
+                    geometry[at]=new(CornerAttribute(i),CornerAttribute(i+1),CornerAttribute(i+2),CornerAttribute(i+3));
+                    at++;
+                    int CornerAttribute(int v)
+                    {
+                        int flags=mesh.Flags![v],owner=((flags>>26)&3)|((flags>>>29)<<2);
+                        return ((Attribute(v,flags&~OwnerBits)-at)<<5)|owner;
+                    }
+                }
                 if (!model)
                 {
                     int id=(int)Math.Abs(mesh.Uv[2*i]),side=(int)mesh.Uv[2*i+1];
@@ -283,7 +380,7 @@ internal sealed class GpuGeometry : IDisposable
                     int p=v*3;
                     var position=new Vector3(mesh.xyz[p],mesh.xyz[p+1],mesh.xyz[p+2]);
                     lo=Vector3.Min(lo,position); hi=Vector3.Max(hi,position);
-                    if (!model) continue;
+                    if (!model || shared) continue;
                     int flags=mesh.Flags![v],owner=((flags>>26)&3)|((flags>>>29)<<2);
                     int delta=Attribute(v,flags&~OwnerBits)-at;
                     geometry[at++]=new(BitConverter.SingleToInt32Bits(position.X),BitConverter.SingleToInt32Bits(position.Y),
@@ -297,7 +394,7 @@ internal sealed class GpuGeometry : IDisposable
             {
                 float margin=model?6:0.5f;
                 clusters.Add(new(t.X,t.Z,t.Size,water?-1:nativeY,lo.X-margin,lo.Y-margin,lo.Z-margin,quads*6,
-                    hi.X+margin,hi.Y+margin,hi.Z+margin,model?~first:first,group));
+                    hi.X+margin,hi.Y+margin,hi.Z+margin,model?~(first|(shared?TemplateFlag:0)):first,group));
                 hasWater|=water;
                 first=at; quads=0; water=false; lo=new(float.MaxValue); hi=new(float.MinValue);
             }
@@ -310,9 +407,12 @@ internal sealed class GpuGeometry : IDisposable
         // Keep worker scratch bounded after unusually complex authored models.
         if (palette.Count>262144) modelPalette=null;
         palette.Clear(); materials.Clear(); clusters.Clear();
+        templates.Clear();
         return result;
 
-        int Attribute(int v,int flags)
+        Vector3 Anchor(int v)=>new(MathF.Floor(mesh.xyz[v*3]),MathF.Floor(mesh.xyz[v*3+1]),MathF.Floor(mesh.xyz[v*3+2]));
+        int Attribute(int v,int flags)=>geometry.Length+AttributeIndex(v,flags);
+        int AttributeIndex(int v,int flags)
         {
             var key=new GeometryTexel(BitConverter.SingleToInt32Bits(mesh.Uv[v*2]),BitConverter.SingleToInt32Bits(mesh.Uv[v*2+1]),
                 BitConverter.ToInt32(mesh.Rgba,v*4),flags);
@@ -320,7 +420,7 @@ internal sealed class GpuGeometry : IDisposable
             {
                 palette.Add(key,index=palette.Count);
             }
-            return geometry.Length+index;
+            return index;
         }
     }
 }
