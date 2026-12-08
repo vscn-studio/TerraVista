@@ -4,7 +4,7 @@ namespace TerraVista;
 
 internal sealed record TileGeometry(HorizonTile Tile, MeshData? SourceMesh, int MinY, int MaxY,
     int SurfaceTriangles, ColumnPos Witness, int WitnessY, bool Complete = true, bool Volumetric = false,
-    byte[]? ColumnCoverage = null, int[]? Revisions = null,bool Lightweight=false,GpuGeometry? Packed=null,TileDrawData? DrawData=null,bool Survey=false)
+    byte[]? ColumnCoverage = null, int[]? Revisions = null,bool Lightweight=false,GpuGeometry? Packed=null,TileDrawData? DrawData=null,bool Survey=false,byte[]? SampleSteps=null)
 {
     public MeshData Mesh=>SourceMesh??throw new InvalidOperationException("Tile already packed for the GPU.");
 }
@@ -116,11 +116,13 @@ internal static class SurfaceMesher
         int wx=tile.X,wz=tile.Z,witnessY=volume?.WitnessY??0;
         if (volume!=null) { wx=volume.Witness.X*32; wz=volume.Witness.Z*32; }
         var owned=new byte[cols*cols];
+        var sampleSteps=new byte[cols*cols];
         bool complete=true;
         for (int z=0;z<cols;z++)
         for (int x=0;x<cols;x++)
         {
             int px=tile.X+x*32,pz=tile.Z+z*32;
+            if (volumetric[z*cols+x]) sampleSteps[z*cols+x]=1;
             if ((uint)px>=mapX || (uint)pz>=mapZ || sampler.At(px,pz)!=null) owned[z*cols+x]=volume?.ColumnCoverage?[z*cols+x]??2;
             else complete=false;
         }
@@ -233,6 +235,8 @@ internal static class SurfaceMesher
             }
             var p=col.Sample(x+size/2,z+size/2);
             if (p.Height<=0) return;
+            ref byte sample=ref sampleSteps[(z>>5)*cols+(x>>5)];
+            sample=Math.Max(sample,(byte)size);
             Top(x,z,x+size,z+size,p);
             Walls(x,z,size,p);
         }
@@ -243,7 +247,11 @@ internal static class SurfaceMesher
             if (volumetric[(pz>>5)*cols+(px>>5)] || sampler.At(tile.X+px,tile.Z+pz) is not {} col) continue;
             if (col.SplitSurface(px,pz,step,step)) { Refine(col,px,pz,step); continue; }
             var p=cells[z*n+x]=col.Sample(px+step/2,pz+step/2);
-            if (p.Height>0) Walls(px,pz,step,p);
+            if (p.Height>0)
+            {
+                sampleSteps[(pz>>5)*cols+(px>>5)]=(byte)step;
+                Walls(px,pz,step,p);
+            }
         }
         for (int z=0;z<n;z++)
         for (int x=0;x<n;x++)
@@ -362,6 +370,6 @@ internal static class SurfaceMesher
             }
         }
         return new(tile,mesh,low==int.MaxValue?0:low,high,topTriangles,ColumnPos.At(wx,wz),witnessY,complete,volume!=null,
-            complete && !owned.AsSpan().Contains((byte)1) ? null : owned);
+            complete && !owned.AsSpan().Contains((byte)1) ? null : owned,SampleSteps:sampleSteps);
     }
 }

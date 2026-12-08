@@ -1,0 +1,397 @@
+using System.Diagnostics;
+using System.Reflection;
+using OpenTK.Graphics.OpenGL;
+using Vintagestory.API.Client;
+using Vintagestory.API.Common;
+using Vintagestory.API.MathTools;
+using Vintagestory.Client;
+using Vintagestory.Client.NoObf;
+
+namespace TerraVista.Tests;
+
+public sealed class MotionProbe : ModSystem
+{
+    private ICoreClientAPI api=null!;
+    private ClientMain game=null!;
+    private string output="",phase="joining";
+    private bool flight,ready,started,finished,forward,pickTargets,applyZoom;
+    private readonly Stopwatch clock=new();
+    private readonly FrameTimings timings=new();
+    private long lastFrame;
+    private int frame,seconds,groundFrames,oldFov;
+    private double start,nextCheck,nextTelemetry,distance,x,z,checkedX,checkedZ;
+    private double lastProgress,nextTurn,jumpAt=double.NegativeInfinity,jumpY,longestStall;
+    private bool jumpDown,awaitTakeoff;
+    private int jumps,takeoffs,turns;
+    private DryWalkPath path=null!;
+    private double nextPathCheck,holdUntil,nextFlightMode;
+    private bool canWalk;
+    private int shorelineTurns,startMoves,wetFrames;
+    private double lowestY=double.PositiveInfinity,highestY=double.NegativeInfinity;
+    private float yaw=MathF.PI,normalScale,zoomScale,wideScale;
+    private int cacheHits,initialCacheHits;
+    private object? renderer;
+    private System.Func<int> readCache=null!;
+    private System.Func<int,int,(int TileStep,int ProfileStep)> detail=null!;
+    private WalkDepth? skyline;
+    private readonly record struct Movement(int Frame,double Time,string Phase,double X,double Y,double Z,double CameraY,
+        float Pitch,float Yaw,bool Ground,bool Forward,int Fov,float Focal,int Cache,double Distance,bool Jump,bool JumpControl,
+        bool Wall,int Attempts,int Takeoffs,int Turns,bool Wet,bool Swimming,int ShoreTurns);
+    private readonly List<Movement> telemetry=new();
+    private readonly List<(double Time,string Phase,int Distance,int X,int Z,int Tile,int Profile)> ahead=new();
+    private readonly List<(double Time,string Phase,int X,int Z,double Distance,int OldTile,int OldProfile,int Tile,int Profile)> lod=new();
+    private readonly HashSet<(int,int)> lostInHold=new();
+    private readonly Dictionary<(int X,int Z),(int Tile,int Profile)> targets=new();
+    private readonly Dictionary<(int,int),double> refined=new();
+    private Vec3d? flightStart;
+    private double zoomAt=-1,stoppedAt,projectionLatency=-1,readyAt,launchToProbe;
+    private int width,height;
+    private string? finalReport;
+    private const BindingFlags Members=BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic;
+    private static object? Field(object? o,string name)=>o?.GetType().GetField(name,Members)?.GetValue(o);
+
+    public override void StartClientSide(ICoreClientAPI client)
+    {
+        if (Environment.GetEnvironmentVariable("TERRAVISTA_MOTION_OUTPUT") is not {Length:>0} directory) return;
+        output=directory; api=client; game=(ClientMain)api.World;
+        using var process=Process.GetCurrentProcess();
+        launchToProbe=(DateTime.UtcNow-process.StartTime.ToUniversalTime()).TotalSeconds;
+        clock.Start();
+        flight=Environment.GetEnvironmentVariable("TERRAVISTA_MOTION_ROUTE")=="Flight";
+        seconds=int.Parse(Environment.GetEnvironmentVariable("TERRAVISTA_TEST_SECONDS")??"60");
+        telemetry.EnsureCapacity(Math.Min(32768,seconds*(flight?12:250)));
+        oldFov=api.Settings.Int["fieldOfView"];
+        var pos=Environment.GetEnvironmentVariable("TERRAVISTA_FLIGHT_START")?.Split(',');
+        if (pos?.Length==3) flightStart=new(int.Parse(pos[0]),int.Parse(pos[1]),int.Parse(pos[2]));
+        Register(EnumRenderStage.Before,-0.1,"movement",Update);
+        Register(EnumRenderStage.Opaque,0.39,"terrain",Observe);
+        api.Event.RegisterRenderer(new DummyRenderer { RenderOrder=2.02,RenderRange=100000,action=_=>
+        {
+            if (finalReport is not {} report) return;
+            finalReport=null;
+            try
+            {
+                var platform=ScreenManager.Platform;
+                platform.LoadFrameBuffer((EnumFrameBuffer)(-1));
+                try { platform.SaveScreenshot(output,Path.Combine(output,flight?"flight.png":"walk.png"),false,true,null); }
+                finally { platform.UnloadFrameBuffer((EnumFrameBuffer)(-1)); }
+            }
+            finally
+            {
+                api.Settings.Int["fieldOfView"]=oldFov;
+                OverviewProbe.ExitAfterSave(game,()=>File.WriteAllText(Path.Combine(output,"result.txt"),report));
+            }
+        }},EnumRenderStage.Done,"terravista-route-snapshot");
+    }
+
+    private void Register(EnumRenderStage stage,double order,string name,Action action)=>
+        api.Event.RegisterRenderer(new DummyRenderer {RenderOrder=order,RenderRange=100000,action=_=>{
+            if (finished) return;
+            try { action(); } catch (Exception ex) { Finish(false,ex.ToString()); }
+        }},stage,"terravista-route-"+name);
+
+    private void Update()
+    {
+        double now=clock.Elapsed.TotalSeconds;
+        long stamp=Stopwatch.GetTimestamp();
+        if (lastFrame!=0) timings.Add(now,Stopwatch.GetElapsedTime(lastFrame,stamp).TotalMilliseconds,phase);
+        lastFrame=stamp; frame++;
+        if (api.World.Player?.Entity is not {} player) return;
+        if (!ready)
+        {
+            var dialog=api.Gui.OpenedGuis.FirstOrDefault(d=>d.GetType().Name=="GuiDialogCreateCharacter");
+            if (dialog!=null) { dialog.GetType().GetMethod("OnConfirm",Members)!.Invoke(dialog,null); return; }
+            if (!game.BlocksReceivedAndLoaded) return;
+            if (game.IsPaused) api.PauseGame(false);
+            var system=api.ModLoader.Systems.Single(s=>s.GetType().FullName=="TerraVista.TerraVistaSystem");
+            var horizon=Field(system,"horizon");
+            if ((renderer=Field(horizon,"renderer"))==null) return;
+            var stream=Field(horizon,"stream")!;
+            readCache=stream.GetType().GetProperty("Restored")!.GetMethod!.CreateDelegate<System.Func<int>>(stream);
+            detail=renderer.GetType().GetMethod("RenderedDetail",Members)!
+                .CreateDelegate<System.Func<int,int,(int,int)>>(renderer);
+            game.ShouldRender2DOverlays=false;
+            api.Settings.Int["fieldOfView"]=70;
+            ready=true; readyAt=now;
+            path=new(api.World.BlockAccessor);
+            if (flight)
+            {
+                api.SendChatMessage("/gamemode 3");
+                if (flightStart==null)
+                {
+                    var cam=player.CameraPos;
+                    flightStart=new(cam.X,Math.Max(cam.Y,api.World.SeaLevel)+72,cam.Z);
+                }
+                flightStart.Y=Math.Max(flightStart.Y,api.World.BlockAccessor.MapSizeY+2);
+                Teleport();
+            }
+        }
+        if (game.IsPaused) api.PauseGame(false);
+        var pos=player.Pos;
+        if (!started && flight)
+        {
+            cacheHits=readCache();
+            if (now-readyAt>100) { Finish(false,$"Flight setup timed out at {pos}, cache_reads={cacheHits}"); return; }
+            if (api.World.Player.WorldData.CurrentGameMode!=EnumGameMode.Spectator ||
+                pos.SquareDistanceTo(flightStart!)>36 || cacheHits==0)
+            {
+                if (now>=nextCheck) { Teleport(); nextCheck=now+5; }
+                return;
+            }
+            var data=api.World.Player.WorldData;
+            if (data.FreeMovePlaneLock!=EnumFreeMovAxisLock.Y || player.Controls.FlyPlaneLock!=EnumFreeMovAxisLock.Y)
+            {
+                if (now>=nextFlightMode)
+                {
+                    data.MoveSpeedMultiplier=2;
+                    api.ChatCommands.ExecuteUnparsed(".lockfly 2",new TextCommandCallingArgs {
+                        Caller=Caller.FromPlayer(api.World.Player,privileges:["*"]) });
+                    nextFlightMode=now+2;
+                }
+                return;
+            }
+        }
+        if (!started)
+        {
+            if (!flight && (!player.OnGround || path.Wet(player) || !path.ChooseHeading(player,ref yaw,out _)))
+            {
+                if (now-readyAt>30) { Finish(false,"No loaded, dry starting route near the survival spawn."); return; }
+                if (now>=nextCheck && now-readyAt>2)
+                {
+                    if (path.FindDryStart(player) is {} land)
+                    {
+                        api.SendChatMessage(FormattableString.Invariant($"/tp ={land.X:F2} ={land.Y:F2} ={land.Z:F2}"));
+                        startMoves++;
+                    }
+                    nextCheck=now+3;
+                }
+                return;
+            }
+            start=lastProgress=now; x=checkedX=pos.X; z=checkedZ=pos.Z; nextTurn=now+2; started=true;
+            initialCacheHits=cacheHits;
+            if (!flight && api.World.Player.WorldData.CurrentGameMode!=EnumGameMode.Survival)
+                throw new InvalidDataException("The fresh walk world must use survival movement.");
+        }
+        if (path.Wet(player))
+        {
+            wetFrames++;
+            Finish(false,FormattableString.Invariant($"Route entered liquid at {pos.X:F2},{pos.Y:F2},{pos.Z:F2}, wet_frames={wetFrames}"));
+            return;
+        }
+        lowestY=Math.Min(lowestY,pos.Y); highestY=Math.Max(highestY,pos.Y);
+        double dx=pos.X-x,dz=pos.Z-z;
+        double moved=Math.Sqrt(dx*dx+dz*dz);
+        if (forward && moved<32) distance+=moved;
+        x=pos.X; z=pos.Z;
+        if (player.OnGround) groundFrames++;
+        double t=(now-start)/seconds;
+        string nextPhase=flight ? t<.30 ? "fly-normal" : t<.56 ? "zoom-hold" : t<.80 ? "fly-zoom" : "fly-wide" : "walk";
+        if (nextPhase!=phase)
+        {
+            phase=nextPhase;
+            if (phase=="zoom-hold") { pickTargets=true; stoppedAt=now; }
+            if (phase=="fly-wide") api.Settings.Int["fieldOfView"]=95;
+        }
+        if (applyZoom)
+        {
+            applyZoom=false;
+            zoomAt=now;
+            api.Settings.Int["fieldOfView"]=25;
+        }
+        if (!flight) WalkPastObstacles(player,now);
+        api.Input.MousePitch=player.Pos.Pitch=MathF.PI+(flight ? .17f : .015f);
+        api.Input.MouseYaw=player.Pos.Yaw=yaw;
+        SetForward(flight ? phase!="zoom-hold" : canWalk && now>=holdUntil);
+        if (t>=1)
+        {
+            string result=FormattableString.Invariant($"world={api.World.SavegameIdentifier} client_seed={api.World.Seed} map={api.World.BlockAccessor.MapSizeX}x{api.World.BlockAccessor.MapSizeZ} framebuffer={width}x{height} shadows={api.Settings.Int["shadowMapQuality"]} launch_to_ready_s={launchToProbe+readyAt:F2} launch_to_motion_s={launchToProbe+start:F2} path_blocks={distance:F1} ground_frames={groundFrames} frames={frame}");
+            result+=FormattableString.Invariant($" wet_frames={wetFrames} min_feet_y={lowestY:F2} max_feet_y={highestY:F2}");
+            bool ok=distance>=(flight ? 64 : 8);
+            if (flight)
+            {
+                int fine=targets.Count(k=>k.Value.Profile==1);
+                result+=FormattableString.Invariant($" initial_cache_reads={initialCacheHits} cache_reads={readCache()} focal_normal={normalScale:F0} focal_zoom={zoomScale:F0} focal_wide={wideScale:F0} sampled_targets={targets.Count} initially_finest={fine} refined_in_hold={refined.Count} lost_in_hold={lostInHold.Count} projection_change_s={projectionLatency:F4}");
+                ok &= initialCacheHits>0 && targets.Count>0 && zoomScale>1.6*normalScale && wideScale<.85*normalScale &&
+                    projectionLatency>=0 && lostInHold.Count==0 && (fine==targets.Count || refined.Count>0) &&
+                    highestY-lowestY<.75 && lowestY>=api.World.BlockAccessor.MapSizeY+1;
+            }
+            else
+            {
+                var checks=skyline!.Write(output);
+                ok &= groundFrames>5 && checks.Comparable>10 && longestStall<8;
+                result+=FormattableString.Invariant($" jump_attempts={jumps} jump_takeoffs={takeoffs} avoidance_turns={turns} shoreline_turns={shorelineTurns} dry_start_moves={startMoves} longest_stall_s={longestStall:F2} depth_frames={checks.Samples} comparable_frames={checks.Comparable} reversal_candidates={checks.Candidates} jump_candidates={checks.JumpCandidates} skipped_depth_frames={skyline.Dropped}");
+            }
+            Finish(ok,result);
+        }
+    }
+
+    private void Teleport()=>api.SendChatMessage($"/tp ={(int)flightStart!.X} ={(int)flightStart.Y} ={(int)flightStart.Z}");
+
+    private void WalkPastObstacles(EntityPlayer player,double now)
+    {
+        double sinceJump=now-jumpAt;
+        if (jumpDown && sinceJump>=.18) SetKey(GlKeys.Space,false,ref jumpDown);
+        if (awaitTakeoff && !player.OnGround && player.Pos.Y>jumpY+.10) { takeoffs++; awaitTakeoff=false; }
+        if (sinceJump>.7) awaitTakeoff=false;
+
+        double dx=x-checkedX,dz=z-checkedZ;
+        if (dx*dx+dz*dz>=.5*.5)
+        {
+            checkedX=x; checkedZ=z; lastProgress=now; nextTurn=now+2;
+        }
+        double stalled=now-lastProgress;
+        longestStall=Math.Max(longestStall,stalled);
+        if (now>=nextTurn && (player.OnGround || stalled>=3))
+        {
+            yaw+=MathF.PI/3; turns++; nextTurn=now+1.6; nextPathCheck=0;
+        }
+        if (now>=nextPathCheck)
+        {
+            float oldYaw=yaw;
+            canWalk=path.ChooseHeading(player,ref yaw,out bool water);
+            if (oldYaw!=yaw) { holdUntil=now+.12; turns++; if (water) shorelineTurns++; }
+            nextPathCheck=now+.15;
+        }
+        if (canWalk && now>=holdUntil && player.OnGround && sinceJump>=.8 && (player.CollidedHorizontally || stalled>=.55))
+        {
+            jumpAt=now; jumpY=player.Pos.Y; jumps++; awaitTakeoff=player.OnGround;
+            SetKey(GlKeys.Space,true,ref jumpDown);
+        }
+    }
+
+    private void SetForward(bool down)=>SetKey(GlKeys.W,down,ref forward);
+
+    private void SetKey(GlKeys code,bool down,ref bool held)
+    {
+        if (down==held && (!down || game.KeyboardState[(int)code])) return;
+        var key=new KeyEvent {KeyCode=(int)code};
+        if (down) game.OnKeyDown(key); else game.OnKeyUp(key);
+        held=down;
+    }
+
+    private void Observe()
+    {
+        if (!started) return;
+        double now=clock.Elapsed.TotalSeconds;
+        var entity=api.World.Player.Entity;
+        var cam=entity.CameraPos;
+        var fb=api.Render.FrameBuffers[(int)EnumFrameBuffer.Primary];
+        var proj=api.Render.CurrentProjectionMatrix;
+        var rot=api.Render.CameraMatrixOriginf;
+        width=fb.Width; height=fb.Height;
+        float focal=fb.Height*proj[5]/2;
+        if (flight && zoomAt>=0 && projectionLatency<0 && focal>1.6*normalScale) projectionLatency=now-zoomAt;
+        if (flight && phase=="fly-normal") normalScale=focal;
+        if (flight && phase=="fly-zoom") zoomScale=focal;
+        if (flight && phase=="fly-wide") wideScale=focal;
+        if (!flight)
+        {
+            skyline??=new(fb.Height);
+            skyline.Capture(new(frame,now,cam.X,cam.Y,cam.Z,yaw,fb.Height/2d+focal*rot[6]/rot[5],
+                -0.25*focal*rot[4]/(rot[5]*proj[0]),fb.Height,entity.OnGround,jumpDown),fb.Width);
+        }
+        if (pickTargets && now-stoppedAt>=.5)
+        {
+            pickTargets=false;
+            SelectVisibleTargets(fb,proj,rot,cam);
+            applyZoom=true;
+        }
+        if (phase=="zoom-hold")
+            foreach (var (p,old) in targets)
+            {
+                var current=detail(p.X,p.Z);
+                if (current.TileStep==0) lostInHold.Add(p);
+                else if (zoomAt>=0 && focal>normalScale*1.6 && current.ProfileStep>0 && current.ProfileStep<old.Profile)
+                    refined.TryAdd(p,now-zoomAt);
+            }
+        if (flight && now<nextTelemetry) return;
+        if (now>=nextTelemetry) { cacheHits=readCache(); nextTelemetry=now+.1; }
+        telemetry.Add(new(frame,now,phase,entity.Pos.X,entity.Pos.Y,entity.Pos.Z,cam.Y,entity.Pos.Pitch,entity.Pos.Yaw,
+            entity.OnGround,entity.Controls.Forward,api.Settings.Int["fieldOfView"],focal,cacheHits,distance,jumpDown,entity.Controls.Jump,
+            entity.CollidedHorizontally,jumps,takeoffs,turns,entity.FeetInLiquid,entity.Swimming,shorelineTurns));
+        if (!flight) return;
+        double horizontal=Math.Max(1e-6,Math.Sqrt(rot[2]*rot[2]+rot[10]*rot[10]));
+        for (int d=160;d<=2560;d*=2)
+        {
+            int cx=(int)Math.Floor((cam.X-rot[2]*d/horizontal)/32),cz=(int)Math.Floor((cam.Z-rot[10]*d/horizontal)/32);
+            if (cx<0 || cz<0 || cx>=api.World.BlockAccessor.MapSizeX/32 || cz>=api.World.BlockAccessor.MapSizeZ/32) continue;
+            var q=detail(cx,cz);
+            ahead.Add((now,phase,d,cx,cz,q.TileStep,q.ProfileStep));
+        }
+        foreach (var (p,old) in targets)
+        {
+            var actual=detail(p.X,p.Z);
+            double d=Math.Sqrt(Math.Pow(32*p.X+16-cam.X,2)+Math.Pow(32*p.Z+16-cam.Z,2));
+            lod.Add((now,phase,p.X,p.Z,d,old.Tile,old.Profile,actual.TileStep,actual.ProfileStep));
+        }
+    }
+
+    // Reconstruct fixed, visible world columns from the renderer's linear eye
+    // depth just before zoom. Sampling only the central region keeps the targets
+    // inside the narrower frustum while the camera is stationary.
+    private void SelectVisibleTargets(FrameBufferRef fb,float[] projection,float[] rotation,Vec3d camera)
+    {
+        if (Field(Field(renderer,"depth"),"framebuffer") is not int fbo || fbo==0) return;
+        int old=GL.GetInteger(GetPName.ReadFramebufferBinding);
+        var depths=new float[fb.Width/4];
+        GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer,fbo);
+        try
+        {
+            for (int row=0;row<9;row++)
+            {
+                int py=fb.Height*(72+7*row)/200;
+                GL.ReadPixels(3*fb.Width/8,py,depths.Length,1,PixelFormat.Red,PixelType.Float,depths);
+                for (int i=0;i<depths.Length;i+=Math.Max(1,depths.Length/24))
+                {
+                    double d=depths[i];
+                    if (!(d>0 && d<36864)) continue;
+                    double vx=(2*(3*fb.Width/8+i+.5)/fb.Width-1)*d/projection[0];
+                    double vy=(2*(py+.5)/fb.Height-1)*d/projection[5];
+                    vx-=rotation[12]; vy-=rotation[13]; d+=rotation[14];
+                    int cx=(int)Math.Floor((camera.X+rotation[0]*vx+rotation[1]*vy-rotation[2]*d)/32);
+                    int cz=(int)Math.Floor((camera.Z+rotation[8]*vx+rotation[9]*vy-rotation[10]*d)/32);
+                    var q=detail(cx,cz);
+                    if (q.ProfileStep>0) targets.TryAdd((cx,cz),q);
+                }
+            }
+        }
+        finally { GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer,old); }
+    }
+
+    private void Finish(bool ok,string message)
+    {
+        if (finished) return;
+        finished=true; SetForward(false); SetKey(GlKeys.Space,false,ref jumpDown);
+        timings.Write(output);
+        using (var csv=File.CreateText(Path.Combine(output,"movement.csv")))
+        {
+            csv.WriteLine("frame,t_s,phase,feet_x,feet_y,feet_z,camera_y,pitch,yaw,on_ground,forward,fov_setting,projection_y_px,cache_reads,path_blocks,jump_key,jump_control,hit_wall,jump_attempts,jump_takeoffs,avoidance_turns,feet_in_liquid,swimming,shoreline_turns");
+            foreach (var m in telemetry)
+                csv.WriteLine(FormattableString.Invariant($"{m.Frame},{m.Time:F5},{m.Phase},{m.X:F3},{m.Y:F4},{m.Z:F3},{m.CameraY:F4},{m.Pitch:F4},{m.Yaw:F4},{m.Ground},{m.Forward},{m.Fov},{m.Focal:F1},{m.Cache},{m.Distance:F3},{m.Jump},{m.JumpControl},{m.Wall},{m.Attempts},{m.Takeoffs},{m.Turns},{m.Wet},{m.Swimming},{m.ShoreTurns}"));
+        }
+        if (flight)
+        {
+            using (var csv=File.CreateText(Path.Combine(output,"flight-lod.csv")))
+            {
+                csv.WriteLine("t_s,phase,column_x,column_z,horizontal_blocks,initial_tile_step,initial_profile_step,tile_step,profile_step");
+                foreach (var t in lod)
+                    csv.WriteLine(FormattableString.Invariant($"{t.Time:F4},{t.Phase},{t.X},{t.Z},{t.Distance:F1},{t.OldTile},{t.OldProfile},{t.Tile},{t.Profile}"));
+            }
+            using (var csv=File.CreateText(Path.Combine(output,"flight-ahead.csv")))
+            {
+                csv.WriteLine("t_s,phase,forward_blocks,column_x,column_z,tile_step,profile_step");
+                foreach (var a in ahead)
+                    csv.WriteLine(FormattableString.Invariant($"{a.Time:F4},{a.Phase},{a.Distance},{a.X},{a.Z},{a.Tile},{a.Profile}"));
+            }
+            using var f=File.CreateText(Path.Combine(output,"refinement.csv"));
+            f.WriteLine("column_x,column_z,initial_tile_step,initial_profile_step,first_finer_s");
+            foreach (var (p,initial) in targets)
+            {
+                string elapsed=refined.TryGetValue(p,out double time) ? FormattableString.Invariant($"{time:F4}") : "";
+                f.WriteLine($"{p.X},{p.Z},{initial.Tile},{initial.Profile},{elapsed}");
+            }
+        }
+        skyline?.Dispose();
+        finalReport=(ok?"PASS ":"FAIL ")+message;
+    }
+}

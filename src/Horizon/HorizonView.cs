@@ -134,9 +134,18 @@ internal sealed class HorizonView
     }
     // Fine columns can arrive independently. Keep their upload and rebuild
     // footprint small, while distant patches continue to batch many columns.
+    // Once a 16-block footprint is at most two pixels wide, batch the same
+    // profile meshes by save page. Geometry and sampled heights stay identical.
+    private bool DrawSurveyPage(HorizonTile page)
+    {
+        double limit=Math.Max(4096,8d*ProjectionScale);
+        return ProjectionScale>0 && page.DistanceSquared(CenterX,CenterZ,CameraMargin)+(double)Altitude*Altitude>=limit*limit;
+    }
+
     public HorizonTile SurveyTile(ColumnPos p)
     {
-        if (!SurveyAssistance) return WorldSurvey.Tile(p);
+        var page=WorldSurvey.Tile(p);
+        if (!SurveyAssistance || DrawSurveyPage(page)) return page;
         var patch=WorldSurvey.MeshTile(p);
         int size=SurveyResolution(patch)<=2 ? 64 : patch.Size;
         return new(p.X*32 & -size,p.Z*32 & -size,size);
@@ -146,7 +155,7 @@ internal sealed class HorizonView
     // Bounding each job keeps nearby refinement from delaying the world survey.
     internal byte[]? SurveyColumns(HorizonTile tile,int step,byte[]? attempted,int limit=WorldSurvey.FineBatch,byte[]? unavailable=null)
     {
-        var candidates=new List<(int Index,double Distance)>();
+        var candidates=new List<(int Index,double Priority)>();
         for (int z=0;z<WorldSurvey.Columns;z++)
         for (int x=0;x<WorldSurvey.Columns;x++)
         {
@@ -155,10 +164,10 @@ internal sealed class HorizonView
             if (attempted!=null && WorldSurvey.Has(attempted,i) || unavailable!=null && WorldSurvey.Has(unavailable,i) ||
                 column.X>=MapX || column.Z>=MapZ ||
                 column.DistanceSquared(CenterX,CenterZ)>(double)RequestRadius*RequestRadius || SurveyResolution(column)!=step) continue;
-            candidates.Add((i,column.DistanceSquared(CenterX,CenterZ)));
+            candidates.Add((i,Priority(column.X+16,column.Z+16)));
         }
         if (candidates.Count==0) return null;
-        candidates.Sort((a,b)=>a.Distance.CompareTo(b.Distance));
+        candidates.Sort((a,b)=>a.Priority!=b.Priority ? a.Priority.CompareTo(b.Priority) : a.Index.CompareTo(b.Index));
         var mask=new byte[WorldSurvey.Count/8];
         for (int i=0;i<Math.Min(limit,candidates.Count);i++) WorldSurvey.Mark(mask,candidates[i].Index);
         return mask;
@@ -175,7 +184,7 @@ internal sealed class HorizonView
     // Elsewhere the survey parent remains the owner until a leaf is in this band.
     public bool Refines(HorizonTile t)
     {
-        if (Overview || !SurveyAssistance && halfWidth<RefinementRadius) return true;
+        if (!SurveyAssistance && (Overview || halfWidth<RefinementRadius)) return true;
         double near=t.DistanceSquared(CenterX,CenterZ);
         double dx=Math.Max(Math.Abs(t.X-CenterX),Math.Abs(t.X+t.Size-CenterX));
         double dz=Math.Max(Math.Abs(t.Z-CenterZ),Math.Abs(t.Z+t.Size-CenterZ));
@@ -299,19 +308,26 @@ internal sealed class HorizonView
             var surveyTiles=new List<HorizonTile>();
             if (SurveyAssistance)
                 foreach (var page in SurveyPages)
-                for (int dz=0;dz<WorldSurvey.Size;dz+=WorldSurvey.MeshSize)
-                for (int dx=0;dx<WorldSurvey.Size;dx+=WorldSurvey.MeshSize)
                 {
-                    var patch=new HorizonTile(page.X+dx,page.Z+dz,WorldSurvey.MeshSize);
-                    if (patch.X>=mapX || patch.Z>=mapZ || patch.DistanceSquared(x,z,CameraMargin)>(double)radius*radius) continue;
-                    int size=SurveyTile(ColumnPos.At(patch.X,patch.Z)).Size;
-                    for (int pz=patch.Z;pz<Math.Min(mapZ,patch.Z+patch.Size);pz+=size)
-                    for (int px=patch.X;px<Math.Min(mapX,patch.X+patch.Size);px+=size)
+                    if (DrawSurveyPage(page))
                     {
-                        var part=new HorizonTile(px,pz,size);
-                        if (part.DistanceSquared(x,z,CameraMargin)>(double)radius*radius) continue;
-                        Resident.Add(part);
-                        surveyTiles.Add(part);
+                        surveyTiles.Add(page);
+                        continue;
+                    }
+                    for (int dz=0;dz<WorldSurvey.Size;dz+=WorldSurvey.MeshSize)
+                    for (int dx=0;dx<WorldSurvey.Size;dx+=WorldSurvey.MeshSize)
+                    {
+                        var patch=new HorizonTile(page.X+dx,page.Z+dz,WorldSurvey.MeshSize);
+                        if (patch.X>=mapX || patch.Z>=mapZ || patch.DistanceSquared(x,z,CameraMargin)>(double)radius*radius) continue;
+                        int size=SurveyTile(ColumnPos.At(patch.X,patch.Z)).Size;
+                        for (int pz=patch.Z;pz<Math.Min(mapZ,patch.Z+patch.Size);pz+=size)
+                        for (int px=patch.X;px<Math.Min(mapX,patch.X+patch.Size);px+=size)
+                        {
+                            var part=new HorizonTile(px,pz,size);
+                            if (part.DistanceSquared(x,z,CameraMargin)>(double)radius*radius) continue;
+                            Resident.Add(part);
+                            surveyTiles.Add(part);
+                        }
                     }
                 }
             SurveyTiles=SurveyAssistance ? surveyTiles.OrderBy(t=>t.DistanceSquared(x,z)).ToArray() : SurveyPages;

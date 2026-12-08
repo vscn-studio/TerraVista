@@ -17,6 +17,28 @@ uniform vec3 cameraOffset;
 layout(binding=15) uniform sampler2D nativeSections;
 uniform ivec2 nativeOrigin;
 uniform float radius;
+layout(std430,binding=5) readonly buffer DepthTiles { float farthest[]; };
+uniform ivec2 viewport;
+uniform vec2 nativeProjection;
+
+bool hiddenByTerrain(vec3 lo,vec3 hi) {
+    vec3 halfSize=(hi-lo)*0.5;
+    vec4 center=viewProjection*vec4((lo+hi)*0.5,1.0);
+    mat4 rows=transpose(viewProjection);
+    float dw=dot(abs(rows[3].xyz),halfSize), nearest=center.w-dw;
+    if (nearest<=1.0) return false;
+    vec2 ndc=center.xy/center.w;
+    vec2 delta=(vec2(dot(abs(rows[0].xyz),halfSize),dot(abs(rows[1].xyz),halfSize))+abs(ndc)*dw)/nearest;
+    ivec2 a=clamp(ivec2(floor((ndc-delta+1.0)*0.5*viewport))-1,ivec2(0),viewport-1)/16;
+    ivec2 b=clamp(ivec2(ceil((ndc+delta+1.0)*0.5*viewport))+1,ivec2(0),viewport-1)/16;
+    if (any(greaterThan(b-a,ivec2(3)))) return false;
+    float join=0.72*nativeProjection.y/(nativeProjection.x+1.0);
+    float depth=(1.0-nativeProjection.x+nativeProjection.y/min(nearest,join))*0.5-0.000002;
+    int width=(viewport.x+15)/16;
+    for (int y=a.y;y<=b.y;y++) for (int x=a.x;x<=b.x;x++)
+        if (farthest[y*width+x]>=depth) return false;
+    return true;
+}
 
 bool visible(vec3 lo, vec3 hi) {
     vec2 nearEdge = max(max(lo.xz, -hi.xz), vec2(0.0));
@@ -44,6 +66,7 @@ void main() {
         t.direction==1 && hi.x<=0.0 || t.direction==2 && lo.x>=0.0 ||
         t.direction==3 && hi.z<=0.0 || t.direction==4 && lo.z>=0.0;
     bool draw=!back && visible(lo,hi);
+    if (draw && viewport.x>0 && hiddenByTerrain(lo,hi)) draw=false;
     int width=t.size>>5;
     ivec2 first=(ivec2(t.x,t.z)>>5)-nativeOrigin;
     ivec2 extent=textureSize(nativeSections,0);

@@ -1,0 +1,73 @@
+#requires -Version 7.0
+param(
+    [Parameter(Mandatory)][ValidateSet('Walk','Overview','Flight')][string]$Route,
+    [Parameter(Mandatory)][string]$OutputRoot,
+    [Parameter(Mandatory)][string]$VSRun,
+    [string]$GamePath=$env:VINTAGE_STORY,
+    [string]$Save,
+    [string]$CacheRoot,
+    [int[]]$FlightStart,
+    [ValidateRange(1,1000000)][int]$CameraAltitude,
+    [ValidateRange(20,600)][int]$Seconds=60,
+    [ValidateRange(1,1440)][int]$TimeoutMinutes=15,
+    [ValidateSet(16384,32768)][int]$Radius=32768,
+    [ValidateRange(1,3)][int]$Shadows=1,
+    [switch]$RequireStable60
+)
+$ErrorActionPreference='Stop'
+if (($Route -eq 'Walk' -and ($Save -or $CacheRoot)) -or ($Route -ne 'Walk' -and !$Save)) {
+    throw 'Walk creates a new survival world. Flight and Overview require -Save.'
+}
+if (($Route -eq 'Flight' -and !$CacheRoot) -or ($Route -ne 'Flight' -and $FlightStart) -or
+    ($FlightStart -and $FlightStart.Count -ne 3)) { throw 'Flight requires -CacheRoot and accepts optional absolute -FlightStart X,Y,Z.' }
+if ($CameraAltitude -and $Route -ne 'Overview') { throw '-CameraAltitude applies to the Overview route.' }
+$game=(Get-Item -LiteralPath $GamePath).FullName
+$runner=(Get-Item -LiteralPath $VSRun).FullName
+$root=[IO.Path]::GetFullPath($OutputRoot)
+$directory=Join-Path $root ("$Route-" + [DateTime]::Now.ToString('yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0,8))
+foreach ($folder in 'Mods','ModConfig','Saves') { [void][IO.Directory]::CreateDirectory((Join-Path $directory $folder)) }
+$repository=(Get-Item -LiteralPath "$PSScriptRoot/..").FullName
+dotnet build "$repository/TerraVista.csproj" -c Release "-p:GamePath=$game" -v:q --nologo
+if ($LASTEXITCODE) { throw 'Mod build failed.' }
+Copy-Item -LiteralPath "$repository/artifacts/terravista_1.0.0-rc.1.zip" -Destination "$directory/Mods"
+$settings=@{
+    intSettings=@{viewDistance=128;vsyncMode=0;maxFPS=250;ssaoQuality=0;shadowMapQuality=$Shadows
+        cloudRenderMode=1;fieldOfView=70;gameWindowMode=0;screenWidth=1920;screenHeight=1080}
+    boolSettings=@{allowSSBOs=$true;wavyWater=$true;wavingStuff=$true}
+    floatSettings=@{ssaa=1.0}
+}
+$settings | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$directory/clientsettings.json"
+@{HorizonDistanceBlocks=$Radius;FullWorldLoad=($Route -eq 'Overview');UseServerAssistance=$true;PreloadDistanceBlocks=4096} |
+    ConvertTo-Json | Set-Content -LiteralPath "$directory/ModConfig/terravista.json"
+@{EnableWorldgenAssistance=$true;GenerateMissingColumns=($Route -eq 'Walk');MaxDistanceBlocks=$Radius;ConcurrentColumns=2} |
+    ConvertTo-Json | Set-Content -LiteralPath "$directory/ModConfig/terravista-server.json"
+if ($Save) {
+    dotnet build "$PSScriptRoot/GeometryChecks.csproj" -c Release "-p:GamePath=$game" -v:q --nologo
+    if ($LASTEXITCODE) { throw 'Save checker build failed.' }
+    $source=(Get-Item -LiteralPath $Save).FullName
+    $cacheArgs=if ($CacheRoot) { (Get-Item -LiteralPath $CacheRoot).FullName }
+    $snapshotArgs=@('--snapshot-route',$source,$directory)
+    if ($cacheArgs) { $snapshotArgs+=$cacheArgs }
+    dotnet "$PSScriptRoot/bin/Release/net10.0/GeometryChecks.dll" @snapshotArgs | Tee-Object -FilePath "$directory/input.txt"
+    if ($LASTEXITCODE) { throw 'Could not snapshot the specified world and its LOD cache.' }
+}
+if ($Route -eq 'Overview') {
+    $reference=Join-Path $directory 'reference.vcdbs'
+    Copy-Item -LiteralPath "$directory/Saves/route.vcdbs" -Destination $reference
+    $cameraArgs=@{}
+    if ($CameraAltitude) { $cameraArgs.CameraAltitude=$CameraAltitude }
+    & "$PSScriptRoot/Run-Overview.ps1" @cameraArgs -Profile $directory -World route -ReferenceSave $reference -GamePath $game `
+        -VSRun $runner -Radius $Radius -MeasureSeconds $Seconds -TimeoutMinutes $TimeoutMinutes
+    $results=(Get-ChildItem -LiteralPath "$directory/TerraVistaOverview" -Directory | Select-Object -First 1).FullName
+} else {
+    $variables=@{TERRAVISTA_MOTION_OUTPUT=$directory;TERRAVISTA_MOTION_ROUTE=$Route;TERRAVISTA_TEST_SECONDS=$Seconds}
+    if ($FlightStart) { $variables.TERRAVISTA_FLIGHT_START=$FlightStart -join ',' }
+    & "$PSScriptRoot/Invoke-Probe.ps1" -ProfilePath $directory -GameDir $game -RunnerPath $runner -World route `
+        -RunDir $directory -Variables $variables -TimeoutMinutes $TimeoutMinutes
+    $results=$directory
+}
+$timings=Import-Csv -LiteralPath "$results/timings.csv"
+$timings | Format-Table phase,frames,avg_fps,p95_ms,p99_ms,max_ms,over_16_67ms,all_frames_60fps | Out-Host
+if ($RequireStable60 -and ($timings | Where-Object { $_.phase -ne 'joining' -and $_.all_frames_60fps -ne 'True' })) {
+    throw "A measured gameplay frame exceeded the 60 FPS budget. See $results/timings.csv"
+}

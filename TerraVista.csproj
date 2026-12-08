@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <EnableDefaultNoneItems>false</EnableDefaultNoneItems>
     <GamePath Condition="'$(GamePath)' == ''">$(VINTAGE_STORY)</GamePath>
   </PropertyGroup>
 
@@ -23,7 +24,7 @@
   </ItemGroup>
 
   <Target Name="CheckGamePath" BeforeTargets="ResolveAssemblyReferences" Condition="!Exists('$(GamePath)/VintagestoryLib.dll')">
-    <Error Text="Set VINTAGE_STORY to the Vintage Story 1.22.7 installation directory, or pass -p:GamePath=..." />
+    <Error Text="Set VINTAGE_STORY to the Vintage Story 1.23.0-pre.3 installation directory, or pass -p:GamePath=..." />
   </Target>
 
   <Target Name="PackageMod" AfterTargets="Build" Condition="'$(Configuration)' == 'Release'">

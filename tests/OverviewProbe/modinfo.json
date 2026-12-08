@@ -6,5 +6,5 @@
   "version": "1.0.0",
   "side": "Client",
   "requiredOnServer": false,
-  "dependencies": { "game": "1.22.7", "terravista": "0.9.5" }
+  "dependencies": { "game": "1.23.0-pre.3", "terravista": "1.0.0-rc.1" }
 }

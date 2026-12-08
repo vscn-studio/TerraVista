@@ -4,11 +4,12 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <DefaultItemExcludes>$(DefaultItemExcludes);OverviewProbe/bin/**;OverviewProbe/obj/**</DefaultItemExcludes>
     <GamePath Condition="'$(GamePath)' == ''">$(VINTAGE_STORY)</GamePath>
   </PropertyGroup>
   <ItemGroup>
     <Compile Remove="OverviewProbe/**/*.cs" />
-    <Compile Include="../src/Horizon/HorizonOwnership.cs" />
+    <Compile Include="../src/Horizon/HorizonOwnership.cs;../src/Horizon/PreloadArea.cs" />
     <Compile Include="../src/Horizon/GpuQuad.cs" />
     <Compile Include="../src/Horizon/FarSurface.cs;../src/Horizon/FarMesher.cs" />
     <Compile Include="../src/Horizon/SurfaceClimate.cs" />

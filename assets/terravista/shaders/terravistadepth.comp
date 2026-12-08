@@ -1,0 +1,22 @@
+#version 430 core
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=14) uniform sampler2D nativeDepth;
+layout(std430,binding=5) writeonly buffer DepthTiles { float farthest[]; };
+shared float samples[64];
+void main() {
+    ivec2 size=textureSize(nativeDepth,0);
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy)*2;
+    // A clear pixel, including padding at the viewport edge, keeps the cell open.
+    float d=1.0;
+    if (all(lessThan(p+1,size))) {
+        d=max(max(texelFetch(nativeDepth,p,0).r,texelFetch(nativeDepth,p+ivec2(1,0),0).r),
+              max(texelFetch(nativeDepth,p+ivec2(0,1),0).r,texelFetch(nativeDepth,p+1,0).r));
+    }
+    uint i=gl_LocalInvocationIndex;
+    samples[i]=d;
+    for (uint stride=32u;stride>0u;stride>>=1u) {
+        barrier();
+        if (i<stride) samples[i]=max(samples[i],samples[i+stride]);
+    }
+    if (i==0u) farthest[gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x]=samples[0];
+}

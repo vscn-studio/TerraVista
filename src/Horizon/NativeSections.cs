@@ -80,8 +80,7 @@ internal sealed class NativeSections : IDisposable
             // Level 3 replaces level 2 at the far LOD threshold. Only hand
             // off inside the near LOD, where all base and detail pools agree.
             if (p.LodLevel==3) continue;
-            if (p.Hide || !p.CullVisible[ModelDataPoolLocation.VisibleBufIndex] ||
-                !game.frustumCuller.InFrustumAndRange(p.FrustumCullSphere,p.FrustumVisible,p.LodLevel)) return false;
+            if (p.Hide || !p.FrustumVisible || !p.CullVisible[ModelDataPoolLocation.VisibleBufIndex]) return false;
             visible=true;
         }
         return visible;

@@ -18,8 +18,35 @@ internal static class HorizonChecks
         return c;
     }
 
+    private static void CheckPreloadArea()
+    {
+        foreach (int w in new[]{1,2,7,16,25})
+        foreach (int h in new[]{1,4,9,24})
+        foreach (int r in new[]{0,1,5,32})
+        {
+            var area=new PreloadArea {Width=w,Length=h,Radius=r};
+            var expected=new HashSet<ColumnPos>();
+            for (int z=0;z<h;z++) for (int x=0;x<w;x++)
+                if (r==0 || Math.Max(Math.Abs(x-w/2),Math.Abs(z-h/2))<=r) expected.Add(new(x,z));
+            Require(area.Total==expected.Count,"preload footprint count");
+            int ring=0;
+            for (long index=0;index<area.Total;index++)
+            {
+                var p=area.Column(index);
+                int next=Math.Max(Math.Abs(p.X-w/2),Math.Abs(p.Z-h/2));
+                Require(next>=ring && expected.Remove(p),"preload duplicated, skipped or reordered a column");
+                ring=next;
+            }
+        }
+        var full=TerraVista.Tests.OverviewArea.Create(25600,25600,0,false);
+        Require(full.Width==800 && full.Depth==800 && full.Scope=="full","even full-map benchmark footprint");
+        var rect=TerraVista.Tests.OverviewArea.Create(1024,512,0,false);
+        Require(rect.Width==32 && rect.Depth==16 && rect.CameraX==512 && rect.CameraZ==256,"rectangular overview");
+    }
+
     public static void Run()
     {
+        CheckPreloadArea();
         CheckCoverageBufferBounds();
         CheckCacheMigration();
         CheckProgressiveWaterMesh();
@@ -649,43 +676,25 @@ internal static class HorizonChecks
             new(false,false,false,true,false,0x557733,Leaves:true),new(false,false,false,false,false,0xaaccdd,Ice:true),
             new(false,false,true,false,true,0x667744,Maps:7)],[]);
         var priority=models.VoxelPriorities;
-        int[] candidates=[2,3,0,0,0,0,0,1];
-        SurveyVoxels.Reduce(candidates,2,priority);
-        Require(candidates[0]==1,"voxel reduction lost opacity priority");
-        candidates=[0,0,1,0,0,0,0,5];
-        SurveyVoxels.Reduce(candidates,2,priority);
-        Require(candidates[0]==5,"voxel reduction lost its stable upper-child tie-break");
-        candidates=new int[8];
-        SurveyVoxels.Reduce(candidates,2,priority);
-        Require(candidates[0]==0,"empty voxel children acquired solid geometry");
-        var random=new Random(8128);
-        foreach (int size in new[]{2,4,8,16,32})
-        for (int pass=0;pass<8;pass++)
-        {
-            var cells=new int[size*size*size];
-            for (int i=0;i<cells.Length;i++) cells[i]=pass%2==0 ? random.Next(priority.Length) : random.Next(5)==0 ? random.Next(priority.Length) : 0;
-            int direct=SurveyVoxels.SampleCube((x,y,z)=>cells[(y*size+z)*size+x],0,0,0,size,priority);
-            for (int width=size;width>1;width/=2) SurveyVoxels.Reduce(cells,width,priority);
-            Require(direct==cells[0],"early-exit sampling changed recursive voxel material selection");
-        }
-
         SurveyVoxels Column(int step,System.Func<int,int,int,int> sample)
         {
             var builder=new SurveyVoxels.Builder(step);
-            var cells=new int[32768];
-            for (int cy=4;cy>=0;cy--)
+            var heights=new ushort[1024];
+            for (int i=0;i<heights.Length;i++)
+            for (int y=159;y>=0;y--)
             {
-                for (int y=0;y<32;y++) for (int z=0;z<32;z++) for (int x=0;x<32;x++)
-                    cells[(y*32+z)*32+x]=sample(x,cy*32+y,z);
-                for (int size=1;size<step;size*=2) SurveyVoxels.Reduce(cells,32/size,priority);
-                builder.Add(cy,cells);
+                if (sample(i&31,y,i>>5)==0) continue;
+                heights[i]=(ushort)y; break;
             }
+            builder.SelectProfiles(heights);
+            for (int cy=4;cy>=0;cy--)
+                builder.Sample(cy,(xz,y)=>sample(xz&31,cy*32+y,xz>>5),priority);
             return builder.Finish();
         }
         var bridge=Column(4,(x,y,z)=>y<32?1:y>=64 && y<68 && z>=8 && z<24?1:0);
         Require(bridge.Ray(3*8+3).Length==2 && bridge.Ray(3*8+3)[0].Top==32 &&
             bridge.Ray(3*8+3)[1].Bottom==64,"bridge opening was filled by a height column");
-        var coarseBridge=bridge.Coarsen(8,priority);
+        var coarseBridge=bridge.Coarsen(8);
         Require(coarseBridge.Ray(1*4+1).Length==2 && coarseBridge.Ray(1*4+1)[1].Bottom==64,
             "voxel pyramid filled a visible air interval");
 
@@ -695,8 +704,8 @@ internal static class HorizonChecks
             var ridgeColumns=new SurveyVoxels?[WorldSurvey.Count]; ridgeColumns[0]=narrowRidge;
             ridgeStore.Survey.Merge(Reply(ridgeColumns,1));
             var coarseRidge=SurveyMesher.Build(ridgeStore.Survey,new(0,0,32),32,32,models,false,128,16);
-            Require(coarseRidge.MaxY==48,
-                "distant meshing merged a sampled ridge beyond its requested 16-block silhouette level");
+            Require(coarseRidge.MaxY==33,
+                "a one-block ridge lost its native height at the 16-block survey level");
         }
         var branch=Column(2,(x,y,z)=>y<32?1:y>=64 && y<66 && x>=8 && x<10 && z>=8 && z<24?3:0);
         Require(branch.Ray(4*16+4).Length==2 && branch.Ray(4*16+4)[^1] is {Bottom:64,Top:66} &&
@@ -725,7 +734,7 @@ internal static class HorizonChecks
         var clipped=clippedBuilder.Finish(33,47);
         Require(Enumerable.Range(0,clipped.RayCount).All(i=>clipped.Ray(i) is [{Bottom:33,Top:47}]),
             "partial-height voxel capture exceeded the world or captured floor");
-        var clippedCoarse=clipped.Coarsen(32,priority);
+        var clippedCoarse=clipped.Coarsen(32);
         Require(Enumerable.Range(0,clippedCoarse.RayCount).All(i=>clippedCoarse.Ray(i).Length>0),
             "coarsening discarded a partially occupied top voxel");
         var captured=clippedBuilder.Finish();
@@ -800,14 +809,20 @@ internal static class HorizonChecks
             surveyAssistance:true,cameraHeight:64);
         Require(!nearby.BuildOrder.Intersect(nearby.SurveyTiles).Any(),
             "a partial native mesh can overwrite the survey covering its missing columns");
+        var wide=new HorizonView(512,512,16384,128,0,1,25600,25600,true,
+            projectionScale:768,surveyAssistance:true,cameraHeight:128);
+        var farColumn=new ColumnPos(300,300);
+        var farPage=WorldSurvey.Tile(farColumn);
+        Require(wide.SurveyTile(farColumn)==farPage && wide.SurveyTiles.Count(t=>t.Intersects(farPage.X+1,
+            farPage.Z+1,farPage.X+farPage.Size-1,farPage.Z+farPage.Size-1))==1,"duplicate meshes for subpixel survey profiles");
         var onlyBroad=new SurveyVoxels?[WorldSurvey.Count];
-        onlyBroad[1]=bridge.Coarsen(16,priority);
+        onlyBroad[1]=bridge.Coarsen(16);
         using (var cold=new SurfaceStore(null,voxelPriorities:priority))
         {
             cold.Survey.Merge(Reply(onlyBroad,16));
             var provisional=SurveyMesher.Build(cold.Survey,new(0,0,64),2048,2048,models,false,1,1,nearby);
-            Require(provisional.ColumnCoverage![1]==0,
-                "the first survey magnified a coarse voxel into a visible terrain slab");
+            Require(provisional.ColumnCoverage![1]==1 && provisional.MaxY==68,
+                "the first measured survey lost its bridge or inflated its elevation while waiting for detail");
         }
         var fineGeometry=SurveyMesher.Build(store.Survey,tile,2048,2048,models,false,4,2);
         Require(Enumerable.Range(0,fineGeometry.Mesh.VerticesCount/4).Any(q=>
@@ -913,7 +928,7 @@ internal static class HorizonChecks
             Require(SurveyVoxels.MatchesColumn(persisted,native) &&
                 GC.GetAllocatedBytesForCurrentThread()-beforeMatch<native.ResidentBytes/2,
                 "unchanged voxel reply allocated a second decoded column");
-            Require(!SurveyVoxels.MatchesColumn(persisted,native.Coarsen(16,priority)) &&
+            Require(!SurveyVoxels.MatchesColumn(persisted,native.Coarsen(16)) &&
                 !SurveyVoxels.MatchesColumn(persisted[..(persisted.Length/2)],native),
                 "stored voxel comparison accepted a different level or truncated data");
             using (var saved=new SurfaceStore(path,voxelPriorities:priority))
@@ -921,7 +936,7 @@ internal static class HorizonChecks
                 foreach (int step in new[]{1,16})
                 {
                     var values=new SurveyVoxels?[WorldSurvey.Count];
-                    values[0]=native.Coarsen(step,priority);
+                    values[0]=native.Coarsen(step);
                     var cached=Reply(values,step); cached.Samples=null;
                     saved.Survey.Merge(cached);
                 }

@@ -118,6 +118,11 @@ void main() {
     }
     vec4 truePos=vec4(relativePos,1.0);
     vec4 drawnPos=model && (attributes&15)!=0 ? applyVertexWarping((attributes&127)<<25,truePos) : truePos;
+    if (!model && (flags&(1<<17))!=0 && side%6!=5) {
+        // Give shared shoreline vertices one wave phase across LOD levels.
+        float weight=1.0-smoothstep(nativeRadius,nativeRadius+128.0,length(relativePos.xz));
+        if (weight>0.0) drawnPos.y=mix(drawnPos.y,applyLiquidWarping(true,truePos,5.0).y,weight);
+    }
     vec4 shadowPos=drawnPos;
     // Greedy faces meet at T-junctions at every tile size. Cover subpixel rounding
     // while sampling UVs, ownership and lighting at the original position.
@@ -142,7 +147,7 @@ void main() {
     // screen silhouette. The existing native depth wins overlapping fragments.
     // For a perspective matrix this is the exact change in clip-space z
     // for moving the sampling depth away by bias while keeping w fixed.
-    float bias=(0.4+0.8*float(lodStep))*(1.0-smoothstep(nativeRadius,1.5*nativeRadius,length(relativePos.xz)));
+    float bias=0.125*(1.0-smoothstep(nativeRadius,1.5*nativeRadius,length(relativePos.xz)));
     if (eyePos.z < -0.01) {
         // Match native depth within its frustum. Beyond it retain a small range of
         // representable depths below 1, without moving the native camera's far plane.

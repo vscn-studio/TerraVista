@@ -4,13 +4,13 @@
 
 TerraVista draws hills, shorelines and vegetation beyond Vintage Story’s native view distance using chunk data from the world. The horizon radius is adjustable. Cached terrain is also visible on the **Terrain** layer of the **M** world map.
 
-**Game** Vintage Story 1.22.7 · **Version** 1.0.0-rc.1 · **Author** HansJack
+**Game** Vintage Story 1.23.0-pre.3 · **Version** 1.0.0-rc.1 · **Author** HansJack
 
 ## Installation
 
 Place `terravista_1.0.0-rc.1.zip` in `Mods/` under your game data directory, replacing any older version. Keep the file zipped. Singleplayer uses the integrated server. In multiplayer, a client-only installation draws terrain the client has received and cached. Install TerraVista and enable terrain assistance on both sides to request areas you have yet to visit.
 
-The default 36,864-block radius reaches across the diagonal of a 25,000 × 25,000 world. On entry, TerraVista streams generated terrain and refines ridges, canopies and overhangs according to their projected size. Servers with missing-column generation enabled can extend the map one column at a time while idle.
+The default 36,864-block radius reaches across the diagonal of a 25,600 × 25,600 world. On entry, TerraVista streams generated terrain and refines ridges, canopies and overhangs according to their projected size. Servers with missing-column generation enabled can extend the map one column at a time while idle.
 
 Enable **Load distant terrain across the full map** under **V → Terrain** to calculate coverage from the player's position to the map boundaries and survey existing terrain in batches. This option requires TerraVista, terrain assistance, and a sufficient request radius on the server. Missing columns follow the server's generation setting.
 
@@ -32,6 +32,7 @@ Client settings are saved in `ModConfig/terravista.json`. The Server tab reads `
 
 - `.terravista` shows terrain coverage, server assistance and texture cache usage.
 - `.terravista distance 16384` sets the render radius to 16,384 blocks.
+- Admins can run `/terravista preload start` for the full map or `/terravista preload start 2048` for a square within 2,048 blocks of the map center. Check progress with `/terravista preload status` and pause with `/terravista preload stop`. Enable missing column generation first. Active jobs save progress with the world and resume after restart.
 - `.terravista overview on` opens a square, fog-free terrain view. Use `.terravista overview off` to return to the normal view.
 
 ## Build and license

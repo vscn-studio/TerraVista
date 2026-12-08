@@ -28,6 +28,8 @@ internal sealed class HorizonBatch : IDisposable
     private readonly List<Page> pages = [];
     private readonly List<(Page Page, int First, int Count,bool Transparent)> ranges = [];
     private readonly int program, metadata, commands, quadIndices;
+    private readonly int depthProgram,depthTiles,viewport,nativeProjection;
+    private int depthCells;
     private readonly int tileCount, viewProjection, cameraBlock, cameraOffset, radius, nativeOrigin;
     private GpuCluster[] bounds = [];
     private HorizonTile[] tiles = [];
@@ -136,31 +138,51 @@ internal sealed class HorizonBatch : IDisposable
         if (!api.Render.UseSSBOs) return null;
         int major = GL.GetInteger(GetPName.MajorVersion), minor = GL.GetInteger(GetPName.MinorVersion);
         if (major < 4 || major == 4 && minor < 3) return null;
-        int shader = GL.CreateShader(ShaderType.ComputeShader), program = GL.CreateProgram();
+        int cull=0,depth=0;
         try
         {
-            GL.ShaderSource(shader, api.Assets.Get(new AssetLocation("terravista", "shaders/terravistacull.comp")).ToText());
-            GL.CompileShader(shader);
-            GL.GetShader(shader, ShaderParameter.CompileStatus, out int ok);
-            if (ok == 0) throw new InvalidOperationException(GL.GetShaderInfoLog(shader));
-            GL.AttachShader(program, shader);
-            GL.LinkProgram(program);
-            GL.GetProgram(program, GetProgramParameterName.LinkStatus, out ok);
-            if (ok == 0) throw new InvalidOperationException(GL.GetProgramInfoLog(program));
-            return new HorizonBatch(program,budget);
+            cull=Compile("terravistacull");
+            depth=Compile("terravistadepth");
+            return new HorizonBatch(cull,depth,budget);
         }
         catch (Exception e)
         {
-            GL.DeleteProgram(program);
+            if (cull!=0) GL.DeleteProgram(cull);
+            if (depth!=0) GL.DeleteProgram(depth);
             api.Logger.Warning("TerraVista will use individual tile draws: {0}", e.Message);
             return null;
         }
-        finally { GL.DeleteShader(shader); }
+        int Compile(string name)
+        {
+            int shader = GL.CreateShader(ShaderType.ComputeShader), program = GL.CreateProgram();
+            try
+            {
+                GL.ShaderSource(shader, api.Assets.Get(new AssetLocation("terravista", $"shaders/{name}.comp")).ToText());
+                GL.CompileShader(shader);
+                GL.GetShader(shader, ShaderParameter.CompileStatus, out int ok);
+                if (ok == 0) throw new InvalidOperationException(GL.GetShaderInfoLog(shader));
+                GL.AttachShader(program, shader);
+                GL.LinkProgram(program);
+                GL.GetProgram(program, GetProgramParameterName.LinkStatus, out ok);
+                if (ok == 0) throw new InvalidOperationException(GL.GetProgramInfoLog(program));
+                return program;
+            }
+            catch
+            {
+                GL.DeleteProgram(program);
+                throw;
+            }
+            finally { GL.DeleteShader(shader); }
+        }
     }
 
-    private HorizonBatch(int program,long budget)
+    private HorizonBatch(int program,int depthProgram,long budget)
     {
         this.program = program;
+        this.depthProgram=depthProgram;
+        depthTiles=GL.GenBuffer();
+        viewport=GL.GetUniformLocation(program,"viewport");
+        nativeProjection=GL.GetUniformLocation(program,"nativeProjection");
         this.budget=budget;
         metadata = GL.GenBuffer(); commands = GL.GenBuffer(); quadIndices = GL.GenBuffer();
         var indices=new int[ClusterVertices/4*6];
@@ -272,12 +294,16 @@ internal sealed class HorizonBatch : IDisposable
         }
     }
 
-    public void Draw(int terrainProgram, int blockLocation, float[] matrix, Vec3d camera, float distance, NativeSections native,bool cull,bool transparent)
+    public void Draw(int terrainProgram, int blockLocation, float[] matrix, Vec3d camera, float distance, NativeSections native,bool cull,bool transparent,
+        FrameBufferRef primary,float[] projection)
     {
         Submissions = 0;
         if (count == 0) return;
         var key=(camera.X,camera.Y,camera.Z,distance,native.Revision);
-        cull=cull && (!cullValid || key!=lastCull || !matrix.AsSpan().SequenceEqual(lastMatrix));
+        // Re-evaluate current native depth even for a stationary camera. A newly
+        // opened doorway or unloaded chunk must immediately reveal the horizon.
+        bool occlusion=count>=256 && native.Count>0 && primary.DepthTextureId>0;
+        cull=cull && (occlusion || !cullValid || key!=lastCull || !matrix.AsSpan().SequenceEqual(lastMatrix));
         int oldVao = GL.GetInteger(GetPName.VertexArrayBinding);
         int oldIndirect = GL.GetInteger(GetPName.DrawIndirectBufferBinding);
         int oldStorage = cull ? GL.GetInteger(GetPName.ShaderStorageBufferBinding) : 0;
@@ -285,12 +311,34 @@ internal sealed class HorizonBatch : IDisposable
         GL.ActiveTexture(TextureUnit.Texture0+GeometryUnit);
         int previousTexture=GL.GetInteger(GetPName.TextureBindingBuffer);
         var binding6 = cull ? Binding.Get(6) : default; var binding7 = cull ? Binding.Get(7) : default;
+        var binding5 = cull && occlusion ? Binding.Get(5) : default;
         int x = (int)Math.Floor(camera.X), z = (int)Math.Floor(camera.Z);
         try
         {
             if (cull)
             {
+                if (occlusion)
+                {
+                    int w=(primary.Width+15)/16,h=(primary.Height+15)/16;
+                    GL.ActiveTexture(TextureUnit.Texture14);
+                    int oldDepth=GL.GetInteger(GetPName.TextureBinding2D);
+                    GL.BindTexture(TextureTarget.Texture2D,primary.DepthTextureId);
+                    GL.BindBuffer(BufferTarget.ShaderStorageBuffer,depthTiles);
+                    if (depthCells!=w*h)
+                    {
+                        depthCells=w*h;
+                        GL.BufferData(BufferTarget.ShaderStorageBuffer,depthCells*sizeof(float),IntPtr.Zero,BufferUsageHint.DynamicCopy);
+                    }
+                    GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer,5,depthTiles);
+                    GL.UseProgram(depthProgram);
+                    GL.DispatchCompute(w,h,1);
+                    GL.MemoryBarrier(MemoryBarrierFlags.ShaderStorageBarrierBit);
+                    GL.BindTexture(TextureTarget.Texture2D,oldDepth);
+                    GL.ActiveTexture(TextureUnit.Texture0+GeometryUnit);
+                }
                 GL.UseProgram(program);
+                GL.Uniform2(viewport,occlusion ? primary.Width : 0,primary.Height);
+                GL.Uniform2(nativeProjection,projection[10],projection[14]);
                 GL.Uniform1(tileCount,count); GL.UniformMatrix4(viewProjection,1,false,matrix);
                 GL.Uniform2(cameraBlock,x,z); GL.Uniform3(cameraOffset,(float)(camera.X-x),(float)camera.Y,(float)(camera.Z-z));
                 GL.Uniform1(radius,distance); GL.Uniform2(nativeOrigin,native.X,native.Z);
@@ -298,7 +346,7 @@ internal sealed class HorizonBatch : IDisposable
                 GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer,7,commands);
                 GL.DispatchCompute((count+63)/64,1,1);
                 GL.MemoryBarrier(MemoryBarrierFlags.CommandBarrierBit | MemoryBarrierFlags.BufferUpdateBarrierBit);
-                lastCull=key; matrix.CopyTo(lastMatrix,0); cullValid=true;
+                lastCull=key; matrix.CopyTo(lastMatrix,0); cullValid=!occlusion;
             }
             GL.UseProgram(terrainProgram);
             GL.Uniform2(blockLocation, x, z);
@@ -321,6 +369,7 @@ internal sealed class HorizonBatch : IDisposable
             GL.BindBuffer(BufferTarget.DrawIndirectBuffer, oldIndirect);
             if (cull)
             {
+                if (occlusion) binding5.Restore(5);
                 binding6.Restore(6); binding7.Restore(7);
                 GL.BindBuffer(BufferTarget.ShaderStorageBuffer, oldStorage);
             }
@@ -345,5 +394,6 @@ internal sealed class HorizonBatch : IDisposable
     {
         foreach (var p in pages) p.Dispose();
         GL.DeleteBuffer(quadIndices); GL.DeleteBuffer(metadata); GL.DeleteBuffer(commands); GL.DeleteProgram(program);
+        GL.DeleteBuffer(depthTiles); GL.DeleteProgram(depthProgram);
     }
 }

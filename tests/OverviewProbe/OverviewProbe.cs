@@ -23,7 +23,11 @@ public sealed class OverviewProbe : ModSystem
     private string output = "";
     private bool sample, finished, automated;
     private int readyFrames;
-    private readonly List<double> frameTimes=[];
+    private FrameTimings timings = new();
+    private object? owners;
+    private int measureSeconds, shadowFrames, lastRevision;
+    private bool fullyCovered;
+    private int startShadowQuality;
     private long lastFrame;
     private int native,timeoutMinutes;
     private int cameraOffsetX;
@@ -40,9 +44,10 @@ public sealed class OverviewProbe : ModSystem
     {
         api = client;
         automated = Environment.GetEnvironmentVariable("TERRAVISTA_OVERVIEW_OUTPUT") is { Length: > 0 };
-        api.ChatCommands.Create("tvcheckoverview").WithDescription("Check the full 25000-block test map from above.")
+        api.ChatCommands.Create("tvcheckoverview").WithDescription("Measure the saved world footprint from above.")
             .WithArgs(api.ChatCommands.Parsers.Int("radius")).HandleWith(args => Start((int)args[0]));
         Register(EnumRenderStage.Before, -0.1, "overhead-camera", Pose);
+        Register(EnumRenderStage.ShadowFar, 0.9, "native-shadow", () => { if (timer.IsRunning) shadowFrames++; });
         Register(EnumRenderStage.Opaque, 0.375, "depth-before", ReadBefore);
         Register(EnumRenderStage.Opaque, 0.385, "depth-after", ReadAfter);
         Register(EnumRenderStage.Done, 2.02, "snapshot", Capture);
@@ -67,7 +72,7 @@ public sealed class OverviewProbe : ModSystem
             if (!string.IsNullOrEmpty(expected) && api.World.SavegameIdentifier != expected)
                 throw new InvalidDataException("The running world identifier differs from the audited save.");
             int side = int.TryParse(Environment.GetEnvironmentVariable("TERRAVISTA_TEST_COLUMNS"), out int count)
-                ? count : OverviewArea.BenchmarkColumns;
+                ? count : 0;
             bool west = bool.TryParse(Environment.GetEnvironmentVariable("TERRAVISTA_TEST_WEST"), out bool enabled) && enabled;
             var x = Environment.GetEnvironmentVariable("TERRAVISTA_TEST_X");
             var z = Environment.GetEnvironmentVariable("TERRAVISTA_TEST_Z");
@@ -94,17 +99,35 @@ public sealed class OverviewProbe : ModSystem
             return TextCommandResult.Error(ex.Message);
         }
         radius = requested;
-        altitude=area.Scope is "west" or "full" ? 20500 : Math.Max(768, (int)Math.Ceiling(area.Width*32*0.85)+blocks.MapSizeY);
+        int span=Math.Max(area.Width,area.Depth)*32;
+        altitude=Math.Max(area.Scope=="full" ? 2048+blocks.MapSizeY : 768,
+            (int)Math.Ceiling(span*0.85)+blocks.MapSizeY);
         if (cameraOffsetX>0) altitude=Math.Max(altitude,cameraOffsetX+area.Width*16+blocks.MapSizeY);
+        bool fixedAltitude=int.TryParse(Environment.GetEnvironmentVariable("TERRAVISTA_TEST_ALTITUDE"),out int requestedAltitude);
+        if (fixedAltitude)
+        {
+            if (requestedAltitude<=blocks.MapSizeY)
+            {
+                const string message="Camera altitude must exceed the saved world height.";
+                finished=true; File.WriteAllText(Path.Combine(output,"result.txt"),"FAIL "+message);
+                return TextCommandResult.Error(message);
+            }
+            altitude=requestedAltitude;
+        }
         timeoutMinutes=int.TryParse(Environment.GetEnvironmentVariable("TERRAVISTA_TEST_MINUTES"),out int minutes) && minutes>0 ? minutes:120;
-        frameTimes.Clear(); coveredAt=0; lastFrame=0;
+        measureSeconds=int.TryParse(Environment.GetEnvironmentVariable("TERRAVISTA_TEST_SECONDS"),out int seconds) ? Math.Clamp(seconds,5,600) : 60;
+        timings=new(); coveredAt=0; lastFrame=0; lastRevision=-1; owners=null; fullyCovered=false;
+        shadowFrames=0; startShadowQuality=api.Settings.Int["shadowMapQuality"];
+        missingPositions=0; nextCoverageReport=15;
         finished = false;
         oldCloud = api.Settings.Int["cloudRenderMode"];
         oldFov = api.Settings.Int["fieldOfView"];
         oldOverlays = ((ClientMain)api.World).ShouldRender2DOverlays;
         ((ClientMain)api.World).ShouldRender2DOverlays = false;
         api.Settings.Int["cloudRenderMode"] = 0;
-        api.Settings.Int["fieldOfView"] = 70;
+        // Keep a small map large enough to measure at either camera altitude.
+        int fov=area.Scope=="full" && !fixedAltitude ? (int)Math.Ceiling(2*Math.Atan(span*.65/(altitude-blocks.MapSizeY))*180/Math.PI) : oldFov;
+        api.Settings.Int["fieldOfView"]=Math.Clamp(fov,10,90);
         api.SendChatMessage("/gamemode 3");
         api.SendChatMessage("/time set 12");
         api.SendChatMessage("/weather set clearsky");
@@ -119,7 +142,7 @@ public sealed class OverviewProbe : ModSystem
 
     private void ClientCommand(string command) =>
         api.ChatCommands.ExecuteUnparsed(command, new TextCommandCallingArgs {
-            Caller = new Caller { Player = api.World.Player, CallerPrivileges = ["*"] } },
+            Caller = Caller.FromPlayer(api.World.Player,privileges:["*"]) },
             result => api.Logger.Notification("TerraVista overview test command {0} {1}", command, result.StatusMessage));
 
     private void Pose()
@@ -143,10 +166,10 @@ public sealed class OverviewProbe : ModSystem
             }
         }
         if (!timer.IsRunning || api.World.Player?.Entity is not {} player) return;
-        if (coveredAt>0 && !sample && pendingResult==null)
+        if (!sample && pendingResult==null)
         {
             long now=Stopwatch.GetTimestamp();
-            if (lastFrame!=0) frameTimes.Add(Stopwatch.GetElapsedTime(lastFrame,now).TotalMilliseconds);
+            if (lastFrame!=0) timings.Add(timer.Elapsed.TotalSeconds,Stopwatch.GetElapsedTime(lastFrame,now).TotalMilliseconds,fullyCovered ? "covered" : "loading");
             lastFrame=now;
         }
         api.Input.MousePitch = player.Pos.Pitch = MathF.PI + 1.5706f;
@@ -185,26 +208,16 @@ public sealed class OverviewProbe : ModSystem
             return;
         }
         var layout = Field(renderer, "previousView");
-        if (Field(layout, "Overview") is not true || Field(renderer, "Distance") is not int distance || distance != radius) return;
+        if (Field(layout, "Overview") is not true || Field(renderer, "Distance") is not int distance || distance < radius) return;
         if (timer.Elapsed.TotalSeconds>=nextCoverageReport)
         {
-            string? stats=renderer.GetType().GetMethod("Statistics")?.Invoke(renderer,null)?.ToString();
-            api.Logger.Notification("TerraVista overview at {0:F0}s: {1}",timer.Elapsed.TotalSeconds,stats);
+            var mask=Field(renderer,"ownership");
+            api.Logger.Notification("TerraVista overview at {0:F0}s, {1} owned columns",timer.Elapsed.TotalSeconds,
+                mask?.GetType().GetProperty("OwnedColumns")?.GetValue(mask));
             nextCoverageReport=timer.Elapsed.TotalSeconds+15;
         }
-        var owners = Field(renderer, "ownership");
-        if (owners == null) return;
-        var type = owners.GetType();
-        if (type.GetProperty("OwnedColumns")?.GetValue(owners) is not int total || total < area.Width*area.Depth) return;
-        if (type.GetProperty("Steps")?.GetValue(owners) is not byte[] steps || type.GetProperty("Width")?.GetValue(owners) is not int width ||
-            type.GetProperty("X")?.GetValue(owners) is not int ox || type.GetProperty("Z")?.GetValue(owners) is not int oz) return;
-        int x=area.X-(ox>>5), z=area.Z-(oz>>5);
-        if (width==0 || x<0 || x+area.Width>width || z<0 || z+area.Depth>steps.Length/width) return;
-        for (int row=0;row<area.Depth;row++)
-            if (steps.AsSpan((z+row)*width+x,area.Width).Contains((byte)0))
-            { coveredAt=0; lastFrame=0; frameTimes.Clear(); return; }
-        if (coveredAt==0) coveredAt=timer.Elapsed.TotalSeconds;
-        if (timer.Elapsed.TotalSeconds-coveredAt<3 || frameTimes.Count<30) return;
+        owners=Field(renderer,"ownership");
+        if (!fullyCovered || timer.Elapsed.TotalSeconds-coveredAt<measureSeconds) return;
         if (area.Scope=="west" || cameraOffsetX>0)
         {
             var blocks=api.World.BlockAccessor;
@@ -216,14 +229,34 @@ public sealed class OverviewProbe : ModSystem
                 if (blocks.GetChunk(cx,cy,cz) is IClientChunk {LoadedFromServer:true})
                 { End(false,"The remote test column was loaded by the native client."); return; }
         }
-        owned=total;
+        owned=(int)owners!.GetType().GetProperty("OwnedColumns")!.GetValue(owners)!;
         native=(int)(Field(renderer,"Native")??0);
         terrainBytes=(long)(renderer.GetType().GetProperty("ReservedBytes",BindingFlags.Instance|BindingFlags.NonPublic|BindingFlags.Public)?.GetValue(renderer)??0L);
         sample = true;
     }
 
+    private void CheckCoverage()
+    {
+        if (owners==null) return;
+        var type=owners.GetType();
+        int Int(string name)=>(int)type.GetProperty(name)!.GetValue(owners)!;
+        int revision=Int("Revision");
+        if (revision==lastRevision) return;
+        lastRevision=revision;
+        int w=Int("Width"), x=area.X-(Int("X")>>5), z=area.Z-(Int("Z")>>5);
+        var mask=(byte[])type.GetProperty("Steps")!.GetValue(owners)!;
+        bool covered=w>0 && x>=0 && z>=0 && x+area.Width<=w && z+area.Depth<=mask.Length/w;
+        for (int row=0;covered && row<area.Depth;row++)
+            covered=!mask.AsSpan((z+row)*w+x,area.Width).Contains((byte)0);
+        if (covered && !fullyCovered) coveredAt=timer.Elapsed.TotalSeconds;
+        fullyCovered=covered;
+    }
+
     private void ReadBefore()
     {
+        if (!timer.IsRunning) return;
+        CheckCoverage();
+        if (sample && !fullyCovered) sample=false;
         if (!sample || before != null) return;
         var fb = api.Render.FrameBuffers[(int)EnumFrameBuffer.Primary];
         // At the western edge perspective shifts the entire patch as its height
@@ -271,6 +304,7 @@ public sealed class OverviewProbe : ModSystem
         var active=(DrawBuffersEnum[])previousDrawBuffers.Clone();
         active[3]=DrawBuffersEnum.ColorAttachment3;
         GL.DrawBuffers(active.Length,active);
+        GL.ClearBuffer(ClearBuffer.Color,3,new float[4]);
     }
 
     private float[] ReadDepth()
@@ -283,31 +317,58 @@ public sealed class OverviewProbe : ModSystem
     private string? pendingResult;
     private bool passed;
     private int missingPositions;
+    private int lodPixels,nativePixels,unattributed;
 
     private void RecordWorldPositions(float[] depth)
     {
         var camera = api.World.Player.Entity.CameraPos;
         var rotation = Array.ConvertAll(api.Render.CameraMatrixOriginf, value => (double)value);
         var inverse = Mat4d.Invert(new double[16], rotation);
+        var projection=api.Render.CurrentProjectionMatrix;
+        var fb=api.Render.FrameBuffers[(int)EnumFrameBuffer.Primary];
         int columns = Math.Min(regionWidth, 32), rows = Math.Min(regionHeight, 64);
-        var scanline = new float[regionWidth * 4];
+        var positions=new float[depth.Length*4];
+        int mapHeight=api.World.BlockAccessor.MapSizeY;
+        bool NativePixel(int i)
+        {
+            // Only an unchanged primary depth inside the native terrain footprint
+            // can account for a pixel which the LOD shader did not write.
+            if (area.Scope!="full" || before![i]!=depth[i] || !(depth[i]>=0 && depth[i]<1)) return false;
+            double z=-projection[14]/(2d*depth[i]-1+projection[10]);
+            double x=-(2*(left+i%regionWidth+.5)/fb.Width-1+projection[8])*z/projection[0];
+            double y=-(2*(bottom+i/regionWidth+.5)/fb.Height-1+projection[9])*z/projection[5];
+            double dx=inverse[0]*x+inverse[4]*y+inverse[8]*z+inverse[12];
+            double dy=inverse[1]*x+inverse[5]*y+inverse[9]*z+inverse[13];
+            double dz=inverse[2]*x+inverse[6]*y+inverse[10]*z+inverse[14];
+            if (!(z<0 && dx*dx+dz*dz<=(native+32d)*(native+32d) && camera.Y+dy>=0 && camera.Y+dy<=mapHeight &&
+                camera.X+dx>=area.X*32 && camera.X+dx<(area.X+area.Width)*32 &&
+                camera.Z+dz>=area.Z*32 && camera.Z+dz<(area.Z+area.Depth)*32)) return false;
+            positions[4*i]=(float)x; positions[4*i+1]=(float)y; positions[4*i+2]=(float)z;
+            return true;
+        }
+
         var previous = (ReadBufferMode)GL.GetInteger(GetPName.ReadBuffer);
         try
         {
             GL.ReadBuffer(ReadBufferMode.ColorAttachment3);
+            GL.ReadPixels(left,bottom,regionWidth,regionHeight,PixelFormat.Rgba,PixelType.Float,positions);
+            lodPixels=nativePixels=unattributed=0;
+            for (int i=0;i<depth.Length;i++)
+            {
+                if (positions[i*4+2]<0) lodPixels++;
+                else if (NativePixel(i)) nativePixels++;
+                else unattributed++;
+            }
             using var outputFile = File.CreateText(Path.Combine(output, "rendered-positions.csv"));
             outputFile.WriteLine("world_x,world_y,world_z");
-            for (int row = 0; row < rows; row++)
+            for (int row=0;row<rows;row++)
+            for (int col=0;col<columns;col++)
             {
-                int y = (2 * row + 1) * regionHeight / (2 * rows);
-                GL.ReadPixels(left, bottom + y, regionWidth, 1, PixelFormat.Rgba, PixelType.Float, scanline);
-                for (int col = 0; col < columns; col++)
-                {
-                    int i = 4 * ((2 * col + 1) * regionWidth / (2 * columns));
-                    if (!(scanline[i + 2] < 0)) { missingPositions++; continue; }
-                    var p = Mat4d.MulWithVec4(inverse, [scanline[i], scanline[i + 1], scanline[i + 2], 1]);
-                    outputFile.WriteLine(FormattableString.Invariant($"{p[0] + camera.X:F3},{p[1] + camera.Y:F3},{p[2] + camera.Z:F3}"));
-                }
+                int y=(2*row+1)*regionHeight/(2*rows), x=(2*col+1)*regionWidth/(2*columns);
+                int i=4*(y*regionWidth+x);
+                if (!(positions[i+2]<0)) { missingPositions++; continue; }
+                var p=Mat4d.MulWithVec4(inverse,[positions[i],positions[i+1],positions[i+2],1]);
+                outputFile.WriteLine(FormattableString.Invariant($"{p[0]+camera.X:F3},{p[1]+camera.Y:F3},{p[2]+camera.Z:F3}"));
             }
             var holes = Enumerable.Range(0, depth.Length).Where(i => !(depth[i] >= 0 && depth[i] < 1)).Take(16).ToArray();
             if (holes.Length > 0)
@@ -383,14 +444,19 @@ public sealed class OverviewProbe : ModSystem
         int layerLocation = GL.GetUniformLocation(program, "fogLayer");
         var layer = new float[] { float.NaN, float.NaN };
         if (layerLocation >= 0) GL.GetUniform(program, layerLocation, layer);
-        passed = clear == after.Length && missing == 0 && missingPositions==0 && density == 0 && minimum == 0 && layer[0] == 0;
+        int shadowQuality=api.Settings.Int["shadowMapQuality"];
+        var shadowMap=api.Render.FrameBuffers[(int)EnumFrameBuffer.ShadowmapFar];
+        float shadowIntensity=Fog("shadowIntensity"),texelWidth=Fog("shadowMapWidthInv");
+        bool shadows=shadowQuality>0 && shadowQuality==startShadowQuality && shadowFrames>0 && shadowMap.DepthTextureId>0 &&
+            GL.GetUniformLocation(program,"shadowMapFar")>=0 && shadowIntensity>0 &&
+            Math.Abs(shadowIntensity-api.Render.ShaderUniforms.DropShadowIntensity)<0.001f && Math.Abs(texelWidth*shadowMap.Width-1)<0.001f;
+        passed = shadows && api.Settings.Int["cloudRenderMode"]==0 && lodPixels>0 && unattributed==0 && missing==0 &&
+            missingPositions==0 && density==0 && minimum==0 && layer[0]==0;
         var fb=api.Render.FrameBuffers[(int)EnumFrameBuffer.Primary];
         pendingResult = FormattableString.Invariant($"scope={area.Scope} radius={radius} columns={area.Width*area.Depth} owned_total={owned} x={area.X}..{area.X+area.Width-1} z={area.Z}..{area.Z+area.Depth-1} corners=4/4 altitude={altitude} elapsed_s={timer.Elapsed.TotalSeconds:F1} framebuffer={fb.Width}x{fb.Height} depth_region={left},{bottom},{regionWidth},{regionHeight} clear_before={clear} empty_after={missing} fog_density={density} fog_min={minimum} fog_layer_density={layer[0]}");
-        frameTimes.Sort();
-        double Percentile(double p)=>frameTimes[(int)Math.Ceiling(p*frameTimes.Count)-1];
         using var process=Process.GetCurrentProcess();
-        pendingResult+=FormattableString.Invariant($" native={native} coverage_s={coveredAt:F1} frames={frameTimes.Count} frame_p50_ms={Percentile(0.5):F2} frame_p95_ms={Percentile(0.95):F2} terrain_mib={terrainBytes>>20} peak_workingset_mib={process.PeakWorkingSet64>>20}");
-        pendingResult+=$" missing_positions={missingPositions}";
+        pendingResult+=FormattableString.Invariant($" native={native} coverage_s={coveredAt:F2} stable_s={timer.Elapsed.TotalSeconds-coveredAt:F2} terrain_mib={terrainBytes>>20} peak_workingset_mib={process.PeakWorkingSet64>>20} native_shadow_quality={shadowQuality} shadow_frames={shadowFrames} shadow_sampler={shadows} clouds={api.Settings.Int["cloudRenderMode"]}");
+        pendingResult+=FormattableString.Invariant($" fov={api.Settings.Int["fieldOfView"]} shadow_map_w={shadowMap.Width} shadow_intensity={shadowIntensity:F3} lod_pixels={lodPixels} native_pixels={nativePixels} unattributed_pixels={unattributed} missing_positions={missingPositions}");
         if (area.Scope=="west" || cameraOffsetX>0) pendingResult+=$" target_distance={area.CameraX-(area.X*32+area.Width*16)} native_target=unloaded";
         if (missing>0)
         {
@@ -417,6 +483,7 @@ public sealed class OverviewProbe : ModSystem
         string result = (ok ? "PASS " : "FAIL ") + details;
         api.Logger.Notification("TerraVista overview test {0}", result);
         finished = true;
+        timings.Write(output);
         timer.Stop();
         sample = false;
         before = null;

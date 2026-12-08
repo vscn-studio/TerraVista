@@ -4,22 +4,22 @@ TerraVista's original code and documentation are copyright © 2026 HansJack and 
 
 ## Vintage Story and shader resources
 
-Vintage Story, its engine, block models, texture atlases, UI and game shaders are the work of Anego Studios and their respective contributors. The 1.22.7 assemblies credit **Copyright © 2016–2026 Anego Studios**. TerraVista references `VintagestoryAPI`, `VintagestoryLib` and `VSEssentials` from the installed game. The developer publishes separate terms for the API and Essentials source. The game's `credits.txt` lists contributors to the artwork and other assets. [Vintage Story](https://www.vintagestory.at/) · [API terms](https://github.com/anegostudios/vsapi/blob/master/license.txt) · [Essentials terms](https://github.com/anegostudios/vsessentialsmod/blob/master/license.txt)
+Vintage Story, its engine, block models, texture atlases, UI and game shaders are the work of Anego Studios and their respective contributors. The 1.23.0-pre.3 assemblies credit **Copyright © 2016–2026 Anego Studios**. TerraVista references `VintagestoryAPI`, `VintagestoryLib` and `VSEssentials` from the installed game. The developer publishes separate terms for the API and Essentials source. The game's `credits.txt` lists contributors to the artwork and other assets. [Vintage Story](https://www.vintagestory.at/) · [API terms](https://github.com/anegostudios/vsapi/blob/master/license.txt) · [Essentials terms](https://github.com/anegostudios/vsessentialsmod/blob/master/license.txt)
 
 The TerraVista shaders resolve `vertexflagbits.ash`, `vertexwarp.vsh`, `shadowcoords.vsh`, `fogandlight.fsh` and `colormap.vsh` from the game at runtime. The distant water and rain shading in `assets/terravista/shaders/terravistahorizon.fsh` follows the behavior and equations of the game's `chunkliquid.fsh`. Anego Studios and the relevant contributors retain their rights in the upstream shader material. The screen-space dither at the horizon uses the interleaved gradient noise formula described by Jorge Jimenez. [Next Generation Post Processing in Call of Duty: Advanced Warfare](https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare/)
 
 ## Libraries supplied by the game
 
-The versions below come from the Vintage Story 1.22.7 Windows dependency manifest. The test projects also resolve their library references from the local game installation.
+The versions below come from the Vintage Story 1.23.0-pre.3 Windows dependency manifest. The test projects also resolve their library references from the local game installation.
 
 | Component | Use in TerraVista | Upstream owner or attribution and license |
 | --- | --- | --- |
 | Harmony 2.4.2 (`Lib.Harmony.Thin`, `0Harmony.dll`) | Runtime hooks for native rendering and chunk transitions | Andreas Pardeike. [MIT](https://github.com/pardeike/Harmony/blob/a264a1bf1ce689e4589e8dcc54b1e2818602a90a/LICENSE) |
 | Json.NET 13.0.4 (`Newtonsoft.Json`) | Mod configuration | James Newton-King. [MIT](https://github.com/JamesNK/Newtonsoft.Json/blob/4e13299d4b0ec96bd4df9954ef646bd2d1b5bf2a/LICENSE.md) |
 | protobuf-net 2.4.9 | Serialization of terrain messages and reading game save data | Marc Gravell. The upstream notice also credits Google for Protocol Buffers. [Apache-2.0 for this version](https://github.com/protobuf-net/protobuf-net/blob/f4bacb1a94/Licence.txt) |
-| Microsoft.Data.Sqlite 10.0.9 | World-specific terrain cache and save queries | .NET Foundation and contributors. [MIT](https://github.com/dotnet/efcore/blob/v10.0.9/LICENSE.txt) |
+| Microsoft.Data.Sqlite 10.0.13 | World-specific terrain cache and save queries | .NET Foundation and contributors. [MIT](https://github.com/dotnet/efcore/blob/v10.0.13/LICENSE.txt) |
 | OpenTK.Graphics 4.9.4 | OpenGL drawing, buffers and in-game measurement | Stefanos Apostolopoulos and the Open Toolkit project. [MIT and upstream notices](https://github.com/opentk/opentk/blob/8d1d462877936922a3989f56aac8c17add824919/LICENSE.md) |
-| SQLitePCLRaw 2.1.11 and SQLite (`e_sqlite3`) | SQLite provider and native database engine, also used by the standalone checks | SourceGear, LLC (SQLitePCLRaw). SQLite's authors dedicate the core engine to the public domain. [Wrapper, Apache-2.0](https://github.com/ericsink/SQLitePCL.raw/blob/v2.1.11/LICENSE.TXT) · [SQLite dedication](https://www.sqlite.org/copyright.html) |
+| SQLitePCLRaw 2.1.13 and SQLite (`e_sqlite3`) | SQLite provider and native database engine, also used by the standalone checks | SourceGear, LLC (SQLitePCLRaw). SQLite's authors dedicate the core engine to the public domain. [Wrapper, Apache-2.0](https://github.com/ericsink/SQLitePCL.raw/blob/v2.1.13/LICENSE.TXT) · [SQLite dedication](https://www.sqlite.org/copyright.html) |
 | Zstandard (`libzstd`) | Native decompression used when checking game saves | Meta Platforms, Inc. and affiliates. Upstream offers a choice of licenses. [BSD-3-Clause](https://github.com/facebook/zstd/blob/dev/LICENSE) · [GPLv2](https://github.com/facebook/zstd/blob/dev/COPYING) |
 
 ## Offline test tool

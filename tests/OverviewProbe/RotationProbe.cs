@@ -109,6 +109,8 @@ public sealed class RotationProbe : ModSystem
                 f.WriteLine("seconds,ridge_columns_of_1536,world_columns");
                 foreach (var row in coverage) f.WriteLine(FormattableString.Invariant($"{row.Time:F3},{row.Owned},{row.World}"));
             }
+            File.WriteAllLines(Path.Combine(output,"blocks.tsv"),api.World.Blocks.Select(b=>
+                string.Join('\t',b.Id,b.Code,!b.IsMissing,b.BlockMaterial,b.DrawType,b.SideOpaque.All)));
             var client=Field(system,"horizon");
             File.WriteAllText(Path.Combine(output,"bench.txt"),$"camera={api.World.Player.Entity.CameraPos} depthPixels10000={pixels} allocatedGiB={allocated/(double)(1L<<30):F2} GCms={pause/10000d:F0} backgroundColumns={Field(client,"extended")}\n{renderer?.GetType().GetMethod("Statistics")?.Invoke(renderer,null)}");
             if (Field(renderer,"ownership") is {} ownership && ownership.GetType().GetProperty("Steps")!.GetValue(ownership) is byte[] mask)

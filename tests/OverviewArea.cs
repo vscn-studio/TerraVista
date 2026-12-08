@@ -5,24 +5,23 @@ namespace TerraVista.Tests;
 internal readonly record struct OverviewArea(int X, int Z, int Width, int Depth,
     int CameraX, int CameraZ, string Scope)
 {
-    public const int BenchmarkSize = 25000;
-    public const int BenchmarkColumns = BenchmarkSize / 32;
-
+    // A width of zero selects the complete saved footprint, including rectangular maps.
     public static OverviewArea Create(int mapX, int mapZ, int side, bool west,
         (int X, int Z)? origin = null)
     {
-        if (side is < 9 or > BenchmarkColumns || side % 2 == 0)
-            throw new InvalidDataException("Choose an odd sample width from 9 through 781 columns.");
+        int columns=mapX/32, rows=mapZ/32;
+        if (columns<1 || rows<1) throw new InvalidDataException("Empty world dimensions.");
+        if (side==0 && !west && origin==null)
+            return new(0,0,columns,rows,columns*16,rows*16,"full");
+        if (side<1 || side>columns || !west && side>rows)
+            throw new InvalidDataException("The sample width exceeds the saved footprint.");
         if (origin is {} p)
         {
             if (p.X < 0 || p.Z < 0 || p.X > mapX / 32 - side || p.Z > mapZ / 32 - side)
                 throw new InvalidDataException("The requested area extends outside the saved world.");
             return new(p.X, p.Z, side, side, p.X * 32 + side * 16, p.Z * 32 + side * 16, "area");
         }
-        if (mapX != BenchmarkSize || mapZ != BenchmarkSize)
-            throw new InvalidDataException($"The full benchmark requires 25000 x 25000 blocks. This save has {mapX} x {mapZ}.");
-        int first = (BenchmarkColumns - side) / 2, center = BenchmarkColumns * 16;
-        return new(west ? 0 : first, west ? 0 : first, side, west ? BenchmarkColumns : side,
-            center, center, side == BenchmarkColumns ? "full" : west ? "west" : "center");
+        return new(west ? 0 : (columns-side)/2, west ? 0 : (rows-side)/2, side, west ? rows : side,
+            columns*16, rows*16, side==columns && (west || side==rows) ? "full" : west ? "west" : "center");
     }
 }

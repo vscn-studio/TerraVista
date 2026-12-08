@@ -16,6 +16,7 @@ internal sealed class HorizonOwnership
     public int Z { get; private set; }
     public int Width { get; private set; }
     public int Height { get; private set; }
+    public int Revision { get; private set; }
     public int OwnedColumns=>counts.Values.Sum();
     public bool Covers(ColumnPos p)
     {
@@ -134,6 +135,7 @@ internal sealed class HorizonOwnership
         foreach (var t in fallback) Claim(t, ready[t],versions.GetValueOrDefault(t));
         foreach (var (tile, count) in counts)
             if (count>0) Owners.Add(tile);
+        Revision++;
         return changed;
     }
 

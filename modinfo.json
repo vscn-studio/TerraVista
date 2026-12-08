@@ -9,6 +9,6 @@
   "requiredOnServer": false,
   "requiredOnClient": false,
   "dependencies": {
-    "game": "1.22.7"
+    "game": "1.23.0-pre.3"
   }
 }

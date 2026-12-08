@@ -63,7 +63,7 @@ public sealed class StreamingProbe : ModSystem
     private void Next(string text) { Log(text); since=clock.Elapsed.TotalSeconds; stage++; }
     private void Teleport(int px,int y,int pz)=>api.SendChatMessage($"/tp ={px} ={y} ={pz}");
     private void Distance(int blocks)=>api.ChatCommands.ExecuteUnparsed($".terravista distance {blocks}",
-        new TextCommandCallingArgs { Caller=new Caller { Player=api.World.Player,CallerPrivileges=["*"] } },
+        new TextCommandCallingArgs { Caller=Caller.FromPlayer(api.World.Player,privileges:["*"]) },
         result=>Log(result.StatusMessage));
     private void PressV()
     {

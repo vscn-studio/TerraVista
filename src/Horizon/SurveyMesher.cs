@@ -19,11 +19,11 @@ internal static class SurveyMesher
     {
         var faces = work ??= new List<Face>();
         var flatWater=new List<Face>();
-        var priorities = models.VoxelPriorities;
         var columns = new Dictionary<ColumnPos, SurveyVoxels?>();
         var pages = new Dictionary<(HorizonTile, int), byte[]?>();
         int span=tile.Size/32;
         var mask = new byte[span*span];
+        var sampleSteps = new byte[mask.Length];
         int width = Math.Clamp(mapX - tile.X, 0, tile.Size), depth = Math.Clamp(mapZ - tile.Z, 0, tile.Size);
         int low = int.MaxValue, high = 0, witnessY = 0;
         var witness = ColumnPos.At(tile.X, tile.Z);
@@ -79,7 +79,7 @@ internal static class SurveyMesher
             {
                 // Older local caches can already have an exact shape even
                 // before the server supplies the corresponding voxel batch.
-                source=survey.ReadMeasured(p) ?? (view.SurveyAssistance ? null : source);
+                source=survey.ReadMeasured(p) ?? (view.SurveyAssistance && source is {MeasuredHeights:false} ? null : source);
             }
             if (source != null && source.Floor >= 0)
             {
@@ -93,7 +93,7 @@ internal static class SurveyMesher
                 // Distant projection may accept fewer samples, but it must not
                 // replace measured block contours with cubes wider than 16 blocks.
                 target = Math.Min(target, 16);
-                source = source.Coarsen(target, priorities);
+                source = source.Coarsen(target);
             }
             columns.Add(p, source);
             return source;
@@ -204,14 +204,19 @@ internal static class SurveyMesher
                     }
                 }
             }
-            if (hasFaces) mask[(cz / 32) * span + cx / 32] = 1;
+            if (hasFaces)
+            {
+                int index=(cz/32)*span+cx/32;
+                mask[index]=1;
+                sampleSteps[index]=(byte)column.Step;
+            }
             Emit(faces,true);
         }
         Emit(flatWater,false);
 
         var result = new TileGeometry(tile, mesh, low == int.MaxValue ? 0 : low, high,
             mesh.IndicesCount / 3 + 2 * (rectangles?.Count ?? 0), witness, witnessY, false,
-            ColumnCoverage: mask, Lightweight: true, Survey: true);
+            ColumnCoverage: mask, Lightweight: true, Survey: true, SampleSteps: sampleSteps);
         return rectangles == null ? result : result with
         {
             Packed = result.SurfaceTriangles > 0 ? rectangles.Finish(result) : null,

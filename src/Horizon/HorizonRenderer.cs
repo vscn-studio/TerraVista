@@ -8,7 +8,7 @@ namespace TerraVista;
 
 internal sealed class HorizonRenderer : IRenderer
 {
-    private sealed record GpuTile(MeshRef? Ref, HorizonBatch.Slot? Slot, int MinY, int MaxY, ColumnPos Witness, int Y, bool Volume,int Bytes,bool Lightweight,bool Water,bool Transparent,int OpaqueIndices,int TransparentIndices);
+    private sealed record GpuTile(MeshRef? Ref, HorizonBatch.Slot? Slot, int MinY, int MaxY, ColumnPos Witness, int Y, bool Volume,int Bytes,bool Lightweight,bool Water,bool Transparent,int OpaqueIndices,int TransparentIndices,byte[]? SampleSteps);
     private sealed record MeshUpload(TileGeometry Mesh,HorizonBatch.Slot Slot,int Written);
     private MeshUpload? pendingUpload;
     private readonly ICoreClientAPI api;
@@ -166,7 +166,7 @@ internal sealed class HorizonRenderer : IRenderer
                 continue;
             }
             if (g.Survey && transfer==null && old!=null && view.Refines(t) && ready[t]?.Contains((byte)2)==true) continue;
-            if (!g.Survey && transfer==null && old!=null && !HorizonOwnership.CanReplace(ready[t],versions.GetValueOrDefault(t),
+            if (transfer==null && old!=null && !HorizonOwnership.CanReplace(ready[t],versions.GetValueOrDefault(t),
                 g.ColumnCoverage,g.Revisions,g.SurfaceTriangles>0)) continue;
             if (g.SurfaceTriangles > 0)
             {
@@ -214,7 +214,7 @@ internal sealed class HorizonRenderer : IRenderer
                 bool transparent=packed!=null ? packed.Clusters.Any(c=>c.Direction>=8) : draws!.TransparentIndices>0;
                 uploaded[t] = new(batch == null ? r.UploadMesh(g.Mesh) : null, slot,
                     g.MinY, g.MaxY, g.Witness, g.WitnessY,g.Volumetric,bytes,g.Lightweight,water,transparent,
-                    draws?.OpaqueIndices??0,draws?.TransparentIndices??0);
+                    draws?.OpaqueIndices??0,draws?.TransparentIndices??0,g.SampleSteps);
                 if (old?.Slot is {} previous && slot!=previous) batch!.Release(previous);
                 if (old!=null && (old.Bytes>bytes || old.Slot!=slot)) spaceFreed=true;
                 tileBytes+=bytes;
@@ -291,7 +291,8 @@ internal sealed class HorizonRenderer : IRenderer
             {
                 if (batch!=null)
                 {
-                    batch.Draw(shader.ProgramId,cameraBlockLocation,viewProjection,camera,view.CullRadius,nativeSections,!color,transparent);
+                    batch.Draw(shader.ProgramId,cameraBlockLocation,viewProjection,camera,view.CullRadius,nativeSections,!color,transparent,
+                        primary,r.CurrentProjectionMatrix);
                     submissions+=batch.Submissions;
                     return;
                 }
@@ -455,6 +456,17 @@ internal sealed class HorizonRenderer : IRenderer
                 + m[15] + sign*m[12+axis] < 0) return false;
         }
         return true;
+    }
+
+    // Report the widest sampled footprint in the published column. Pure volume
+    // meshes operate on individual blocks even after coplanar faces are merged.
+    internal (int TileStep,int ProfileStep) RenderedDetail(int cx,int cz)
+    {
+        int x=cx-(ownership.X>>5), z=cz-(ownership.Z>>5);
+        if ((uint)x>=ownership.Width || (uint)z>=ownership.Height) return default;
+        int step=ownership.Steps[z*ownership.Width+x],size=step*32;
+        if (step==0 || !uploaded.TryGetValue(new(cx*32 & -size,cz*32 & -size,size),out var mesh)) return default;
+        return (step,mesh.SampleSteps?[(cz & (step-1))*step+(cx & (step-1))] ?? (mesh.Volume ? 1 : 0));
     }
 
     public string Statistics()

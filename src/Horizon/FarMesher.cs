@@ -88,6 +88,7 @@ internal static class FarMesher
         var mesh=buffer?.Clear()??new MeshData(128,192,withUv:true,withRgba:true,withFlags:true);
         using var rectangles=pack && models!=null ? new GpuGeometry.Rectangles(tile,models) : null;
         byte[]? mask=null;
+        var sampleSteps=new byte[cols*cols];
         int low=int.MaxValue,high=0,modelVertices=0;
         bool measured=false;
         int witnessY=0;
@@ -185,6 +186,8 @@ internal static class FarMesher
         void Emit(int x,int z,Ray ray)
         {
             if (!ray.Known || (x&(ray.Size-1))!=0 || (z&(ray.Size-1))!=0) return;
+            ref byte sample=ref sampleSteps[(z>>5)*cols+(x>>5)];
+            sample=Math.Max(sample,(byte)ray.Size);
             int ex=Math.Min(width,x+ray.Size),ez=Math.Min(depth,z+ray.Size);
             var runs=ray.Runs;
             for (int i=0;i<runs.Length;i++)
@@ -267,7 +270,7 @@ internal static class FarMesher
         // tint share a quad. A height change always ends the rectangle.
         MergeCaps(caps,nx,nx,nz,unit,0,0);
         var result=new TileGeometry(tile,mesh,low==int.MaxValue?0:low,high,mesh.IndicesCount/3+2*(rectangles?.Count??0),witness,witnessY,
-            mask==null || !mask.AsSpan().Contains((byte)0),measured,mask,Lightweight:lightweight);
+            mask==null || !mask.AsSpan().Contains((byte)0),measured,mask,Lightweight:lightweight,SampleSteps:sampleSteps);
         return rectangles!=null && result.SurfaceTriangles>0 ? result with { Packed=rectangles.Finish(result),SourceMesh=null } : result;
 
         void MergeCaps(Cap[] gridCaps,int stride,int countX,int countZ,int scale,int ox,int oz)

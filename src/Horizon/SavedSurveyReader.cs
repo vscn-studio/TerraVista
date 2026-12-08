@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Numerics;
 using Microsoft.Data.Sqlite;
+using ProtoBuf;
 using Vintagestory.API.Common;
 using Vintagestory.API.Server;
 using Vintagestory.Common;
@@ -13,6 +14,13 @@ namespace TerraVista;
 // The worker holds at most one read transaction and one decoded section.
 internal sealed class SavedSurveyReader : IDisposable
 {
+    // The native mapchunk contains several full height maps, snow, mod data
+    // and scheduled updates. Only field 3 selects the physical survey rays.
+    [ProtoContract]
+    private sealed class RainSurface
+    {
+        [ProtoMember(3)] public ushort[] Heights { get; set; }=[];
+    }
     private sealed record Job(SurveyRequest Request,byte[] Allowed,Action<SurveyReply> Done);
     private readonly BlockingCollection<Job> jobs=new(24);
     private readonly ICoreServerAPI api;
@@ -75,7 +83,8 @@ internal sealed class SavedSurveyReader : IDisposable
     private byte[]? ReadPage(SqliteConnection db,SqliteTransaction tx,ChunkDataPool pool,int cx,int cz,byte[] allowed,byte[] absent,int step,
         bool includeVoxels,SurveyVoxels.Builder?[] rowBuilders,out byte[]? voxels)
     {
-        using var maps=Range("SELECT position FROM mapchunk WHERE position BETWEEN $a AND $b");
+        using var maps=Range(includeVoxels && step>1 ? "SELECT position,data FROM mapchunk WHERE position BETWEEN $a AND $b" :
+            "SELECT position FROM mapchunk WHERE position BETWEEN $a AND $b");
         using var sections=Range("SELECT position,data FROM chunk WHERE position BETWEEN $a AND $b");
         byte[]? samples=null;
         voxels=null;
@@ -101,6 +110,18 @@ internal sealed class SavedSurveyReader : IDisposable
                         {
                             if (builders[x]?.Step!=step) builders[x]=new(step);
                             else builders[x]!.Reset();
+                            if (step>1)
+                            {
+                                using var data=rows.GetStream(1);
+                                var heights=Serializer.Deserialize<RainSurface>(data).Heights;
+                                if (heights.Length!=1024)
+                                {
+                                    remaining&=~(1u<<x);
+                                    allowed[(row+x)>>3]&=(byte)~(1<<(x&7));
+                                    continue;
+                                }
+                                builders[x]!.SelectProfiles(heights);
+                            }
                         }
                     }
                 }

@@ -71,7 +71,7 @@ internal sealed class SurfacePatchReply
 public sealed class HorizonServer : ModSystem
 {
     internal const string ChannelName = "terravista-surface-v8";
-    internal const string SurveyChannelName = "terravista-survey-v1";
+    internal const string SurveyChannelName = "terravista-survey-v2";
     internal const string SettingsChannelName = "terravista-settings-v1";
     private const string SettingsFile = "terravista-server.json";
     private ICoreServerAPI api = null!;
@@ -106,6 +106,7 @@ public sealed class HorizonServer : ModSystem
     private readonly Dictionary<string,int> patchReads=[];
     private SavedSurfaceReader Reader => reader??=new(api,OnSavedRead,limit);
     private long listener;
+    private ServerPreload? preload;
     private int limit, concurrency;
     private bool closed,generateMissing;
 
@@ -115,12 +116,15 @@ public sealed class HorizonServer : ModSystem
         this.api = api;
         var config = TerraVistaSettings.Read(api, SettingsFile, new HorizonServerConfig()).Normalized();
         savedSettings = activeSettings = config;
+        concurrency = config.ConcurrentColumns;
+        preload=new(api,config);
+        preload.Register();
+        listener = api.Event.RegisterGameTickListener(Tick, 90);
         settingsChannel = api.Network.RegisterChannel(SettingsChannelName)
             .RegisterMessageType<ServerSettingsRequest>().RegisterMessageType<ServerSettingsReply>()
             .SetMessageHandler<ServerSettingsRequest>(HandleSettings);
         if (!config.EnableWorldgenAssistance) return;
         limit = config.MaxDistanceBlocks;
-        concurrency = config.ConcurrentColumns;
         generateMissing=config.GenerateMissingColumns;
         surveyChannel=api.Network.RegisterChannel(SurveyChannelName)
             .RegisterMessageType<SurveyRequest>().RegisterMessageType<SurveyReply>().SetMessageHandler<SurveyRequest>(ReceiveSurvey);
@@ -128,7 +132,6 @@ public sealed class HorizonServer : ModSystem
             .RegisterMessageType<SurfaceRequest>().RegisterMessageType<SurfaceReply>()
             .RegisterMessageType<SurfacePatchRequest>().RegisterMessageType<SurfacePatchReply>()
             .SetMessageHandler<SurfaceRequest>(Receive).SetMessageHandler<SurfacePatchRequest>(ReceivePatch);
-        listener = api.Event.RegisterGameTickListener(Tick, 90);
         api.Logger.Notification("TerraVista server terrain assistance ready (radius {0}, concurrent columns {1}).", limit, concurrency);
     }
 
@@ -296,6 +299,7 @@ public sealed class HorizonServer : ModSystem
     private void Tick(float dt)
     {
         long now=Environment.TickCount64;
+        preload?.Tick(now,pending.Count==0 ? concurrency-running.Count-(background!=null ? 1 : 0) : 0);
         while (encoded.TryDequeue(out var payload)) Send(payload);
         if (background is {} quiet) PollBackground(quiet,now);
         long start=System.Diagnostics.Stopwatch.GetTimestamp();

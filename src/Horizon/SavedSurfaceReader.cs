@@ -70,43 +70,34 @@ internal sealed class SavedSurfaceReader : IDisposable
         var data=Serializer.Deserialize<PackedSurveySection>(input);
         if (data.Version!=2) return false;
         static bool Air(byte[]? b)=>b==null || b is [0,0,0,0];
-        if (Air(data.Blocks) && Air(data.Fluids)) { voxels?.Air(cy); return true; }
+        if (Air(data.Blocks) && Air(data.Fluids)) { voxels?.Uniform(cy,0); return true; }
         using var chunk=new SurfaceChunk(pool,new(){Version=2,Blocks=data.Blocks,Fluids=data.Fluids},null,false);
         chunk.Unpack();
         if (voxels==null) SampleRays((ChunkData)chunk.Data,cy,height,visible,ref rays,result,step);
         if (voxels!=null && priorities!=null)
         {
             var blocks=(ChunkData)chunk.Data;
-            var cells=System.Buffers.ArrayPool<int>.Shared.Rent(32768);
-            try
+            if ((blocks.blocksLayer?.paletteCount??0)<=1 && (blocks.fluidsLayer?.paletteCount??0)<=1)
             {
-                int n=32/step;
-                var values=cells.AsSpan(0,n*n*n);
-                if ((blocks.blocksLayer?.paletteCount??0)<=1 && (blocks.fluidsLayer?.paletteCount??0)<=1)
+                int id=blocks.GetBlockIdUnsafe(0,BlockLayersAccess.Default);
+                voxels.Uniform(cy,(uint)id<priorities.Length && priorities[id]>0 ? id : 0);
+            }
+            else if (step>1)
+                voxels.Sample(cy,(xz,y)=>cy*32+y>=height ? 0 : blocks.GetBlockIdUnsafe((y<<10)+xz,BlockLayersAccess.Default),priorities);
+            else
+            {
+                var cells=System.Buffers.ArrayPool<int>.Shared.Rent(32768);
+                try
                 {
-                    int id=blocks.GetBlockIdUnsafe(0,BlockLayersAccess.Default);
-                    values.Fill((uint)id<priorities.Length && priorities[id]>0 ? id : 0);
-                }
-                else if (step==1)
-                {
-                    for (int i=0;i<values.Length;i++)
+                    for (int i=0;i<32768;i++)
                     {
                         int id=cy*32+(i>>10)>=height ? 0 : blocks.GetBlockIdUnsafe(i,BlockLayersAccess.Default);
-                        values[i]=(uint)id<priorities.Length && priorities[id]>0 ? id : 0;
+                        cells[i]=(uint)id<priorities.Length && priorities[id]>0 ? id : 0;
                     }
+                    voxels.Add(cy,cells);
                 }
-                else
-                {
-                    int Read(int x,int y,int z)=>cy*32+y>=height ? 0 : blocks.GetBlockIdUnsafe((y*32+z)*32+x,BlockLayersAccess.Default);
-                    System.Func<int,int,int,int> read=Read;
-                    for (int y=0;y<n;y++)
-                    for (int z=0;z<n;z++)
-                    for (int x=0;x<n;x++)
-                        values[(y*n+z)*n+x]=SurveyVoxels.SampleCube(read,x*step,y*step,z*step,step,priorities);
-                }
-                voxels.Add(cy,values);
+                finally { System.Buffers.ArrayPool<int>.Shared.Return(cells); }
             }
-            finally { System.Buffers.ArrayPool<int>.Shared.Return(cells); }
         }
         return true;
     }

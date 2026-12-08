@@ -584,7 +584,7 @@ internal sealed class SurfaceStream : IDisposable
             }
             if (Map.ProcessNext(store)) worked = true;
             store.Survey.Trim();
-            Volatile.Write(ref restored, store.Restored); Volatile.Write(ref writes, store.Writes);
+            Volatile.Write(ref restored, store.Restored+store.Survey.DiskHits); Volatile.Write(ref writes, store.Writes);
             Interlocked.Exchange(ref cacheBytes,store.CachedBytes+store.Survey.ResidentBytes);
             if (!worked) wake.WaitOne(12);
         }

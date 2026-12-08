@@ -9,6 +9,11 @@ internal static class GeometryChecks
 
     private static void Main(string[] args)
     {
+        if (args.Length is 3 or 4 && args[0]=="--snapshot-route")
+        {
+            NativeSaveChecks.Snapshot(args[1],args[2],args.ElementAtOrDefault(3));
+            return;
+        }
         if (args is ["--check-ridge-voxels",var voxelSave,var voxelCache,var voxelBlocks])
         {
             NativeSaveChecks.CheckSurveyVoxels(voxelSave,voxelCache,voxelBlocks);

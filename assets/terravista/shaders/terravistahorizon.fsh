@@ -321,11 +321,14 @@ vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shad
 #if FOAMEFFECT > 0
         float alpha=mappedAlpha*(viewAlpha+max(0.0,mappedAlpha-0.4));
         vec3 ripple=vec3(pos.x+pos.y,pos.z,waterPhase.y);
-        float noise=gnoise(ripple)*detail;
+        float noise=0.0, scatter=0.25, slope=0.0;
+        if (detail>0.0) {
+            noise=gnoise(ripple)*detail;
+            scatter+=(gnoise(vec3(ripple.xy*0.4,ripple.z))*detail+noise)*0.25;
+            slope=noise/20.0+max(0.0,gnoise(vec3(pos.xz,waterPhase.z/8.0+waterWind.x/6.0))/10.0)*detail;
+        }
         float bright=dot(sunlight,vec3(1.0/3.0));
-        float scatter=(gnoise(vec3(ripple.xy*0.4,ripple.z))*detail+noise)*0.25+0.25;
         water+=bright*max(0.0,scatter)*0.1;
-        float slope=noise/20.0+max(0.0,gnoise(vec3(pos.xz,waterPhase.z/8.0+waterWind.x/6.0))/10.0)*detail;
         vec3 reflected=reflect(sunPosition,normalize(vec3(slope,1.0,-slope)));
         float spec=pow(max(0.0,dot(reflected,eye)),50.0)*clamp(sunPosition.y*10.0,0.0,1.0)*
             clamp(1.5-sunPosition.y,0.0,1.0)*sunSpecular*max(normal.y,0.0);
@@ -447,7 +450,11 @@ void main() {
     if (!waterTop && nativeOwns(owner,model ? modelOwnerY : localPos.y-faceNormal.y*0.003,model)) discard;
     if (waterTop) {
         vec2 pixel=gl_FragCoord.xy/frameSize;
-        float depth=max(texture(liquidDepth,pixel).r,texture(liquidDepth,pixel+vec2(0,3)/frameSize).r);
+        ivec2 size=textureSize(liquidDepth,0), p=ivec2(floor(pixel*size-0.5));
+        float depth=max(max(texelFetch(liquidDepth,clamp(p,ivec2(0),size-1),0).r,
+                            texelFetch(liquidDepth,clamp(p+ivec2(1,0),ivec2(0),size-1),0).r),
+                        max(texelFetch(liquidDepth,clamp(p+ivec2(0,1),ivec2(0),size-1),0).r,
+                            texelFetch(liquidDepth,clamp(p+1,ivec2(0),size-1),0).r));
         float z=depthProjection.y/(depth*2.0-1.0+depthProjection.x);
         float heightError=abs(z/max(0.01,-eyePos.z)-1.0)*abs(relativePos.y);
         if (depth<1.0 && heightError<0.6 && abs(-eyePos.z-z)<max(1.0,0.08*z)) discard;

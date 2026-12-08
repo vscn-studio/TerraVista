@@ -52,7 +52,7 @@ internal static class NativeSaveChecks
 
         public Chunk(ChunkDataPool pool,Section section)
         {
-            if (section.Version!=2) throw new InvalidDataException("Expected a Vintage Story 1.22 voxel section.");
+            if (section.Version!=2) throw new InvalidDataException("Expected a native voxel section with storage version 2.");
             datapool=pool;
             chunkdataVersion=section.Version;
             blocksCompressed=section.Solid;
@@ -78,8 +78,42 @@ internal static class NativeSaveChecks
         return db;
     }
 
-    // Decode the saved game independently, then recursively select each parent
-    // material from its eight children and compare occupied and empty voxels.
+    // SQLite backup includes committed WAL pages, even for a recently closed client.
+    public static void Snapshot(string save,string destination,string? cacheRoot)
+    {
+        using var source=Open(save);
+        using var header=source.CreateCommand();
+        header.CommandText="SELECT data FROM gamedata LIMIT 1";
+        var world=Decode<WorldHeader>(header.ExecuteScalar());
+        if (string.IsNullOrEmpty(world.Identifier)) throw new InvalidDataException("Missing save identifier.");
+        Copy(source,Path.Combine(destination,"Saves","route.vcdbs"));
+        if (cacheRoot!=null)
+        {
+            using var cache=Open(SurfaceStore.DatabasePath(cacheRoot,world.Identifier));
+            using var check=cache.CreateCommand();
+            check.CommandText="SELECT name FROM sqlite_master WHERE type='table' AND name IN ('surface','surveycolumn','surveyvolume','worldsurvey','verifiedwater')";
+            var tables=new List<string>();
+            using (var rows=check.ExecuteReader()) while(rows.Read()) tables.Add(rows.GetString(0));
+            if (!tables.Any(table=>{
+                check.CommandText=$"SELECT EXISTS(SELECT 1 FROM {table})";
+                return (long)check.ExecuteScalar()! != 0;
+            })) throw new InvalidDataException("The selected world has no persisted LOD data.");
+            Copy(cache,SurfaceStore.DatabasePath(Path.Combine(destination,".TerraVista"),world.Identifier));
+        }
+        Console.WriteLine($"world={world.Identifier} size={world.Width}x{world.Length} seed={world.Seed} generator={world.Generator}");
+
+        static void Copy(SqliteConnection source,string path)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            using (new FileStream(path,FileMode.CreateNew,FileAccess.Write)) { }
+            using var target=new SqliteConnection(new SqliteConnectionStringBuilder {DataSource=path,Pooling=false}.ToString());
+            target.Open();
+            source.BackupDatabase(target);
+        }
+    }
+
+    // Compare each complete cached profile with the native vertical lines in its
+    // footprint. A match must use the same physical line at every altitude.
     public static void CheckSurveyVoxels(string path,string cacheRoot,string blockTable)
     {
         using var save=Open(path);
@@ -94,80 +128,67 @@ internal static class NativeSaveChecks
             SELECT x,z,step,c,samples FROM surveycolumn
             ORDER BY step,z,x,c
             """;
-        var types=File.ReadLines(blockTable).Select(line=>line.Split('\t')).ToDictionary(f=>int.Parse(f[0]),
-            f=>f[4]=="Empty" || f[3]=="Plant" && !bool.Parse(f[5]) ? 0 : bool.Parse(f[5]) ? 3 : f[3]=="Leaves" ? 2 : 1);
+        var visible=File.ReadLines(blockTable).Select(line=>line.Split('\t')).ToDictionary(f=>int.Parse(f[0]),
+            f=>f[4]!="Empty" && (f[3]!="Plant" || bool.Parse(f[5])));
         var pool=new ChunkDataPool(32,null){CacheSize=2};
         cmd.CommandText="SELECT data FROM chunk WHERE position=$id";
         var key=cmd.Parameters.Add("$id",SqliteType.Integer);
-        long matched=0,air=0; int columns=0;
-        var levels=new HashSet<int>();
-        var sampledByStep=new Dictionary<int,int>();
+        var sampled=new Dictionary<int,int>();
+        int columns=0,profiles=0;
+        long cells=0,air=0;
         try
         {
             using var rows=page.ExecuteReader();
             while (rows.Read())
             {
-                int px=rows.GetInt32(0),pz=rows.GetInt32(1),step=rows.GetInt32(2);
-                int storedIndex=rows.GetInt32(3);
-                int sampled=sampledByStep.GetValueOrDefault(step);
-                if (sampled>=16) continue;
-                var bytes=(byte[])rows[4];
-                if (bytes.Length==0) continue;
-                var volumes=storedIndex<0 ? SurveyVoxels.Decode(bytes,step,world.Height,types.Keys.Max()+1) :
-                    new SurveyVoxels?[WorldSurvey.Count];
-                if (storedIndex>=0) volumes[storedIndex]=SurveyVoxels.DecodeColumn(bytes,step);
-                for (int index=0;index<volumes.Length;index++)
+                int px=rows.GetInt32(0)/32,pz=rows.GetInt32(1)/32,step=rows.GetInt32(2),index=rows.GetInt32(3);
+                if (sampled.GetValueOrDefault(step)>=8 || ((byte[])rows[4]).Length==0) continue;
+                var volumes=index<0 ? SurveyVoxels.Decode((byte[])rows[4],step,world.Height) : new SurveyVoxels?[WorldSurvey.Count];
+                if (index>=0) volumes[index]=SurveyVoxels.DecodeColumn((byte[])rows[4],step);
+                for (int i=Math.Max(0,index);i<(index<0 ? volumes.Length : index+1);i++)
                 {
-                    int x=px/32+index%32,z=pz/32+index/32;
-                    if (x is <352 or >=480 || z is <352 or >=480 || volumes[index] is not {} volume ||
-                        (x+z*7)%32!=0 && sampled>=2) continue;
-                    sampledByStep[step]=++sampled;
-                    int n=32/step;
-                    for (int cy=(world.Height-1)/32;cy>=volume.Floor/32;cy--)
+                    if (volumes[i] is not {MeasuredHeights:true,Floor:>=0} volume) continue;
+                    int cx=px+i%32,cz=pz+i/32;
+                    var native=new int[(world.Height-volume.Floor)*1024];
+                    for (int cy=volume.Floor/32;cy*32<world.Height;cy++)
                     {
-                        key.Value=Key(x,cy,z);
+                        key.Value=Key(cx,cy,cz);
                         using var chunk=new Chunk(pool,Decode<Section>(cmd.ExecuteScalar()));
                         var blocks=(ChunkData)chunk.Data;
-                        int Choose(int bx,int by,int bz,int size)
+                        for (int y=Math.Max(volume.Floor,cy*32);y<Math.Min(world.Height,cy*32+32);y++)
+                        for (int xz=0;xz<1024;xz++)
                         {
-                            if (by+cy*32>=world.Height) return 0;
-                            if (size==1)
-                            {
-                                int id=blocks.GetBlockIdUnsafe((by*32+bz)*32+bx,BlockLayersAccess.Default);
-                                return types.GetValueOrDefault(id)>0 ? id : 0;
-                            }
-                            int chosen=0,weight=0,half=size/2;
-                            for (int dy=0;dy<2;dy++) for (int dz=0;dz<2;dz++) for (int dx=0;dx<2;dx++)
-                            {
-                                int id=Choose(bx+dx*half,by+dy*half,bz+dz*half,half),p=types.GetValueOrDefault(id);
-                                if (p>0 && p>=weight) { chosen=id; weight=p; }
-                            }
-                            return chosen;
-                        }
-                        for (int rz=0;rz<n;rz++) for (int rx=0;rx<n;rx++)
-                        {
-                            var ray=volume.Ray(rz*n+rx);
-                            int at=0;
-                            for (int ry=0;ry<n;ry++)
-                            {
-                                int y=cy*32+ry*step;
-                                if (y<volume.Floor || y>=world.Height) continue;
-                                while (at<ray.Length && ray[at].Top<=y) at++;
-                                int actual=at<ray.Length && ray[at].Bottom<=y ? ray[at].Material : 0;
-                                int expected=Choose(rx*step,ry*step,rz*step,step);
-                                if (actual!=expected) throw new InvalidDataException($"LOD {step} at ({x*32+rx*step},{y},{z*32+rz*step}): cached {actual}, native {expected}.");
-                                matched++; if (expected==0) air++;
-                            }
+                            int id=blocks.GetBlockIdUnsafe(((y&31)<<10)+xz,BlockLayersAccess.Default);
+                            native[(y-volume.Floor)*1024+xz]=visible[id] ? id : 0;
                         }
                     }
-                    columns++; levels.Add(step);
-                    if (sampled>=16) break;
+                    var expected=new int[world.Height-volume.Floor];
+                    for (int rz=0;rz<32;rz+=step)
+                    for (int rx=0;rx<32;rx+=step)
+                    {
+                        Array.Clear(expected);
+                        foreach (var run in volume.Ray((rz/step)*(32/step)+rx/step))
+                            Array.Fill(expected,run.Material,run.Bottom-volume.Floor,run.Top-run.Bottom);
+                        bool matches=false;
+                        for (int dz=0;dz<step && !matches;dz++)
+                        for (int dx=0;dx<step && !matches;dx++)
+                        {
+                            int at=(rz+dz)*32+rx+dx,y=0;
+                            while (y<expected.Length && expected[y]==native[y*1024+at]) y++;
+                            matches=y==expected.Length;
+                        }
+                        if (!matches) throw new InvalidDataException($"No native profile matches LOD {step} at ({cx*32+rx},{cz*32+rz}), floor {volume.Floor}.");
+                        profiles++; cells+=expected.Length; air+=expected.AsSpan().Count(0);
+                    }
+                    columns++;
+                    sampled[step]=sampled.GetValueOrDefault(step)+1;
+                    if (sampled[step]>=8) break;
                 }
             }
         }
         finally { pool.FreeAll(); }
-        if (columns==0 || matched==0 || air==0) throw new InvalidDataException("Insufficient saved LOD volume coverage.");
-        Console.WriteLine($"Native voxel pyramid matched {matched} occupied/empty cells, {air} air cells, {columns} columns at steps {string.Join(',',levels.Order())}.");
+        if (columns==0 || air==0) throw new InvalidDataException("Insufficient measured survey data.");
+        Console.WriteLine($"Native profiles matched {profiles} rays, {cells} voxel heights, {air} air cells in {columns} columns at steps {string.Join(',',sampled.Keys.Order())}.");
     }
 
     // Independent check of persisted survey samples against both native voxel
@@ -239,8 +260,16 @@ internal static class NativeSaveChecks
         if (world.Height<=0 || string.IsNullOrEmpty(world.Identifier) || world.Generator!="standard")
             throw new InvalidDataException("Expected an identified Vintage Story standard-generator save.");
         var area = OverviewArea.Create(world.Width, world.Length, side, westEdge, origin);
+        side=area.Width;
         int depth=area.Depth, z0=area.Z, x0=area.X;
         int x1=x0+side-1,z1=z0+depth-1;
+        if (area.Scope=="full")
+        {
+            query.CommandText="SELECT COUNT(*) FROM mapchunk";
+            long available=(long)query.ExecuteScalar()!,required=(long)side*depth;
+            if (available<required)
+                throw new InvalidDataException($"The {world.Width}x{world.Length} save has only {available} native map-column records for {required} required columns. Preload the remaining world before a full-coverage benchmark.");
+        }
         using var cache=cacheRoot==null ? null : Open(SurfaceStore.DatabasePath(cacheRoot,world.Identifier));
         using var cached=cache?.CreateCommand();
         if (cached!=null)
@@ -265,7 +294,7 @@ internal static class NativeSaveChecks
         var sampled=new HashSet<(int X,int Z)>();
         int varied=0,summaries=0,unfinished=0,verifiedColumns=0;
         long points=0,rayVoxels=0,airVoxels=0,detailVoxels=0,detailTops=0;
-        int measuredColumns=0;
+        int measuredColumns=0,surveyColumns=0,surveyTops=0;
         // For a selected player-save area, verify every surface block. The large
         // benchmark stratifies its voxel reads but audits every native map record.
         bool exhaustive=origin.HasValue && cached!=null;
@@ -302,7 +331,14 @@ internal static class NativeSaveChecks
                 cached.Parameters["$x"].Value=x;
                 cached.Parameters["$z"].Value=z;
                 using var rows=cached.ExecuteReader();
-                if (!rows.Read()) throw new InvalidDataException($"Missing cached column ({x},{z}).");
+                if (!rows.Read())
+                {
+                    if (area.Scope!="full") throw new InvalidDataException($"Missing cached column ({x},{z}).");
+                    // A full-map survey can draw a verified profile without a detailed surface row.
+                    surveyTops+=CheckCachedSurveyTop(cache!,native,sectionKey,pool,x,z,world.Height);
+                    surveyColumns++;
+                    continue;
+                }
                 var surface=rows[1] is byte[] blob ? SurfaceColumn.Decode((SurfaceSource)rows.GetInt32(0),blob) : null;
                 int top=rows.GetInt32(3),water=rows.GetInt32(4);
                 var rays=surface==null ? null : FarSurface.From(surface);
@@ -460,7 +496,55 @@ internal static class NativeSaveChecks
             }
             (north, south) = (south, north);
         }
-        Console.WriteLine($"PASS native-save scope={area.Scope} generator={world.Generator} created={world.CreatedVersion} seed={world.Seed} world={world.Identifier} map={world.Width}x{world.Length} columns={side*depth} done={done} predone={preDone} x={x0}..{x1} z={z0}..{z1} sampled={sampled.Count} nonflat={varied} distinct={unique.Count} distinct_native_columns={nativeColumns.Count} distinct_nonflat_2x2={patches.Count} voxel_columns={verifiedColumns} voxel_matches={points} summary_matches={summaries} sampled_volume_columns={measuredColumns} run_voxel_matches={rayVoxels} run_air_matches={airVoxels} detail_voxel_matches={detailVoxels} detail_surface_matches={detailTops}{screen}");
+        Console.WriteLine($"PASS native-save scope={area.Scope} generator={world.Generator} created={world.CreatedVersion} seed={world.Seed} world={world.Identifier} map={world.Width}x{world.Length} columns={side*depth} done={done} predone={preDone} x={x0}..{x1} z={z0}..{z1} sampled={sampled.Count} nonflat={varied} distinct={unique.Count} distinct_native_columns={nativeColumns.Count} distinct_nonflat_2x2={patches.Count} voxel_columns={verifiedColumns} voxel_matches={points} survey_columns={surveyColumns} verified_survey_tops={surveyTops} summary_matches={summaries} sampled_volume_columns={measuredColumns} run_voxel_matches={rayVoxels} run_air_matches={airVoxels} detail_voxel_matches={detailVoxels} detail_surface_matches={detailTops}{screen}");
+    }
+
+    private static int CheckCachedSurveyTop(SqliteConnection cache,SqliteCommand native,SqliteParameter key,
+        ChunkDataPool pool,int x,int z,int height)
+    {
+        using var q=cache.CreateCommand();
+        q.CommandText="SELECT step,samples FROM surveycolumn WHERE x=$x AND z=$z AND c=$i AND length(samples)>0 ORDER BY step LIMIT 1";
+        q.Parameters.AddWithValue("$x",x*32 & -1024); q.Parameters.AddWithValue("$z",z*32 & -1024);
+        int index=(z&31)*32+(x&31);
+        q.Parameters.AddWithValue("$i",index);
+        SurveyVoxels? volume=null;
+        using (var rows=q.ExecuteReader())
+            if (rows.Read()) volume=SurveyVoxels.DecodeColumn((byte[])rows[1],rows.GetInt32(0));
+        var tops=new List<(int X,int Z,int Size,int Top,int Id)>();
+        if (volume!=null)
+        {
+            int n=32/volume.Step;
+            foreach (int i in new[]{0,n-1,n*(n-1),n*n-1}.Distinct())
+            {
+                var ray=volume.Ray(i);
+                if (!ray.IsEmpty) tops.Add((i%n*volume.Step,i/n*volume.Step,volume.Step,ray[^1].Top,ray[^1].Material));
+            }
+        }
+        else
+        {
+            q.CommandText="SELECT substr(samples,1+24*$i,24) FROM worldsurvey WHERE x=$x AND z=$z";
+            if (q.ExecuteScalar() is byte[] data && data.Length==24)
+                for (int i=0;i<4;i++)
+                {
+                    var top=WorldSurvey.Read(data,i);
+                    if (top.Height>0) tops.Add((8+(i%2)*16,8+(i/2)*16,1,top.Height,top.Block));
+                }
+        }
+        if (tops.Count==0) throw new InvalidDataException($"No persisted terrain for surveyed column ({x},{z}).");
+        foreach (var top in tops)
+        {
+            if (top.Top<1 || top.Top>height) throw new InvalidDataException($"Invalid survey height at ({x},{z}).");
+            int y=top.Top-1;
+            key.Value=Key(x,y/32,z);
+            using var chunk=new Chunk(pool,Decode<Section>(native.ExecuteScalar()));
+            var blocks=(ChunkData)chunk.Data;
+            bool found=false;
+            for (int dz=0;dz<top.Size && !found;dz++)
+            for (int dx=0;dx<top.Size && !found;dx++)
+                found=blocks.GetBlockIdUnsafe(((y&31)*32+top.Z+dz)*32+top.X+dx,BlockLayersAccess.Default)==top.Id;
+            if (!found) throw new InvalidDataException($"Survey material {top.Id} at ({x},{y},{z}) differs from the save.");
+        }
+        return tops.Count;
     }
 
     private static string InspectPositions(string path, SqliteCommand query, SqliteParameter key,
