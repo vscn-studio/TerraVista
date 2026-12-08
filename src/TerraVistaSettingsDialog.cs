@@ -11,6 +11,7 @@ internal sealed class TerraVistaSettingsDialog : GuiDialog
     public override string ToggleKeyCombinationCode => Hotkey;
     private enum Page { Terrain, Textures, Server }
     private const int Width = 480;
+    private const int ContentTopInset = 30;
     private const double TabWidth = 82;
     private const double TabGap = 3;
     private static readonly string[] PageButtons = ["tab-terrain-button", "tab-textures-button", "tab-server-button"];
@@ -121,8 +122,8 @@ internal sealed class TerraVistaSettingsDialog : GuiDialog
                 AddServer(composer);
                 break;
         }
-        composer.AddSmallButton(Lang.Get("Cancel"), TryClose, ElementBounds.Fixed(0, 335, 100, 28), key: "cancel")
-            .AddSmallButton(T("apply"), Apply, ElementBounds.Fixed(Width-100, 335, 100, 28), key: "apply")
+        composer.AddSmallButton(Lang.Get("Cancel"), TryClose, ElementBounds.Fixed(0, ContentY(335), 100, 28), key: "cancel")
+            .AddSmallButton(T("apply"), Apply, ElementBounds.Fixed(Width-100, ContentY(335), 100, 28), key: "apply")
             .EndChildElements();
         composer.OnComposed += () =>
         {
@@ -166,16 +167,16 @@ internal sealed class TerraVistaSettingsDialog : GuiDialog
 
     private static void AddSwitch(GuiComposer composer, string key, int y, bool value, Action<bool> change)
     {
-        AddHoverLabel(composer, key, ElementBounds.Fixed(0, y+3, Width-40, 28));
-        composer.AddSwitch(change, ElementBounds.Fixed(Width-32, y, 30, 30), key);
+        AddHoverLabel(composer, key, ElementBounds.Fixed(0, ContentY(y+3), Width-40, 28));
+        composer.AddSwitch(change, ElementBounds.Fixed(Width-32, ContentY(y), 30, 30), key);
         composer.GetSwitch(key).SetValue(value);
     }
 
     private static void AddSlider(GuiComposer composer, string key, string label, int y, int value, int min, int max,
         Action<int> change, bool blocks = true)
     {
-        AddHoverLabel(composer, label, ElementBounds.Fixed(0, y, Width, 24));
-        composer.AddSlider(v => { value = v; change(v); return true; }, ElementBounds.Fixed(0, y+28, Width, 22), key);
+        AddHoverLabel(composer, label, ElementBounds.Fixed(0, ContentY(y), Width, 24));
+        composer.AddSlider(v => { value = v; change(v); return true; }, ElementBounds.Fixed(0, ContentY(y+28), Width, 22), key);
         var slider = composer.GetSlider(key);
         slider.ShowTextWhenResting = false;
         // A command or hand-edited JSON can specify a distance between chunk boundaries.
@@ -210,9 +211,9 @@ internal sealed class TerraVistaSettingsDialog : GuiDialog
 
     private static void AddResolution(GuiComposer composer, string key, int y, int[] sizes, int value, Action<int> change)
     {
-        AddHoverLabel(composer, key, ElementBounds.Fixed(0, y+3, Width-120, 28));
+        AddHoverLabel(composer, key, ElementBounds.Fixed(0, ContentY(y+3), Width-120, 28));
         composer.AddDropDown(sizes.Select(v => v.ToString()).ToArray(), sizes.Select(SizeLabel).ToArray(),
-            Array.IndexOf(sizes, value), (v, _) => change(int.Parse(v)), ElementBounds.Fixed(Width-115, y, 115, 28), key);
+            Array.IndexOf(sizes, value), (v, _) => change(int.Parse(v)), ElementBounds.Fixed(Width-115, ContentY(y), 115, 28), key);
     }
 
     private void AddServer(GuiComposer composer)
@@ -243,11 +244,13 @@ internal sealed class TerraVistaSettingsDialog : GuiDialog
         void AddValue(string key, int y, string value)
         {
             var font = CairoFont.WhiteSmallText();
-            AddHoverLabel(composer, key, ElementBounds.Fixed(0, y, Width-115, 27));
-            composer.AddStaticText(value, font, ElementBounds.Fixed(Width-115, y, 115, 27), key: key + "-value");
+            AddHoverLabel(composer, key, ElementBounds.Fixed(0, ContentY(y), Width-115, 27));
+            composer.AddStaticText(value, font, ElementBounds.Fixed(Width-115, ContentY(y), 115, 27), key: key + "-value");
         }
     }
 
     private static void AddNote(GuiComposer composer, string text, int y, string? key = null) =>
-        composer.AddStaticText(text, CairoFont.WhiteDetailText(), ElementBounds.Fixed(0, y, Width, 45), key: key);
+        composer.AddStaticText(text, CairoFont.WhiteDetailText(), ElementBounds.Fixed(0, ContentY(y), Width, 45), key: key);
+
+    private static int ContentY(int y) => y - ContentTopInset;
 }
