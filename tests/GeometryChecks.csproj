@@ -11,6 +11,7 @@
     <Compile Remove="OverviewProbe/**/*.cs" />
     <Compile Include="../src/Horizon/HorizonOwnership.cs;../src/Horizon/PreloadArea.cs" />
     <Compile Include="../src/Horizon/GpuQuad.cs" />
+    <Compile Include="../src/Horizon/HorizonSelection.cs" />
     <Compile Include="../src/Horizon/MeshRetry.cs" />
     <Compile Include="../src/Horizon/FarSurface.cs;../src/Horizon/FarMesher.cs" />
     <Compile Include="../src/Horizon/SurfaceClimate.cs" />

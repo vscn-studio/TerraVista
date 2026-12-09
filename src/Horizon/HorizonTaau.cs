@@ -63,7 +63,10 @@ internal sealed class HorizonTaau : IDisposable
                 for(int i=0;i<2;i++)
                 {
                     GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer,historyBuffers[i]);
-                    Allocate(history[i],w,h,PixelInternalFormat.Rgba32f);
+                    // RGB already originates in the half-float colour buffer.
+                    // Reciprocal depth in alpha retains relative validation
+                    // precision without doubling history bandwidth/storage.
+                    Allocate(history[i],w,h,PixelInternalFormat.Rgba16f);
                     GL.FramebufferTexture2D(FramebufferTarget.DrawFramebuffer,FramebufferAttachment.ColorAttachment0,TextureTarget.Texture2D,history[i],0);
                     GL.DrawBuffer(DrawBufferMode.ColorAttachment0); Check();
                 }

@@ -1,5 +1,47 @@
 # TerraVista changes / 更新日志
 
+## 1.0.0-rc.1 · 2026-12-09 · Temporal foliage, lighting and capture slices
+
+### 中文
+
+- 修正原版模型远景的天空光归一化，按实际光照曲线最大值保留顶点遮蔽，再应用当前室外亮度和环境光，避免模型绕过地形的亮度处理。真实客户端截图确认昼夜变暗生效；原版阴影级联范围外仍使用简化地形遮蔽，不等同于全距离原版投影阴影。
+- TAAU 低分辨率颜色通道保留镂空边缘；后备采样增加深度限制，减少树叶借用背景颜色。静止镂空表面继续积累历史，移动时降低历史权重，并给历史裁剪保留小范围余量，减少闪烁。私有响应标记与原版树叶标记分离，最终还原原版 SSAO 标记。
+- 两张 TAAU 历史纹理由 RGBA32F 改为 RGBA16F，以倒数深度维持重投影校验精度。1080p 下这两张缓冲的存储从 **63.3 降至 31.6 MiB**；不是整体显存或 TAAU 耗时减半。
+- 间接绘制选择未变化时复用分组和 GPU 元数据；变化时减少分簇遍历，保留分页、材质通道和绘制顺序。新增选择复用与上传字节统计。
+- 远景缓存编码直接写入最终字节数组，移除中间副本，保持 v4 字节格式兼容。相同 24,776 字节样例的编码分配从 **90,376 降至 24,904 B/op（约 72.4%）**；仅为编码微基准，不代表整体帧率提升。
+- 客户端体素快照的统一值检查、调色板构建和位流打包改为可恢复步骤，每步最多处理 1,024 个体素，步骤之间释放世界查询锁并退让。补读区块也采用此流程，取消时归还临时缓冲；保留逐方块精度，不将真实轮廓扩成大立方体。
+- 增加半精度深度、编码兼容、选择复用和分片打包回归；测试探针增加固定镜头闪烁分类、计时后的昼夜/阴影截图，以及长方法的帧号和时间。飞行初始化等待真实物理状态稳定，并将测试工具的同步缓存目标查询移至计时前，避免误报首帧加载墙。
+
+验证：完整几何回归、Release 零警告/错误、无 OpenTK.Graphics 的专服类型发现、真实 OpenGL 4.3 上的远景各通道及 TAAU 着色器编译通过。未导入 Voxy 代码或依赖。最终包 SHA256：`55EF6F6A2836BEDEF3BC27131592E0965BC812DD70429819FC364A3F1A24638F`。
+
+固定镜头对比中，树叶响应区域的平均帧间颜色变化为 **2.2746→0.8122**，变化超过 8 的像素比例为 **7.316%→2.675%**（指标为 0–255 色调映射后最大通道差）。暗色不透明区域的代理指标为 **4.7234→3.0622**，它不是精确阴影标签。前后分别 1,653 / 1,425 帧对、约 8,335 / 8,302 个树叶像素/帧；镜头固定但遮罩并非完全相同，不能证明所有移动或风动场景已消除闪烁，也不用于整体 FPS 对比。
+
+新世界行走 60 秒、原版视距 32、双级阴影、1080p、TAAU：约 **177 格**、15 次自动跳跃全部起跳、涉水 0；平均 **105.9 FPS**、P99 **15.364 ms**，37 帧超预算，最慢 **413.212 ms**。该长帧包含约 **401.766 ms Capture** 和 **5.266 ms GC**，内部步骤计时尚不能定位主要间隙。849 次附近面比较保留 **1 个初始缺面候选**，下一帧整体深度恢复，其余 848 次无候选，重复候选为 0；不能宣布所有缺面已解决。最大已记录打包步骤为 2.658 ms，慢日志有阈值，不能视为所有步骤的严格上界。系统内存负载约 15.9–16.2 GB，超过运行时高压阈值 15.2 GB。
+
+修正探针初始化后的最终 90 秒飞行约 **1,488 格**，3,257 个已显示缓存列未记录远离覆盖丢失。普通/放大停留/放大飞行/宽 FOV 平均 **245.2 / 176.4 / 130.3 / 228.8 FPS**，P99 分别 **9.117 / 11.897 / 14.772 / 8.519 ms**；仍有 45 帧超预算，最慢 **1298.437 ms**，其中 **1292.402 ms 为 GC 暂停**。另一次 **442.520 ms** 帧包含 **435.589 ms GPU 空间预留调用**，GC 仅 4.781 ms，仍待进一步定位驱动/分配等待。最大已记录体素打包步骤 2.575 ms。移动停滞指标仍有 0.927 秒，包含长帧影响，不能据此宣布原版加载墙消失。宽 FOV 新进入的 152 个已有缓存目标全部就绪；放大目标起初已是最高精度，本轮不能证明粗到细切换延迟。
+
+实测平台为 Vintage Story 1.23.0-pre.3 / .NET 10.0.15、RTX 4070 Laptop / i7-12800HX / 16 GB。最终路线证据目录为 `D:\TerraVistaPerfValidation\Flight-20261209-124819-315dea87` 和 `Walk-20261209-122043-1169312c`。有限路线不能代表 GTX 1650 或整张 25,000² 地图；当前光照截图不足以确认投影阴影、黑雪和全部水面接缝。**全程稳定 60 FPS 仍未达标。**
+
+### English
+
+- Normalize distant native-model skylight against the actual lighting-curve maximum, preserve vertex occlusion, and apply current outdoor and ambient lighting. Client screenshots confirm day/night dimming. Beyond native shadow cascades, terrain visibility remains an approximation rather than full-distance native cast shadows.
+- Preserve cutout holes in the low-resolution TAAU colour pass and constrain fallback samples by depth to reduce background colour bleeding through leaves. Accumulate static cutout history, reduce its weight during motion, and allow a small history-clipping margin. Keep the private reactive flag separate from the native leaf/SSAO marker.
+- Store both temporal history textures as RGBA16F instead of RGBA32F, using reciprocal depth to retain reprojection validation. Their combined 1080p storage falls from **63.3 to 31.6 MiB**; this does not halve overall VRAM or TAAU time.
+- Reuse unchanged indirect-draw selection groups and GPU metadata. Reduce cluster traversals on actual changes while preserving page, material-pass and draw ordering; expose reuse/upload-byte counters.
+- Encode distant-cache records directly into the final byte array without intermediate copies, retaining byte-for-byte v4 compatibility. An identical 24,776-byte sample drops from **90,376 to 24,904 allocated B/op (72.4%)**. This encoding microbenchmark is not an overall FPS gain.
+- Slice client snapshot uniform scans, palette construction and bit packing into resumable steps processing at most 1,024 voxels each. Yield and release the world lookup lease between steps, including deeper reads; return scratch buffers on cancellation. Preserve one-block fidelity and actual contours.
+- Add reciprocal-depth, encoding compatibility, selection reuse and sliced-packing checks. Probes classify stationary temporal variation, capture day/night/shadow screenshots after timing, and record frame/time for slow methods. Flight setup waits for stable physics and finishes synchronous test-target discovery before timing so it cannot create an artificial first-frame loading wall.
+
+Validation: full geometry regressions, a Release build with zero warnings/errors, dedicated-server type discovery without OpenTK.Graphics, and horizon/TAAU shader compilation on a real OpenGL 4.3 context pass. No Voxy code or dependency was imported. Final ZIP SHA256: `55EF6F6A2836BEDEF3BC27131592E0965BC812DD70429819FC364A3F1A24638F`.
+
+Stationary-camera A/B: reactive foliage mean frame-to-frame colour delta **2.2746→0.8122**, fraction above 8 **7.316%→2.675%**, measured as the maximum tone-mapped channel difference on a 0–255 scale. Dark-opaque proxy delta **4.7234→3.0622** is not a confirmed shadow metric. Runs contain 1,653 / 1,425 frame pairs and approximately 8,335 / 8,302 foliage pixels per frame; masks differ slightly. This does not establish flicker elimination in all moving/windy scenes and is not an overall FPS comparison.
+
+Fresh 60-second walk, native distance 32, shadow quality 2, 1080p and TAAU: about **177 blocks**, 15 successful automatic jumps, no water entry; **105.9 FPS** average, **15.364 ms P99**, 37 over-budget frames and **413.212 ms maximum**. That frame includes about **401.766 ms Capture** and **5.266 ms GC**; internal stage timing does not yet locate the main gap. Preserve **one initial missing-face candidate** among 849 eligible comparisons; overall depth recovers next frame, the other 848 comparisons have no candidates, and repeated candidates are zero. This does not prove all holes fixed. The largest recorded packing step is 2.658 ms; thresholded logs do not establish a strict bound for every step. System memory load is about 15.9–16.2 GB, above the runtime's 15.2 GB high-pressure threshold.
+
+Final 90-second flight after correcting probe initialization: about **1,488 blocks**, with 3,257 displayed cached columns and no recorded retreat coverage losses. Normal/zoom-hold/zoom-flight/wide FOV average **245.2 / 176.4 / 130.3 / 228.8 FPS**, P99 **9.117 / 11.897 / 14.772 / 8.519 ms**. There are still 45 over-budget frames; the **1298.437 ms** maximum contains **1292.402 ms of GC pauses**. Another **442.520 ms** frame contains a **435.589 ms GPU reservation call** and only 4.781 ms GC; driver/allocation waiting remains to be isolated. The largest recorded voxel-packing step is 2.575 ms. Movement-stall telemetry still reaches 0.927 seconds and includes long-frame effects, so native loading walls cannot be declared fixed. All 152 newly visible cached wide-FOV targets are ready; zoom targets were already at finest detail, so this run does not measure coarse-to-fine refinement latency.
+
+Runtime: Vintage Story 1.23.0-pre.3 / .NET 10.0.15, RTX 4070 Laptop / i7-12800HX / 16 GB. Final evidence folders: `D:\TerraVistaPerfValidation\Flight-20261209-124819-315dea87` and `Walk-20261209-122043-1169312c`. Limited routes do not validate GTX 1650 or a full 25,000² world. Current lighting screenshots do not establish correct cast shadows, snow/ice darkness or every water seam. **Stable 60 FPS throughout loading remains unmet.**
+
 ## 1.0.0-rc.1 · 2026-12-09 · Preserve measured shapes while retreating
 
 ### 中文

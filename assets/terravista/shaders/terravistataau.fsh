@@ -48,14 +48,16 @@ bool sampleCurrent(float depth,out vec4 sampleColor,out vec4 sampleNormal,out fl
         }
     }
     // Thin leaves and silhouettes can miss all four jittered taps. The full
-    // resolution depth still owns those pixels: use the nearest valid local
-    // surface instead of punching a hole through the terrain to the sky.
+    // resolution depth still owns those pixels: use the nearest depth-compatible
+    // local surface. Bound the 4x4 search by its projected pixel footprint so
+    // a leaf cannot borrow a distant background mountain's colour.
     if(total==0.0) {
+        float fallbackTolerance=tolerance*4.0;
         for(int y=-1;y<=2;y++) for(int x=-1;x<=2;x++) {
             ivec2 q=clamp(first+ivec2(x,y),ivec2(0),size-1);
             vec4 c=texelFetch(currentColor,q,0),pos=texelFetch(currentPosition,q,0);
             float difference=abs(pos.x-depth);
-            if(c.a<0.5 || difference>=best) continue;
+            if(c.a<0.5 || difference>fallbackTolerance || difference>=best) continue;
             best=difference; sum=c.rgb; total=1.0; lo=hi=c.rgb;
             sampleNormal=texelFetch(currentNormal,q,0); fog=pos.y;
         }
@@ -102,7 +104,9 @@ void main() {
             float tolerance=max(0.25,prev.w*0.001);
             for(int y=0;y<2;y++) for(int x=0;x<2;x++) {
                 vec4 tap=texelFetch(history,clamp(first+ivec2(x,y),ivec2(0),size-1),0);
-                if(tap.a<=0.0 || abs(tap.a-prev.w)>tolerance) continue;
+                // History alpha stores 1024/depth in half precision. Compare
+                // without dividing each tap; zero remains the invalid marker.
+                if(tap.a<=0.0 || abs(1024.0-tap.a*prev.w)>tap.a*tolerance) continue;
                 float w=(x==0?1.0-f.x:f.x)*(y==0?1.0-f.y:f.y);
                 old+=tap.rgb*w; total+=w;
             }
@@ -111,13 +115,20 @@ void main() {
                 // wind-animated cutouts and motion use less temporal history.
                 float motion=length((oldUv-uv)*vec2(textureSize(history,0)));
                 float weight=mix(0.96,0.2,clamp(motion/8.0,0.0,1.0));
-                // Changed leaf depths already reject history. A modest
-                // reactive reduction retains convergence on distant foliage.
-                weight*=1.0-0.05*clamp(n.w,0.0,1.0);
-                c.rgb=mix(c.rgb,clamp(old/total,lo,hi),weight);
+                // Static cutouts need accumulated jitter samples too. Reducing
+                // history unconditionally makes a still leaf pulse every frame.
+                // Depth validation rejects moved silhouettes; reduce cutout
+                // history further only while its projected position is moving.
+                float reactive=mod(n.w,2.0)*clamp(motion/2.0,0.0,1.0);
+                weight=mix(weight,min(weight,0.15),reactive);
+                // A one-texel neighbourhood must not force history to exactly
+                // that jittered colour. A small bounded range lets static thin
+                // surfaces converge while clipping real lighting changes.
+                vec3 margin=max(vec3(0.025),(hi-lo)*0.05);
+                c.rgb=mix(c.rgb,clamp(old/total,lo-margin,hi+margin),weight);
             }
         }
-        color=vec4(c.rgb,depth);
+        color=vec4(c.rgb,1024.0/max(depth,0.02));
         return;
     }
     vec4 result=texelFetch(resolved,ivec2(gl_FragCoord.xy),0);
@@ -129,6 +140,6 @@ void main() {
     gl_FragDepth=min(ndc,0.99999976)*0.5+0.5;
     color=vec4(result.rgb,1);
     glow=vec4(0,0,0,1);
-    normal=n;
+    normal=vec4(n.xyz,step(1.5,n.w));
     position=vec4(eye,fog);
 }

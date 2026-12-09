@@ -12,6 +12,7 @@ internal sealed class RenderCosts : IDisposable
     private readonly ICoreClientAPI api;
     private readonly string directory;
     private readonly Func<string> phase;
+    private readonly Func<double> elapsed;
     private readonly List<(IRenderer Renderer,EnumRenderStage Stage)> hooks=[];
     private readonly Queue<(int A,int B,string Phase,string Pass,double Cpu,int Frame)> pending=[];
     private readonly List<(string Phase,string Pass,double Cpu,double Gpu,int Frame)> rows=[];
@@ -21,16 +22,16 @@ internal sealed class RenderCosts : IDisposable
     private readonly Harmony profiler=new("terravista.tests.render-costs");
     private static RenderCosts? current;
     private readonly int depthArgument=-1;
-    private readonly List<(string Phase,string Method,double Ms,int Thread)> slowWork=[];
+    private readonly List<(string Phase,string Method,double Ms,int Thread,int Frame,double End)> slowWork=[];
     private readonly System.Reflection.FieldInfo? captureAccess,batchBudget;
     private readonly System.Reflection.PropertyInfo? captureStage,captureStageMs,batchReserved;
     private readonly List<(string Phase,int Frame,int Records,long Reserved,long Budget)> reserveFailures=[];
     private long reserveCalls,reserveFailed,reservedPeak,budgetSeen;
     private int largestReservation;
     private sealed record DrawSample(int A,int B,long Start,string Phase,string Pass,int Frame);
-    public RenderCosts(ICoreClientAPI api,string directory,Func<string> phase)
+    public RenderCosts(ICoreClientAPI api,string directory,Func<string> phase,Func<double> elapsed)
     {
-        this.api=api; this.directory=directory; this.phase=phase;
+        this.api=api; this.directory=directory; this.phase=phase; this.elapsed=elapsed;
         Hook(EnumRenderStage.Before,-.2,()=>{ frame++; Poll(); });
         Hook(EnumRenderStage.Opaque,.379,()=>Begin("opaque"));
         Hook(EnumRenderStage.Opaque,.381,()=>End("opaque"));
@@ -75,10 +76,13 @@ internal sealed class RenderCosts : IDisposable
         double ms=Stopwatch.GetElapsedTime(__state).TotalMilliseconds;
         if(ms<=2 || current is not {} p) return;
         string method=__originalMethod.DeclaringType!.Name+"."+__originalMethod.Name;
-        p.slowWork.Add((p.phase(),method,ms,Environment.CurrentManagedThreadId));
+        double end=p.elapsed();
+        int thread=Environment.CurrentManagedThreadId;
+        p.slowWork.Add((p.phase(),method,ms,thread,p.frame,end));
         if(method=="HorizonClient.Capture" && p.captureAccess?.GetValue(__instance) is {} access &&
             p.captureStage?.GetValue(access) is string stage && stage.Length>0 && p.captureStageMs?.GetValue(access) is double stageMs)
-            p.slowWork.Add((p.phase(),method+"/"+stage,stageMs,Environment.CurrentManagedThreadId));
+            // The stage summary belongs to this enclosing capture's frame/end.
+            p.slowWork.Add((p.phase(),method+"/"+stage,stageMs,thread,p.frame,end));
     }
     private static void ReserveFinished(object __instance,int __0,object? __result)
     {
@@ -149,8 +153,8 @@ internal sealed class RenderCosts : IDisposable
         csv.WriteLine("phase,pass,cpu_submit_ms,gpu_interval_ms,frame");
         foreach(var r in rows) csv.WriteLine(FormattableString.Invariant($"{r.Phase},{r.Pass},{r.Cpu:F4},{r.Gpu:F4},{r.Frame}"));
         using var work=File.CreateText(Path.Combine(directory,"slow-render-work.csv"));
-        work.WriteLine("phase,method,ms,thread");
-        foreach(var r in slowWork) work.WriteLine(FormattableString.Invariant($"{r.Phase},{r.Method},{r.Ms:F4},{r.Thread}"));
+        work.WriteLine("phase,method,ms,thread,frame,end_s");
+        foreach(var r in slowWork) work.WriteLine(FormattableString.Invariant($"{r.Phase},{r.Method},{r.Ms:F4},{r.Thread},{r.Frame},{r.End:F5}"));
         File.WriteAllText(Path.Combine(directory,"gpu-reservations.txt"),FormattableString.Invariant($"calls={reserveCalls} failed={reserveFailed} reserved_peak_bytes={reservedPeak} budget_bytes={budgetSeen} largest_request_records={largestReservation}\n"));
         using var reservations=File.CreateText(Path.Combine(directory,"gpu-reservation-failures.csv"));
         reservations.WriteLine("phase,frame,requested_records,reserved_bytes,budget_bytes");

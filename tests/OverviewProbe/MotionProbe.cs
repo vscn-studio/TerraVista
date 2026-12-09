@@ -27,6 +27,8 @@ public sealed class MotionProbe : ModSystem
     private int jumps,takeoffs,turns;
     private DryWalkPath path=null!;
     private double nextPathCheck,holdUntil,nextFlightMode;
+    private double flightStableAt=-1;
+    private bool flightTargetsPrepared;
     private bool canWalk;
     private int shorelineTurns,startMoves,wetFrames;
     private double lowestY=double.PositiveInfinity,highestY=double.NegativeInfinity;
@@ -59,6 +61,9 @@ public sealed class MotionProbe : ModSystem
     private string? finalReport;
     private RenderCosts? renderCosts;
     private TemporalFrames? temporalFrames;
+    private bool temporalAudit;
+    private float temporalHeading;
+    private double temporalHoldAt;
     private IEnumerator<bool>? materialAudit;
     private bool auditStarted,auditDone;
     private bool zoomImageSaved,wideImageSaved;
@@ -74,6 +79,8 @@ public sealed class MotionProbe : ModSystem
     private double flightProgressAt,flightBlockedSeconds;
     private int unloadedFlightSamples;
     private readonly TaauChecks taauChecks=new();
+    private LightingChecks? lightingChecks;
+    private bool lightingDone;
     private const BindingFlags Members=BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic;
     private static object? Field(object? o,string name)=>o?.GetType().GetField(name,Members)?.GetValue(o);
 
@@ -81,11 +88,12 @@ public sealed class MotionProbe : ModSystem
     {
         if (Environment.GetEnvironmentVariable("TERRAVISTA_MOTION_OUTPUT") is not {Length:>0} directory) return;
         output=directory; api=client; game=(ClientMain)api.World;
-        renderCosts=new(api,output,()=>phase);
+        renderCosts=new(api,output,()=>phase,()=>clock.Elapsed.TotalSeconds);
         using var process=Process.GetCurrentProcess();
         launchToProbe=(DateTime.UtcNow-process.StartTime.ToUniversalTime()).TotalSeconds;
         clock.Start();
         flight=Environment.GetEnvironmentVariable("TERRAVISTA_MOTION_ROUTE")=="Flight";
+        temporalAudit=flight && Environment.GetEnvironmentVariable("TERRAVISTA_TEMPORAL_AUDIT")=="1";
         streamingFlight=flight && Environment.GetEnvironmentVariable("TERRAVISTA_STREAMING_FLIGHT")=="1";
         retreatFlight=streamingFlight && Environment.GetEnvironmentVariable("TERRAVISTA_RETREAT_FLIGHT")=="1";
         if(retreatFlight) retreatChecks=new(api,()=>clock.Elapsed.TotalSeconds);
@@ -97,6 +105,9 @@ public sealed class MotionProbe : ModSystem
         if (pos?.Length==3) flightStart=new(int.Parse(pos[0]),int.Parse(pos[1]),int.Parse(pos[2]));
         Register(EnumRenderStage.Before,-0.1,"movement",Update);
         Register(EnumRenderStage.Opaque,0.39,"terrain",Observe);
+        if(Environment.GetEnvironmentVariable("TERRAVISTA_LIGHTING_AUDIT")=="1")
+            api.Event.RegisterRenderer(new DummyRenderer { RenderOrder=-.11,RenderRange=100000,
+                action=_=>lightingChecks?.Hold(api) },EnumRenderStage.Before,"terravista-lighting-camera");
         api.Event.RegisterRenderer(new DummyRenderer { RenderOrder=2.02,RenderRange=100000,action=_=>
         {
             bool captureTransitions=Environment.GetEnvironmentVariable("TERRAVISTA_CAPTURE_TRANSITIONS")=="1";
@@ -133,6 +144,23 @@ public sealed class MotionProbe : ModSystem
                     File.WriteAllText(Path.Combine(output,"material-audit-error.txt"),e.ToString());
                 }
                 if(!auditDone) return;
+            }
+            if(!lightingDone && Environment.GetEnvironmentVariable("TERRAVISTA_LIGHTING_AUDIT")=="1")
+            {
+                lightingChecks??=new LightingChecks();
+                try
+                {
+                    if(!lightingChecks.Step(api,output)) return;
+                }
+                catch(Exception e)
+                {
+                    try { lightingChecks.Restore(api); }
+                    catch(Exception restore) { e=new AggregateException(e,restore); }
+                    File.WriteAllText(Path.Combine(output,"lighting-audit-error.txt"),e.ToString());
+                    report="FAIL lighting audit "+e+"; route: "+report;
+                }
+                lightingDone=true;
+                lightingChecks=null;
             }
             finalReport=null;
             try
@@ -205,6 +233,7 @@ public sealed class MotionProbe : ModSystem
                 if(double.TryParse(Environment.GetEnvironmentVariable("TERRAVISTA_FLIGHT_HEADING"),
                     System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out double heading))
                     yaw=(float)(heading*Math.PI/180);
+                temporalHeading=yaw;
                 Teleport();
             }
         }
@@ -213,11 +242,17 @@ public sealed class MotionProbe : ModSystem
         var pos=player.Pos;
         if (!started && flight)
         {
+            if(streamingFlight)
+            {
+                SetForward(false);
+                SetKey(GlKeys.S,false,ref backward);
+            }
             cacheHits=readCache();
             if (now-readyAt>100) { Finish(false,$"Flight setup timed out at {pos}, cache_reads={cacheHits}"); return; }
             if (api.World.Player.WorldData.CurrentGameMode!=(streamingFlight ? EnumGameMode.Creative : EnumGameMode.Spectator) ||
                 pos.SquareDistanceTo(flightStart!)>36 || cacheHits==0)
             {
+                flightStableAt=-1;
                 if (now>=nextCheck) { Teleport(); nextCheck=now+5; }
                 return;
             }
@@ -232,6 +267,7 @@ public sealed class MotionProbe : ModSystem
             }
             if (data.FreeMovePlaneLock!=EnumFreeMovAxisLock.Y || player.Controls.FlyPlaneLock!=EnumFreeMovAxisLock.Y)
             {
+                flightStableAt=-1;
                 if (now>=nextFlightMode)
                 {
                     api.ChatCommands.ExecuteUnparsed(".lockfly 2",new TextCommandCallingArgs {
@@ -239,6 +275,25 @@ public sealed class MotionProbe : ModSystem
                     nextFlightMode=now+2;
                 }
                 return;
+            }
+            if(streamingFlight)
+            {
+                // Initial teleport and mode packets may arrive in different
+                // frames. Start the measured route only after the real player
+                // physics stays at the destination with flying controls ready.
+                // Do not pin Y during flight: loading walls must remain visible.
+                bool atStart=pos.SquareDistanceTo(flightStart!)<=.75*.75;
+                bool settled=atStart && pos.Motion.LengthSq()<.0001 &&
+                    player.Controls.IsFlying && !player.Controls.NoClip &&
+                    Math.Abs(player.Controls.MovespeedMultiplier-data.MoveSpeedMultiplier)<.001;
+                if(!settled)
+                {
+                    flightStableAt=-1;
+                    if(!atStart && now>=nextCheck) { Teleport(); nextCheck=now+5; }
+                    return;
+                }
+                if(flightStableAt<0) flightStableAt=now;
+                if(now-flightStableAt<1) return;
             }
         }
         if (!started)
@@ -257,8 +312,7 @@ public sealed class MotionProbe : ModSystem
                 }
                 return;
             }
-            start=lastProgress=flightProgressAt=now; x=checkedX=pos.X; z=checkedZ=pos.Z; nextTurn=now+2; started=true;
-            if (flight)
+            if (flight && !flightTargetsPrepared)
             {
                 var file=Directory.GetFiles(Path.Combine(GamePaths.DataPath,".TerraVista"),"surface-v1.sqlite",SearchOption.AllDirectories).Single();
                 using var db=new SqliteConnection(new SqliteConnectionStringBuilder {DataSource=file,Mode=SqliteOpenMode.ReadOnly}.ToString());
@@ -275,10 +329,16 @@ public sealed class MotionProbe : ModSystem
                 q.Parameters.AddWithValue("$x",(int)flightStart!.X>>5); q.Parameters.AddWithValue("$z",(int)flightStart.Z>>5);
                 using var rows=q.ExecuteReader();
                 while (rows.Read()) cachedColumns.Add((rows.GetInt32(0),rows.GetInt32(1)));
+                File.WriteAllText(Path.Combine(output,"flight-movement-settings.txt"),
+                    $"world_speed_multiplier={api.World.Player.WorldData.MoveSpeedMultiplier} control_speed_multiplier={player.Controls.MovespeedMultiplier} free_move={api.World.Player.WorldData.FreeMove} no_clip={api.World.Player.WorldData.NoClip} plane_lock={api.World.Player.WorldData.FreeMovePlaneLock} runtime={Environment.Version}\n");
+                flightTargetsPrepared=true;
+                // Target discovery is probe setup, not gameplay. Yield a frame
+                // so its SQL/I/O time remains in joining and cannot become an
+                // artificial first movement frame or loading-wall stall.
+                return;
             }
+            start=lastProgress=flightProgressAt=now; x=checkedX=pos.X; z=checkedZ=pos.Z; nextTurn=now+2; started=true;
             initialCacheHits=cacheHits;
-            if(flight) File.WriteAllText(Path.Combine(output,"flight-movement-settings.txt"),
-                $"world_speed_multiplier={api.World.Player.WorldData.MoveSpeedMultiplier} control_speed_multiplier={player.Controls.MovespeedMultiplier} free_move={api.World.Player.WorldData.FreeMove} no_clip={api.World.Player.WorldData.NoClip} plane_lock={api.World.Player.WorldData.FreeMovePlaneLock} runtime={Environment.Version}\n");
             if (!flight && api.World.Player.WorldData.CurrentGameMode!=EnumGameMode.Survival)
                 throw new InvalidDataException("The fresh walk world must use survival movement.");
         }
@@ -315,7 +375,18 @@ public sealed class MotionProbe : ModSystem
         if (nextPhase!=phase)
         {
             phase=nextPhase;
-            if (phase=="zoom-hold") { pickTargets=true; stoppedAt=now; }
+            if (phase=="zoom-hold")
+            {
+                pickTargets=true; stoppedAt=now;
+                if(temporalAudit)
+                {
+                    temporalHoldAt=now;
+                    SetForward(false); SetKey(GlKeys.S,false,ref backward);
+                    Teleport();
+                    File.WriteAllText(Path.Combine(output,"temporal-anchor.txt"),FormattableString.Invariant(
+                        $"feet={flightStart!.X:F3},{flightStart.Y:F3},{flightStart.Z:F3} heading={temporalHeading:F9} look_down=1.200000000\n"));
+                }
+            }
             if (phase=="fly-wide") { widenedAt=now; api.Settings.Int["fieldOfView"]=95; }
             if(retreatFlight) api.Settings.Int["fieldOfView"]=phase=="retreat-zoom" ? 25 : phase=="retreat-wide" ? 95 : 70;
         }
@@ -354,6 +425,17 @@ public sealed class MotionProbe : ModSystem
         }
         api.Input.MousePitch=player.Pos.Pitch=MathF.PI+(flight ? flightLookDown : .015f);
         api.Input.MouseYaw=player.Pos.Yaw=yaw;
+        if(temporalAudit && phase=="zoom-hold")
+        {
+            // The preceding moving phase can cover a different distance in A/B
+            // runs. Pin the audit to its explicit starting point and discard
+            // velocity so loading walls or frame rate cannot move the camera.
+            player.Pos.X=flightStart!.X;
+            player.Pos.Y=flightStart.Y;
+            player.Pos.Z=flightStart.Z;
+            player.Pos.Motion.Set(0,0,0);
+            api.Input.MouseYaw=player.Pos.Yaw=yaw=temporalHeading;
+        }
         bool retreating=retreatFlight && phase.StartsWith("retreat-",StringComparison.Ordinal);
         SetForward(flight ? phase!="zoom-hold" && !retreating : canWalk && now>=holdUntil);
         SetKey(GlKeys.S,retreating,ref backward);
@@ -506,7 +588,8 @@ public sealed class MotionProbe : ModSystem
         }
         if (phase=="zoom-hold")
         {
-            if(Environment.GetEnvironmentVariable("TERRAVISTA_TEMPORAL_AUDIT")=="1")
+            if(temporalAudit && now-temporalHoldAt>=1 && zoomAt>=temporalHoldAt &&
+                api.Settings.Int["fieldOfView"]==25)
             {
                 if(temporalFrames==null)
                     File.WriteAllText(Path.Combine(output,"temporal-camera.txt"),
@@ -514,7 +597,23 @@ public sealed class MotionProbe : ModSystem
                 temporalFrames??=new(output);
                 var depth=Field(renderer,"depth")!;
                 int texture=(int)depth.GetType().GetProperty("Texture")!.GetValue(depth)!;
-                temporalFrames.Capture(frame,fb.FboId,fb.Width,fb.Height,texture,cam.X,cam.Y,cam.Z,entity.Pos.Pitch,entity.Pos.Yaw);
+                var taa=Field(renderer,"taau");
+                int resolved=0,color=0,normal=0,position=0,taaWidth=0,taaHeight=0;
+                float jitterX=0,jitterY=0;
+                if(taa!=null)
+                {
+                    var history=(int[])Field(taa,"history")!;
+                    var colors=(int[])Field(taa,"colors")!;
+                    int index=(int)Field(taa,"index")!;
+                    resolved=history[1-index]; color=colors[0]; normal=colors[2]; position=colors[3];
+                    taaWidth=(int)taa.GetType().GetProperty("Width")!.GetValue(taa)!;
+                    taaHeight=(int)taa.GetType().GetProperty("Height")!.GetValue(taa)!;
+                    jitterX=(float)taa.GetType().GetProperty("JitterX")!.GetValue(taa)!;
+                    jitterY=(float)taa.GetType().GetProperty("JitterY")!.GetValue(taa)!;
+                }
+                temporalFrames.Capture(frame,fb.FboId,fb.Width,fb.Height,texture,resolved,color,normal,position,
+                    taaWidth,taaHeight,jitterX,jitterY,cam.X,cam.Y,cam.Z,entity.Pos.Pitch,entity.Pos.Yaw,
+                    api.Settings.Int["fieldOfView"],proj[5],phase);
             }
             foreach(var p in initiallyFinest)
             {

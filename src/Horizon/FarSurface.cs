@@ -230,36 +230,55 @@ internal sealed class FarSurface
     {
         this.cells=cells; this.runs=runs; Floor=floor; this.patches=patches;
         patchBytes=PatchBytes(patches);
-        using var buffer=new MemoryStream();
-        using (var writer=new BinaryWriter(buffer,System.Text.Encoding.UTF8,true))
-        {
-            writer.Write((byte)Version); writer.Write((byte)cells.Length); writer.Write(floor);
-            foreach (var cell in cells) WriteCell(cell);
-            primaryBytes=(int)buffer.Position;
-            ushort mask=0;
-            for (int i=0;patches!=null && i<16;i++) if (patches[i]!=null) mask|=(ushort)(1<<i);
-            writer.Write(mask);
-            if (patches!=null)
-                foreach (var patch in patches)
+        int length=8;
+        foreach (var cell in cells) length=checked(length+13+cell.Count*8);
+        primaryBytes=length-2;
+        ushort mask=0;
+        if (patches!=null)
+            for (int i=0;i<patches.Length;i++)
+                if (patches[i] is {} patch)
                 {
-                    if (patch==null) continue;
-                    writer.Write(patch.Floor);
-                    writer.Write((byte)patch.Palette.Length);
-                    foreach (var cell in patch.Palette) WriteCell(cell);
-                    writer.Write(patch.Indices);
+                    mask|=(ushort)(1<<i);
+                    length=checked(length+5+patch.Indices.Length);
+                    foreach (var cell in patch.Palette) length=checked(length+13+cell.Count*8);
                 }
-            void WriteCell(Cell cell)
+        // Encode directly into the retained v4 blob. A growing MemoryStream
+        // otherwise allocates and copies the same run payload several times.
+        Data=new byte[length];
+        Data[0]=Version; Data[1]=(byte)cells.Length;
+        BinaryPrimitives.WriteInt32LittleEndian(Data.AsSpan(2),floor);
+        int offset=6;
+        foreach (var cell in cells) WriteCell(cell);
+        BinaryPrimitives.WriteUInt16LittleEndian(Data.AsSpan(offset),mask); offset+=2;
+        if (patches!=null)
+            foreach (var patch in patches)
             {
-                var p=cell.Ground;
-                writer.Write((ushort)p.Height); writer.Write(p.Rgb); writer.Write(p.Material);
-                writer.Write((byte)(cell.X+Unit*cell.Z)); writer.Write((ushort)cell.Count);
-                foreach (var run in Runs(cell))
-                {
-                    writer.Write((ushort)run.Bottom); writer.Write((ushort)run.Top); writer.Write(run.Material);
-                }
+                if (patch==null) continue;
+                BinaryPrimitives.WriteInt32LittleEndian(Data.AsSpan(offset),patch.Floor); offset+=4;
+                Data[offset++]=(byte)patch.Palette.Length;
+                foreach (var cell in patch.Palette) WriteCell(cell);
+                patch.Indices.CopyTo(Data,offset); offset+=patch.Indices.Length;
+            }
+
+        void WriteCell(Cell cell)
+        {
+            var p=cell.Ground;
+            var target=Data.AsSpan(offset,13);
+            BinaryPrimitives.WriteUInt16LittleEndian(target,(ushort)p.Height);
+            BinaryPrimitives.WriteInt32LittleEndian(target[2..],p.Rgb);
+            BinaryPrimitives.WriteInt32LittleEndian(target[6..],p.Material);
+            target[10]=(byte)(cell.X+Unit*cell.Z);
+            BinaryPrimitives.WriteUInt16LittleEndian(target[11..],(ushort)cell.Count);
+            offset+=13;
+            foreach (var run in Runs(cell))
+            {
+                var encoded=Data.AsSpan(offset,8);
+                BinaryPrimitives.WriteUInt16LittleEndian(encoded,(ushort)run.Bottom);
+                BinaryPrimitives.WriteUInt16LittleEndian(encoded[2..],(ushort)run.Top);
+                BinaryPrimitives.WriteInt32LittleEndian(encoded[4..],run.Material);
+                offset+=8;
             }
         }
-        Data=buffer.ToArray();
     }
 
     public FarSurface(byte[] data)
@@ -453,11 +472,11 @@ internal sealed class FarSurface
             else KnownRuns(column,x+sx,z+sz,runs);
             cells[index]=new(ground,sx,sz,first,runs.Count-first);
         }
-        var data=runs.ToArray();
+        var data=CollectionsMarshal.AsSpan(runs);
         bool uniform=true;
         for (int i=1;i<cells.Length && uniform;i++)
             uniform=(cells[i] with {First=0})==cells[0] &&
-                data.AsSpan(cells[i].First,cells[i].Count).SequenceEqual(data.AsSpan(0,cells[0].Count));
+                data.Slice(cells[i].First,cells[i].Count).SequenceEqual(data[..cells[0].Count]);
         if (uniform)
         {
             cells=[cells[0]];

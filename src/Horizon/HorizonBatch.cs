@@ -26,7 +26,12 @@ internal sealed class HorizonBatch : IDisposable
     public long ReservedBytes=>pages.Sum(p=>(long)p.Capacity*GeometryTexel.Bytes);
     private readonly int pageLimit=GL.GetInteger(GetPName.MaxTextureBufferSize);
     private readonly List<Page> pages = [];
-    private readonly List<(Page Page, int First, int Count,bool Transparent,bool Model)> ranges = [];
+    private readonly HorizonSelection selection = new();
+    private readonly List<HorizonSelection.PageInput> selectionPages = [];
+    private readonly List<Item> selectionInput = [];
+    private Item[] selectionSnapshot = [];
+    private int selectionSnapshotCount;
+    private bool selectionGpuDirty;
     private readonly int program, metadata, commands, quadIndices;
     private readonly int depthProgram,occlusionProgram,depthTiles,viewport,nativeProjection,horizonOcclusion;
     private readonly int sourceSize,sourceOffset,targetOffset;
@@ -36,6 +41,10 @@ internal sealed class HorizonBatch : IDisposable
     private HorizonTile[] tiles = [];
     private uint[] diagnostics = [];
     private int count;
+    public long SelectionCalls { get; private set; }
+    public long SelectionUploads { get; private set; }
+    public long SelectionUploadBytes { get; private set; }
+    public long SelectionUnchanged { get; private set; }
     private readonly float[] lastMatrix=new float[16];
     private (double X,double Y,double Z,float Distance,int Native) lastCull;
     private bool cullValid;
@@ -46,7 +55,7 @@ internal sealed class HorizonBatch : IDisposable
         private readonly int vbo;
         public readonly int Vao, Texture, Capacity;
         private readonly List<(int Start,int Count)> free=[];
-        public readonly List<Item> Selection=[];
+        public readonly List<HorizonSelection.Entry> Selection=[];
         public int Used { get; private set; }
         public Page(int capacity,int quadIndices,int metadata)
         {
@@ -264,34 +273,43 @@ internal sealed class HorizonBatch : IDisposable
 
     public void SetSelection(IEnumerable<Item> selected)
     {
-        count = 0; ranges.Clear(); cullValid=false;
-        int oldArray = GL.GetInteger(GetPName.ArrayBufferBinding);
+        SelectionCalls++;
+        selectionInput.Clear();
+        foreach(var item in selected) selectionInput.Add(item);
+        if(!selectionGpuDirty && MatchesSelectionInput())
+        {
+            SelectionUnchanged++;
+            return;
+        }
         int oldCapacity = bounds.Length;
         foreach (var page in pages) page.Selection.Clear();
-        foreach (var item in selected) item.Slot.Page.Selection.Add(item);
+        foreach (var item in selectionInput)
+            item.Slot.Page.Selection.Add(new(item.Tile,item.Slot,item.Slot.Clusters));
+        selectionPages.Clear();
         foreach (var page in pages)
+            selectionPages.Add(new(page,page.Selection));
+        bool rebuilt=selection.Rebuild(selectionPages);
+        if(rebuilt)
         {
-            for (int pass=0;pass<4;pass++)
-            {
-                int first=count;
-                foreach (var item in page.Selection)
-                {
-                    foreach (var cluster in item.Slot.Clusters)
-                    {
-                        if ((cluster.Direction>=8)!=(pass>=2) || (cluster.Direction is 7 or 9)!=((pass&1)!=0)) continue;
-                        if (count==bounds.Length)
-                        {
-                            int capacity=Math.Max(64,count*2);
-                            Array.Resize(ref bounds,capacity); Array.Resize(ref tiles,capacity);
-                        }
-                        bounds[count]=cluster; tiles[count++]=item.Tile;
-                    }
-                }
-                if (count==first) continue;
-                ranges.Add((page,first,count-first,pass>=2,(pass&1)!=0));
-            }
+            cullValid=false;
+            selectionGpuDirty=true;
         }
-        if (count == 0) return;
+        if (!rebuilt && !selectionGpuDirty)
+        {
+            SelectionUnchanged++;
+            SaveSelectionInput();
+            return;
+        }
+        bounds=selection.Bounds;
+        tiles=selection.Tiles;
+        count=selection.Count;
+        if (count == 0)
+        {
+            selectionGpuDirty=false;
+            SaveSelectionInput();
+            return;
+        }
+        int oldArray = GL.GetInteger(GetPName.ArrayBufferBinding);
         if (oldCapacity != bounds.Length)
         {
             GL.BindBuffer(BufferTarget.ArrayBuffer, commands);
@@ -303,6 +321,28 @@ internal sealed class HorizonBatch : IDisposable
         GL.BufferData(BufferTarget.ArrayBuffer, bounds.Length * BoundsBytes, IntPtr.Zero, BufferUsageHint.StreamDraw);
         GL.BufferSubData(BufferTarget.ArrayBuffer, IntPtr.Zero, count * BoundsBytes, bounds);
         GL.BindBuffer(BufferTarget.ArrayBuffer, oldArray);
+        SelectionUploads++;
+        SelectionUploadBytes+=count*(long)BoundsBytes;
+        selectionGpuDirty=false;
+        SaveSelectionInput();
+    }
+
+    private bool MatchesSelectionInput()
+    {
+        if(selectionInput.Count!=selectionSnapshotCount) return false;
+        for(int i=0;i<selectionSnapshotCount;i++)
+        {
+            var current=selectionInput[i];
+            var previous=selectionSnapshot[i];
+            if(current.Tile!=previous.Tile || !ReferenceEquals(current.Slot,previous.Slot) ||
+                !ReferenceEquals(current.Slot.Clusters,previous.Slot.Clusters)) return false;
+        }
+        return true;
+    }
+
+    private void SaveSelectionInput()
+    {
+        HorizonSelectionSnapshot.Save(selectionInput,ref selectionSnapshot,ref selectionSnapshotCount);
     }
 
     private readonly record struct Binding(int Id, long Start, long Size)
@@ -401,12 +441,13 @@ internal sealed class HorizonBatch : IDisposable
             GL.UseProgram(terrainProgram);
             GL.Uniform2(blockLocation, x, z);
             GL.BindBuffer(BufferTarget.DrawIndirectBuffer, commands);
-            foreach (var range in ranges)
+            foreach (var range in selection.Ranges)
             {
                 if (range.Transparent!=transparent) continue;
                 if(modelGroup>=0 && range.Model!=(modelGroup==1)) continue;
-                GL.BindTexture(TextureTarget.TextureBuffer,range.Page.Texture);
-                GL.BindVertexArray(range.Page.Vao);
+                var page=(Page)range.Page;
+                GL.BindTexture(TextureTarget.TextureBuffer,page.Texture);
+                GL.BindVertexArray(page.Vao);
                 GL.MultiDrawElementsIndirect(PrimitiveType.Triangles, DrawElementsType.UnsignedInt,
                     (IntPtr)(range.First * DrawBytes), range.Count, 0);
                 Submissions++;

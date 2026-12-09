@@ -55,6 +55,119 @@ internal sealed class VoxelVolume(int firstSection, VoxelVolume.Section[] sectio
             }
             finally { ArrayPool<ushort>.Shared.Return(indices); }
         }
+
+        // A client capture advances under the world's lookup lease. Keep each
+        // private-snapshot packing step small so that lease and the frame budget
+        // can be released between steps, including palette and word generation.
+        internal sealed class Packing : IDisposable
+        {
+            internal const int BatchSize=1024;
+            private enum Phase { Uniform, Palette, Allocate, Words }
+            private ReadOnlyMemory<int> source;
+            private readonly ArrayPool<ushort> pool;
+            private readonly int first;
+            private Dictionary<int,int>? palette;
+            private ushort[]? indices;
+            private int[]? keys;
+            private ulong[]? words;
+            private int cursor,previous,index,bits,perWord,word,paletteCount;
+            private Phase phase;
+            private bool disposed;
+            public Section? Result { get; private set; }
+
+            internal Packing(ReadOnlyMemory<int> source,ArrayPool<ushort>? pool=null)
+            {
+                ArgumentOutOfRangeException.ThrowIfZero(source.Length);
+                this.source=source;
+                this.pool=pool??ArrayPool<ushort>.Shared;
+                first=previous=source.Span[0];
+            }
+
+            // True means a complete immutable section is available. No partial
+            // palette or geometry is published to the capture/cache pipeline.
+            public bool Step()
+            {
+                ObjectDisposedException.ThrowIf(disposed,this);
+                if(Result!=null) return true;
+                var ids=source.Span;
+                if(phase==Phase.Uniform)
+                {
+                    int end=Math.Min(ids.Length,cursor+BatchSize);
+                    if(ids[cursor..end].IndexOfAnyExcept(first)>=0)
+                    {
+                        palette=new() { [first]=0 };
+                        indices=pool.Rent(ids.Length);
+                        cursor=0;
+                        phase=Phase.Palette;
+                        return false;
+                    }
+                    cursor=end;
+                    if(cursor==ids.Length) { Result=new([first],[],0); source=default; return true; }
+                    return false;
+                }
+                if(phase==Phase.Palette)
+                {
+                    int end=Math.Min(ids.Length,cursor+BatchSize);
+                    for(;cursor<end;cursor++)
+                    {
+                        int id=ids[cursor];
+                        if(id!=previous)
+                        {
+                            previous=id;
+                            if(!palette!.TryGetValue(id,out index)) palette.Add(id,index=palette.Count);
+                        }
+                        indices![cursor]=(ushort)index;
+                    }
+                    if(cursor==ids.Length)
+                    {
+                        paletteCount=palette!.Count;
+                        palette=null;
+                        phase=Phase.Allocate;
+                    }
+                    return false;
+                }
+                if(phase==Phase.Allocate)
+                {
+                    keys=new int[paletteCount];
+                    bits=BitOperations.Log2(BitOperations.RoundUpToPowerOf2((uint)paletteCount));
+                    perWord=64/bits;
+                    words=new ulong[(ids.Length+perWord-1)/perWord];
+                    cursor=0;
+                    phase=Phase.Words;
+                    return false;
+                }
+                int lastWord=Math.Min(words!.Length,word+Math.Max(1,BatchSize/perWord));
+                for(;word<lastWord;word++)
+                {
+                    int end=Math.Min(ids.Length,cursor+perWord);
+                    ulong packed=0;
+                    for(int shift=0;cursor<end;cursor++,shift+=bits)
+                    {
+                        int value=indices![cursor];
+                        keys![value]=ids[cursor];
+                        packed|=(ulong)value<<shift;
+                    }
+                    words[word]=packed;
+                }
+                if(word<words.Length) return false;
+                Result=new(keys!,words,bits);
+                Release();
+                return true;
+            }
+
+            private void Release()
+            {
+                if(indices!=null) { pool.Return(indices); indices=null; }
+                source=default; palette=null; keys=null; words=null;
+            }
+
+            public void Dispose()
+            {
+                if(disposed) return;
+                disposed=true;
+                Release();
+            }
+        }
     }
 
     public readonly Section[] Sections = sections;

@@ -171,12 +171,17 @@ internal sealed class NativeCaptureAccess(Action<string>? warn=null,object? worl
         private int[]? ids;
         private IWorldChunk? copying;
         private int copied;
+        private VoxelVolume.Section.Packing? packing;
         public bool TryBlock(IWorldChunk chunk,int index,out int id)
         {
             id=0;
             if(saved.TryGetValue(chunk,out var section)) { id=section.Get(index); return true; }
             ids??=ArrayPool<int>.Shared.Rent(32768);
-            if(!ReferenceEquals(copying,chunk)) { copying=chunk; copied=0; }
+            if(!ReferenceEquals(copying,chunk))
+            {
+                packing?.Dispose(); packing=null;
+                copying=chunk; copied=0;
+            }
             if(copied<32768)
             {
                 if(!access.TryAcquire(chunk,out var read)) return false;
@@ -190,12 +195,20 @@ internal sealed class NativeCaptureAccess(Action<string>? warn=null,object? worl
                 return false;
             }
             access.Stage("pack-extra-section");
-            section=VoxelVolume.Section.Pack(ids.AsSpan(0,32768));
+            packing??=new(ids.AsMemory(0,32768));
+            if(!packing.Step()) return false;
+            section=packing.Result!;
+            packing.Dispose(); packing=null;
             saved[chunk]=section; copying=null; copied=0;
             id=section.Get(index);
             return true;
         }
-        public void Dispose() { if(ids!=null) { ArrayPool<int>.Shared.Return(ids); ids=null; } }
+        public void Dispose()
+        {
+            packing?.Dispose(); packing=null;
+            if(ids!=null) { ArrayPool<int>.Shared.Return(ids); ids=null; }
+            copying=null; copied=0;
+        }
     }
 
     public void Dispose()

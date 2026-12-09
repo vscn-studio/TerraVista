@@ -232,7 +232,14 @@ internal static class SurfaceCapture
                     // make native chunk updates wait on palette construction.
                     if (tall && mapHeight-cy*32<32) Array.Clear(ids,(mapHeight-cy*32)*1024,((cy+1)*32-mapHeight)*1024);
                     access?.Stage("pack-section");
-                    var section=VoxelVolume.Section.Pack(ids.AsSpan(0,32768));
+                    VoxelVolume.Section section;
+                    if(sliced)
+                    {
+                        using var packing=new VoxelVolume.Section.Packing(ids.AsMemory(0,32768));
+                        while(!packing.Step()) { yield return null; access?.Stage("pack-section"); }
+                        section=packing.Result!;
+                    }
+                    else section=VoxelVolume.Section.Pack(ids.AsSpan(0,32768));
                     if(sliced) yield return null;
                     if (!tall && section.Palette.Any(id=>(uint)id<blocks.Count &&
                         blocks[id].BlockMaterial is EnumBlockMaterial.Leaves or EnumBlockMaterial.Plant) &&

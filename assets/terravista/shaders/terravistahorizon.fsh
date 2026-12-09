@@ -533,6 +533,9 @@ void main() {
         OITreveal=vec4(eyeDepth);
         return;
     }
+    // The low-resolution TAAU colour pass must preserve cutout holes too;
+    // otherwise a leaf can write opaque colour where exact full-res depth is sky.
+    if (depthPass==2 && taauLow!=0 && !model && (modelFlags&(1<<16))!=0 && cutoutHole(uv,dx,dy)) discard;
     float distanceToEye=length(eyePos);
     float depth = min(distanceToEye, 250.0);
     float opticalDepth = depth * (fogDensity + max(0.0, -fogLayer.x * fogLayer.y / 60.0));
@@ -569,7 +572,9 @@ void main() {
         surface=texturedModel ? mapped.rgb*albedo : albedo;
         opacity=mapped.a;
     } else surface=surfaceColor(faceNormal,uv,dx,dy,nativeFog,shadow,isWater,opacity);
-    float sunlight=texturedModel ? 1.0 : outdoorLight;
+    // Model vertex red stores skylight normalized against the brightest curve
+    // value, so current day/night brightness is applied just like terrain.
+    float sunlight=outdoorLight;
     vec3 normal=eyeNormal;
     float light=modelLight;
     vec3 lit=isWater ? surface : surface*ambientLight*(sunlight*lightContrast*min(light,shadow)*terrainLight.y);
@@ -599,7 +604,16 @@ void main() {
     } else {
         OITreveal=vec4(color,1.0);
         outReveal=vec4(0.0,0.0,0.0,1.0);
-        outGlow=vec4(normal, model && (modelFlags&(1<<22))!=0 ? 1.0 : 0.0);
+        float reactive=0.0;
+        if (taauLow!=0) {
+            int modelCut=(modelFlags>>12)&7;
+            reactive=model ? (((modelFlags&(1<<22))!=0 || modelCut>0 && modelCut<7) ? 1.0 : 0.0) :
+                ((modelFlags&(1<<16))!=0 ? 1.0 : 0.0);
+        }
+        float leaves=model && (modelFlags&(1<<22))!=0 ? 1.0 : 0.0;
+        // Private TAAU target carries both flags; the final resolve restores
+        // the native leaves marker so cutout reactivity cannot alter SSAO.
+        outGlow=vec4(normal,taauLow!=0 ? reactive+2.0*leaves : leaves);
         // TAAU reconstructs eye X/Y from the full-resolution depth. Its
         // private RG32F target stores only positive eye depth and fog.
         OITaccumulation0=taauLow!=0 ? vec4(eyeDepth,2.0*nativeFog,0,0) : vec4(eyePos,2.0*nativeFog);

@@ -22,6 +22,7 @@ param(
     [switch]$CaptureTransitions,
     [switch]$TaauCheck,
     [switch]$TemporalAudit,
+    [switch]$LightingAudit,
     [switch]$DisableTaau,
     [string]$ModPackage
 )
@@ -29,6 +30,7 @@ $ErrorActionPreference='Stop'
 if ($RetreatFlight) { $StreamingFlight=$true }
 if ($null -ne $FlightHeading -and $Route -ne 'Flight') { throw '-FlightHeading applies only to Flight.' }
 if ($null -ne $Seed -and $Route -ne 'Walk') { throw '-Seed applies only to a fresh Walk world.' }
+if ($LightingAudit -and $Route -eq 'Overview') { throw '-LightingAudit applies to Flight or Walk.' }
 if($StreamingFlight -and ($Route -ne 'Flight' -or !$FlightStart)) { throw 'StreamingFlight requires Flight and an explicit dry FlightStart.' }
 if (($Route -eq 'Walk' -and ($Save -or $CacheRoot)) -or ($Route -ne 'Walk' -and !$Save)) {
     throw 'Walk creates a new survival world. Flight and Overview require -Save.'
@@ -87,6 +89,7 @@ if ($Route -eq 'Overview') {
     if($RetreatFlight) { $variables.TERRAVISTA_RETREAT_FLIGHT='1' }
     if($null -ne $FlightHeading) { $variables.TERRAVISTA_FLIGHT_HEADING=$FlightHeading.ToString([Globalization.CultureInfo]::InvariantCulture) }
     if($TemporalAudit) { $variables.TERRAVISTA_TEMPORAL_AUDIT='1' }
+    if($LightingAudit) { $variables.TERRAVISTA_LIGHTING_AUDIT='1' }
     if ($FlightStart) { $variables.TERRAVISTA_FLIGHT_START=$FlightStart -join ',' }
     & "$PSScriptRoot/Invoke-Probe.ps1" -ProfilePath $directory -GameDir $game -RunnerPath $runner -World route `
         -RunDir $directory -Variables $variables -TimeoutMinutes $TimeoutMinutes

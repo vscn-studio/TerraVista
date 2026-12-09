@@ -30,8 +30,9 @@ internal sealed class VoxelModels
     private readonly BlockInfo[] blocks;
     internal byte[] VoxelPriorities { get; }
     private readonly byte[] sunLevels=Enumerable.Range(0,32).Select(i=>(byte)(255*i/31)).ToArray();
-    public int OpenSkyLevel { get; }=31;
-    public byte OpenSky => sunLevels[OpenSkyLevel];
+    private readonly byte[] normalizedSunlight=Enumerable.Range(0,256).Select(i=>(byte)i).ToArray();
+    public int OpenSkyLevel { get; private set; }=31;
+    public byte OpenSky { get; private set; }=255;
     private sealed record ShapeSet(Face[][] Variants,bool VaryY)
     {
         public Face[] At(int x,int y,int z) => Variants.Length==1 ? Variants[0] :
@@ -55,8 +56,10 @@ internal sealed class VoxelModels
         this.api = api;
         spriteIndex=new(api.BlockTextureAtlas);
         var curve=api.World.SunLightLevels;
-        OpenSkyLevel=Math.Clamp(api.World.SunBrightness,0,31);
         for (int i=0;i<Math.Min(curve.Length,32);i++) sunLevels[i]=(byte)Math.Clamp(curve[i]*255.999f,0,255);
+        OpenSky=sunLevels.Max();
+        OpenSkyLevel=Array.IndexOf(sunLevels,OpenSky);
+        for(int i=0;i<normalizedSunlight.Length;i++) normalizedSunlight[i]=(byte)NormalizeSkylight(i,OpenSky);
         var maps=((ClientMain)api.World).ColorMaps;
         int Map(string? name)=>name!=null && maps.TryGetValue(name,out var map) && map.LoadIntoBlockTextureAtlas ? map.RectIndex+1 : 0;
         blocks = new BlockInfo[api.World.Blocks.Count];
@@ -100,6 +103,8 @@ internal sealed class VoxelModels
             (oneSided?1<<18:0)|(bareSoil?1<<19:0)|(info.Transparent || info.Water ? TransparentFlag : 0);
     }
     public byte Sunlight(int level) => sunLevels[level];
+    internal static int NormalizeSkylight(int brightness,int maximum) =>
+        maximum<=0 ? 255 : Math.Clamp((brightness*255+maximum/2)/maximum,0,255);
     public static bool CoversFoliage(BlockInfo self,BlockInfo other,int side) =>
         self.Collapse==other.Collapse || (other.OpaqueFaces&(1<<Opposite[side]))!=0;
     public bool CullsFace(int adjacent,int id,int side,bool solid)
@@ -203,7 +208,8 @@ internal sealed class VoxelModels
                     }
                     p.X+=offsetX; p.Z+=offsetZ;
                 }
-                int color=missing ? fallback : CornerLight(light,face.LightSide,p,blockers)|(face.Tint<<8);
+                int normalized=normalizedSunlight[CornerLight(light,face.LightSide,p,blockers)];
+                int color=missing ? fallback : normalized|(face.Tint<<8);
                 int rgba=(color&0xffffff)|((v.Wind|shell)<<24);
                 if (footprint>1)
                 {

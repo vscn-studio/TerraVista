@@ -628,6 +628,7 @@ internal sealed class HorizonRenderer : IRenderer
         return $"native={Native}, horizon={Distance} blocks | drawn={drawn}, wholly beyond={beyond}, " +
             $"TAAU={(!taauEnabled ? "off" : taauFailed || !depth.ReversedDepth ? "fallback" : taau==null ? "pending" : $"{taau.Width}x{taau.Height}")}, " +
             $"farthest near edge={farthest} blocks, surface chunk={evidence}, texture cache={materials.Cache.Statistics}, sampled sprites={materials.SampledSprites}, palette={materials.PaletteKiB} KiB, " +
+            $"selection calls={batch?.SelectionCalls ?? 0}, uploads={batch?.SelectionUploads ?? 0}, unchanged={batch?.SelectionUnchanged ?? 0}, upload bytes={batch?.SelectionUploadBytes ?? 0} (cumulative since renderer creation), " +
             $"mode={(batch != null ? "GPU indirect" : "tile draws")}, submissions={submissions}, textured materials={materials.Count}, voxel tiles={drawList.Count(t=>uploaded[t].Volume)}, baked models={models.Count}, substituted faces={models.MissingFaces}, mixed LOD={drawList.Count(t=>uploaded[t].Volume && t.Step>1)}, native sections={nativeSections.Count}, climate patches={coverage.ClimateCount}, owned columns={ownership.OwnedColumns}, GPU terrain={ReservedBytes>>20} MiB, resident mesh={tileBytes>>20} MiB, cube quads={rectangles}, model quads={modelFaces}, decoded={stream.CacheBytes>>20} MiB, pending GPU={waitingForSpace.Count}, overview={previousView?.Overview}";
     }
 
