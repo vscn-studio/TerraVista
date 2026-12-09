@@ -75,7 +75,8 @@ internal sealed class HorizonRenderer : IRenderer
         stream.PackGpuMeshes=batch!=null;
         projectionPass = new DummyRenderer { RenderOrder = 0.98, RenderRange = RenderRange, action = _ => PrepareProjection() };
         api.Event.RegisterRenderer(projectionPass, EnumRenderStage.Before, "terravista-projection");
-        api.Logger.Notification("TerraVista horizon renderer: {0}.", batch != null ? "GPU culling and multi-draw indirect" : "OpenGL tile draws");
+        api.Logger.Notification("TerraVista horizon renderer: {0}, geometry budget {1} MiB.",
+            batch != null ? "GPU culling and multi-draw indirect" : "OpenGL tile draws",geometryBudget>>20);
         api.Event.RegisterRenderer(this, EnumRenderStage.Opaque, "terravista-horizon");
         api.Event.RegisterRenderer(this, EnumRenderStage.OIT, "terravista-transparent");
     }

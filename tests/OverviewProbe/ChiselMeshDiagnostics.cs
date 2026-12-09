@@ -27,6 +27,8 @@ internal static class ChiselMeshDiagnostics
         if(stones.Length==0 || soils.Length==0) throw new InvalidDataException("No stone/soil materials for the chisel fixture.");
         var models=FindModels(api);
         var readFaces=models.GetType().GetMethod("ReadFaces",Members)!;
+        var missingFacesProperty=models.GetType().GetProperty("MissingFaces",Members)!;
+        int missingFacesBefore=(int)missingFacesProperty.GetValue(models)!;
         uint Cuboid(int x0,int y0,int z0,int x1,int y1,int z1,int material)=>(uint)toUint.Invoke(null,[x0,y0,z0,x1,y1,z1,material])!;
         uint[] original=[Cuboid(0,0,0,16,16,16,0)];
         var fixture=new List<uint>
@@ -78,7 +80,7 @@ internal static class ChiselMeshDiagnostics
             InvalidUvCount=invalidUvs,
             ZeroUvComponentCount=zeroUvs,
             InvalidTextureIndexCount=invalidTextureIndices,
-            MissingFaceCount=(int)models.GetType().GetProperty("MissingFaces",Members)!.GetValue(models)!
+            MissingFaceCount=(int)missingFacesProperty.GetValue(models)!-missingFacesBefore
         };
         File.WriteAllText(output,JsonSerializer.Serialize(report,new JsonSerializerOptions{WriteIndented=true}));
         if(mesh.VerticesCount==0 || faces==0 || invalidUvs>0 || invalidTextureIndices>0 || report.MissingFaceCount>0)

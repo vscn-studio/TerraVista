@@ -11,16 +11,22 @@ internal sealed class HorizonBatch : IDisposable
 {
     private const int ClusterVertices=GpuGeometry.ClusterQuads*4, BoundsBytes=52, DrawBytes=20;
     internal const int GeometryUnit=16;
+    internal static long BudgetForAvailableVideoMemory(long availableBytes) => availableBytes<=0 ? 64L<<20 :
+        Math.Max(1L<<20,Math.Min(availableBytes/16,128L<<20));
     internal static long GeometryBudget()
     {
         int count=GL.GetInteger(GetPName.NumExtensions);
         for (int i=0;i<count;i++)
         {
             if (GL.GetString(StringNameIndexed.Extensions,i)!="GL_NVX_gpu_memory_info") continue;
-            long kib=GL.GetInteger((GetPName)0x9047);
-            if (kib>0) return Math.Clamp(kib*1024/4,128L<<20,1536L<<20);
+            // Leave most of currently free VRAM to the game's chunks,
+            // framebuffer attachments, shadows and the desktop compositor.
+            long availableKiB=GL.GetInteger((GetPName)0x9049);
+            if (availableKiB>0) return BudgetForAvailableVideoMemory(availableKiB*1024);
         }
-        return 448L<<20;
+        // Integrated GPUs and drivers without NVX reporting share the system
+        // memory pool. Keep their horizon allocation deliberately small.
+        return BudgetForAvailableVideoMemory(0);
     }
     private readonly long budget;
     public long ReservedBytes=>pages.Sum(p=>(long)p.Capacity*GeometryTexel.Bytes);
