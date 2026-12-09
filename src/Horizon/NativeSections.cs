@@ -25,6 +25,7 @@ internal sealed class NativeSections : IDisposable
     private static readonly Func<ModelDataPoolLocation,int>? ReadLodLevel = CreateMemberReader<int>("LodLevel");
     private readonly Dictionary<(int X,int Y,int Z),ClientChunk> uploaded=[];
     private readonly ClientMain game;
+    private readonly Action<ColumnPos>? uploadedColumn;
     private readonly int bands;
     private static NativeSections? active;
     private int span;
@@ -49,9 +50,10 @@ internal sealed class NativeSections : IDisposable
         return true;
     }
 
-    public NativeSections(ClientMain game)
+    public NativeSections(ClientMain game,Action<ColumnPos>? uploadedColumn=null)
     {
         this.game=game;
+        this.uploadedColumn=uploadedColumn;
         bands=Math.Max(1,(game.BlockAccessor.MapSizeY+1023)/1024);
         active=this;
         // After an atlas reload some native pools already exist.
@@ -70,7 +72,10 @@ internal sealed class NativeSections : IDisposable
         if (active is not {} map) return;
         int y=TessY(tesschunk);
         if ((uint)y<map.game.BlockAccessor.MapSizeY)
+        {
             map.uploaded[(TessX(tesschunk)>>5,y>>5,TessZ(tesschunk)>>5)]=hostChunk;
+            map.uploadedColumn?.Invoke(new(TessX(tesschunk)>>5,TessZ(tesschunk)>>5));
+        }
     }
     private static readonly AccessTools.FieldRef<TesselatedChunk,int> TessX=AccessTools.FieldRefAccess<TesselatedChunk,int>("positionX"),
         TessY=AccessTools.FieldRefAccess<TesselatedChunk,int>("positionYAndDimension"),

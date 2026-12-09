@@ -72,11 +72,13 @@ Add `-MaterialAudit` to a Walk or Flight run to inspect every registered default
 
 默认仅在计时结束后截图。`-CaptureTransitions` 额外保存缩放/广角截图，但同步截图会产生长帧，不能将该次运行的最慢帧作为纯游戏性能。By default screenshots are saved after timing. `-CaptureTransitions` also captures zoom and wide views during play; synchronous capture introduces stalls, so its worst-frame results include capture overhead.
 
-TAAU 默认开启。路线参数 `-DisableTaau` 用于同一路线的关闭对照；`-TaauCheck` 在计时结束后打开 V 键窗口，验证开关默认状态、关闭释放资源、配置持久化和重新开启，并保存 `taau-settings.png` 与 `taau-check.txt`。TAAU is enabled by default. Use `-DisableTaau` for an off comparison and `-TaauCheck` to exercise the real settings dialog after timing, including saved settings and resource recreation.
+光照问题请使用 `-SsaoQuality 2 -Shadows 2 -LightingAudit` 复测。SSAO 默认值为 0，不能把关闭 SSAO 的性能结果直接用于开启后的场景。计时结束后，光照检查固定镜头切换昼夜、阴影和平滑阴影，并核对远景天空光基准及后台设置同步；截图不能单独证明移动时没有闪烁。
 
-飞行添加 `-TemporalAudit`，会在静止缩放阶段异步采样画面中心 256×128 像素，仅比较相机与地形深度不变的相邻帧。`temporal-frames.csv` 记录每像素最大 RGB 通道差的均值，以及差值超过 8/255 的比例；风、光照和资源更新仍可能影响结果，不是整张画面的闪烁判定。`-ModPackage` 可使用指定 ZIP 做旧版对照。`-TaauCheck` 还将实际 GPU 深度层级逐项与 CPU 参考结果比较，包含天空和非整除边缘，输出 `occlusion-check.txt`；这些同步验证在计时结束后进行。
+For lighting regressions use `-SsaoQuality 2 -Shadows 2 -LightingAudit`. SSAO defaults to 0, so those timings are not measurements with SSAO enabled. After route timing, the audit fixes the camera, changes daylight, cast shadows and smooth shadows, and checks the distant open-sky reference and worker settings. Still screenshots alone do not establish flicker-free movement.
 
-Flight `-TemporalAudit` captures a deferred 256×128 centre patch during stationary zoom. It compares consecutive frames only where the camera and terrain depth remain stable, reporting the mean per-pixel maximum RGB-channel delta and fraction above 8/255. Wind, lighting and streaming still contribute; this is not a whole-screen flicker verdict. `-ModPackage` selects an older ZIP for comparison. After timing, `-TaauCheck` also compares the actual GPU depth hierarchy with a CPU reference, including clear pixels and odd dimensions, and writes `occlusion-check.txt`.
+飞行添加 `-TemporalAudit`，会在静止缩放阶段异步采样画面中心 256×128 像素，仅比较相机与地形深度不变的相邻帧。`temporal-frames.csv` 记录每像素最大 RGB 通道差的均值，以及差值超过 8/255 的比例；暗色分类只是亮度代理，并不代表已识别阴影。风、光照和资源更新仍可能影响结果，不是整张画面的闪烁判定。`-ModPackage` 可使用指定 ZIP 做旧版对照。
+
+Flight `-TemporalAudit` captures a deferred 256×128 centre patch during stationary zoom. It compares consecutive frames only where the camera and terrain depth remain stable, reporting the mean per-pixel maximum RGB-channel delta and fraction above 8/255. Its dark-pixel category is a luminance proxy, not shadow detection. Wind, lighting and streaming still contribute; this is not a whole-screen flicker verdict. `-ModPackage` selects an older ZIP for comparison.
 
 ## 提交修改 / Open a pull request
 

@@ -48,6 +48,7 @@ internal static class HorizonChecks
     public static void Run()
     {
         CheckPreloadArea();
+        CheckDynamicShapeExclusion();
         CheckCoverageBufferBounds();
         CheckSparseCoverage();
         CheckCacheMigration();
@@ -255,7 +256,7 @@ internal static class HorizonChecks
 
     private static void CheckCoverageBufferBounds()
     {
-        Require(HorizonOwnership.TryCoverageBufferLength(781,781,out int bytes) && bytes==781*781*4*sizeof(ushort),
+        Require(HorizonOwnership.TryCoverageBufferLength(781,781,out int bytes) && bytes==781*781*4,
             "valid full-map coverage dimensions were rejected");
         Require(!HorizonOwnership.TryCoverageBufferLength(int.MaxValue,int.MaxValue,out _) &&
             !HorizonOwnership.TryCoverageBufferLength(0,32,out _),"overflowing coverage texture dimensions were accepted");
@@ -599,10 +600,6 @@ internal static class HorizonChecks
             !WorldSurvey.InRange(20,0,16,16,256),"explicit range did not bound the survey");
 
         var fullWorldConfig=new TerraVistaConfig { HorizonDistanceBlocks=256,FullWorldLoad=true };
-        Require(Newtonsoft.Json.JsonConvert.DeserializeObject<TerraVistaConfig>("{}")!.TaauEnabled,"Existing configs must default TAAU on");
-        var withoutTaau=new TerraVistaConfig { TaauEnabled=false }.Normalized();
-        Require(!Newtonsoft.Json.JsonConvert.DeserializeObject<TerraVistaConfig>(Newtonsoft.Json.JsonConvert.SerializeObject(withoutTaau))!.TaauEnabled,
-            "Explicit TAAU off must survive normalization and save/reload");
         int edgeRadius=fullWorldConfig.RenderRadius(16,16,25000,25000);
         int centerRadius=fullWorldConfig.RenderRadius(12500,12500,25000,25000);
         var fullWorld=new HorizonView(16,16,edgeRadius,128,0,1,25000,25000,true,36864,surveyAssistance:true,fullWorldLoad:true);
@@ -679,6 +676,72 @@ internal static class HorizonChecks
         Array.Fill(absent,(byte)255);
         Require(view.SurveyColumns(t,1,null,unavailable:absent)==null,
             "fine survey resubmitted columns absent from the saved world");
+    }
+
+    internal static void CheckDynamicShapeExclusion()
+    {
+        Require(!VoxelModels.HiddenFromLod(17,EnumDrawType.JSON,"BlockChisel","Chisel") &&
+            !VoxelModels.HiddenFromLod(18,EnumDrawType.JSON,"BlockMicroBlock","MicroBlock") &&
+            !VoxelModels.HiddenFromLod(19,EnumDrawType.JSON,"BlockEntity","Chest") &&
+            !VoxelModels.HiddenFromLod(20,EnumDrawType.JSON,"BlockStone",null) &&
+            !WorldSurvey.IncludeInSurvey(17,false,EnumDrawType.JSON,EnumBlockMaterial.Stone,true,"BlockChisel","Chisel") &&
+            WorldSurvey.IncludeInSurvey(20,false,EnumDrawType.Cube,EnumBlockMaterial.Stone,true,"BlockStone",null),
+            "block-entity-authored chisel geometry must stay native instead of becoming placeholder LOD cubes");
+        Require(WorldSurvey.VisibleBlocks([null!]) is [false],"an unassigned block-registry slot crashed survey material filtering");
+        var nativeFace=new VoxelModels.Face([
+            new(new(0,0.25f,0),new(0.15f,0.15f)),new(new(0,0.25f,1),new(0.15f,0.25f)),
+            new(new(0.5f,0.25f,1),new(0.25f,0.25f)),new(new(0.5f,0.25f,0),new(0.25f,0.15f))],
+            VoxelModels.ModelFlag|VoxelModels.PackNormal(Vector3.UnitY),-1);
+        var models=new VoxelModels([new(true,false,false,false,false,0),
+            new(false,true,false,false,false,0,Rotate:true,SizeAdjust:0.75f,DrawOffset:2,OpaqueFaces:63,Dynamic:true),
+            new(false,false,true,false,false,0,OpaqueFaces:63)],new(){[1]=[nativeFace]});
+        var tile=new HorizonTile(32,32,32);
+        var first=new VoxelModels.InstanceKey(1,40,70,40);
+        var second=new VoxelModels.InstanceKey(1,41,70,40);
+        Require(models.Shape(1,tile,40,70,40)==null,"dynamic shape reused its block-definition placeholder");
+        for(int side=0;side<6;side++)
+            Require(!models.CullsFace(1,1,side,true) && !models.CullsFace(1,2,side,true) && !models.CullsFace(2,1,side,true),
+                "cube metadata culled a face against an unknown per-instance sculpture volume");
+        var other=nativeFace with { Corners=nativeFace.Corners.Select(v=>v with { Position=v.Position+new Vector3(0,0.5f,0),Uv=v.Uv+new Vector2(0.3f,0) }).ToArray() };
+        models.PublishInstance(first,[nativeFace]); models.PublishInstance(second,[other]);
+        models.RefreshInstances(new(1,1));
+        Require(models.Shape(1,tile,40,70,40)![0]==nativeFace && models.Shape(1,tile,41,70,40)![0]==other,
+            "instance cache lost per-position geometry/materials or removed the previous mesh before replacement");
+        var mesh=new MeshData(8,12,withUv:true,withRgba:true,withFlags:true);
+        Require(models.Append(mesh,tile,1,8,70,8,0,true,255,0xffffff,footprint:2) &&
+            models.Append(mesh,tile,1,9,70,8,0,true,255,0xffffff) && mesh.VerticesCount==8 &&
+            mesh.xyz[1]==70.25f && mesh.xyz[13]==70.75f && Math.Abs(mesh.Uv[0]-0.15f)<0.0001 && Math.Abs(mesh.Uv[8]-0.45f)<0.0001,
+            "dynamic instance baking changed native shape positions or atlas coordinates");
+        Require(mesh.xyz[0]==8 && mesh.xyz[6]==8.5f,
+            "instance shape was randomly transformed again or stretched into a coarse-cell cube");
+        var delayed=new VoxelModels([new(true,false,false,false,false,0),new(false,true,false,false,false,0,Dynamic:true)],[]);
+        Require(delayed.Shape(1,tile,40,70,40)==null && delayed.TryInstanceRequest(0,out var request) && request==first,
+            "missing native instance geometry did not request capture");
+        delayed.RetryInstance(first,100);
+        Require(!delayed.TryInstanceRequest(599,out _),"missing instance was retried on every frame");
+        delayed.RefreshInstances(new(1,1));
+        Require(delayed.TryInstanceRequest(599,out request) && request==first,
+            "native upload did not immediately promote a deferred instance");
+        delayed.RetryInstance(first,600);
+        Require(!delayed.TryInstanceRequest(1099,out _) && delayed.TryInstanceRequest(1100,out request) && request==first,
+            "instance waiting for the native mesh never became eligible for capture again");
+        delayed.RefreshInstances(new(1,1));
+        delayed.PublishInstance(first,[nativeFace]);
+        Require(delayed.TryInstanceRequest(1100,out request) && request==first,
+            "an edit during progressive instance capture was lost");
+        delayed.PublishInstance(first,[other]);
+        delayed.PruneInstanceUsers(new HashSet<HorizonTile>());
+        Require(!delayed.PublishInstance(first,[other]) && !delayed.TryInstanceRequest(2000,out _),
+            "a retired instance retained stale tile dependencies or capture requests");
+        Require(delayed.Shape(1,tile,40,70,40)![0]==other && delayed.TryInstanceRequest(2000,out request) && request==first,
+            "returning to a cached instance did not retain its shape while checking for native edits");
+        using var store=new SurfaceStore(null);
+        var oldColumn=new SurfaceColumn(SurfaceSource.Saved);
+        for(int i=0;i<1024;i++) oldColumn.Set(i,71,0xffffff,1);
+        store.Put(new(1,1),oldColumn);
+        Require(SurfaceMesher.Build(store,tile,128,128,models:models).Mesh.IndicesCount==0,
+            "legacy height-only cache resurrected a dynamic block's plain placeholder faces");
+        Console.WriteLine("Dynamic block instance shape/UV isolation, progressive replacement and legacy placeholder rejection passed.");
     }
 
     private static void CheckSurveySurface()
@@ -2303,9 +2366,6 @@ internal static class HorizonChecks
         Require(geometry.SameAs(source),"wire skylight differs from persisted sunlight");
         var old=SurfaceColumn.Decode(SurfaceSource.Observed,source.Encode(false));
         Require(SurfaceColumn.AddMatchingVolume(old,source).Volume!.HasSky,"an older observed volume could not acquire its missing sunlight");
-        var open=new System.Numerics.Vector3(1,1,1);
-        Require(VoxelModels.CornerLight(240,0,open,1<<1)==240 &&
-            VoxelModels.CornerLight(240,0,new(0,1,1),1<<1)<170,"canopy shade ignored the position of the blocker");
     }
 
     private static void CheckShoreline()

@@ -17,6 +17,8 @@ internal static class GeometryChecks
         if(args is ["--far-encoding"]) { FarSurfaceEncodingChecks.Run(); FarSurfaceEncodingChecks.Measure(); return; }
         if(args is ["--native-capture"]) { NativeCaptureChecks.Run(); return; }
         if(args is ["--voxel-packing"]) { VoxelPackingChecks.Run(); return; }
+        if(args is ["--lighting-data"]) { LightingDataChecks.Run(); return; }
+        if(args is ["--dynamic-models"]) { HorizonChecks.CheckDynamicShapeExclusion(); return; }
         if(args is ["--material-matrix",var output]) { MaterialChecks.Run(output); return; }
         if (args.Length is 3 or 4 && args[0]=="--snapshot-route")
         {
@@ -71,8 +73,7 @@ internal static class GeometryChecks
             }
             Require((Decode(id)|(Decode(id>>8)<<8))==id,"Baked model sprite ID did not round-trip");
         }
-        CheckDynamicModelSkylight();
-        TaauHistoryChecks.Run();
+        LightingDataChecks.Run();
         CheckLightingGradient();
         CheckUnsupportedGeometry();
         HorizonChecks.Run();
@@ -85,28 +86,6 @@ internal static class GeometryChecks
         ObservedRetreatChecks.Run();
         CacheFidelityChecks.Run();
         Console.WriteLine("All geometry checks passed.");
-    }
-
-    private static void CheckDynamicModelSkylight()
-    {
-        foreach(byte[] curve in new[]
-        {
-            Enumerable.Range(0,32).Select(i=>(byte)(i*7)).ToArray(),
-            Enumerable.Range(0,32).Select(i=>(byte)Math.Round(211*Math.Pow(i/31.0,2.2))).ToArray()
-        })
-        {
-            int maximum=curve.Max();
-            Require(maximum>0,"Solar curve has no usable maximum");
-            foreach(int bakedLevel in new[] {0,7,16,24,31})
-            foreach(int currentLevel in new[] {0,5,13,22,31})
-            {
-                int baked=VoxelModels.NormalizeSkylight(curve[bakedLevel],maximum);
-                float rendered=baked/255f*curve[currentLevel];
-                float expected=curve[bakedLevel]*(curve[currentLevel]/(float)maximum);
-                Require(Math.Abs(rendered-expected)<1.01f,
-                    "Normalized model skylight did not track changing outdoor brightness");
-            }
-        }
     }
 
     private static MeshData Mesh(bool topsoil = false) => new(16)

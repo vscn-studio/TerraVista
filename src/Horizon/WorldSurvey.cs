@@ -46,8 +46,23 @@ internal static class WorldSurvey
     internal static int Rays(int step)=>(32/step)*(32/step);
     internal static int ColumnSize(int step)=>Rays(step)*6;
     internal static int PageSize(int step)=>Count*ColumnSize(step);
-    internal static bool[] VisibleBlocks(IList<Block> blocks)=>blocks.Select(b=>b is {IsMissing:false} &&
-        b.DrawType!=EnumDrawType.Empty && (b.BlockMaterial!=EnumBlockMaterial.Plant || b.SideOpaque.All)).ToArray();
+    // Chiseled blocks are rendered from block-entity geometry, not the unit
+    // cube declared by their block definition. A world survey only stores
+    // block IDs and cannot reproduce that geometry. Instance meshes captured
+    // from the native renderer are handled separately from this coarse survey.
+    internal static bool HasDynamicShape(string? blockClass,string? entityClass) =>
+        string.Equals(blockClass,"BlockChisel",StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(blockClass,"BlockMicroBlock",StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(entityClass,"Chisel",StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(entityClass,"MicroBlock",StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IncludeInSurvey(int id,bool missing,EnumDrawType drawType,EnumBlockMaterial material,
+        bool sideOpaque,string? blockClass,string? entityClass) =>
+        !missing && !VoxelModels.HiddenFromLod(id,drawType,blockClass,entityClass) && !HasDynamicShape(blockClass,entityClass) &&
+        (material!=EnumBlockMaterial.Plant || sideOpaque);
+
+    internal static bool[] VisibleBlocks(IList<Block> blocks)=>blocks.Select(b=>b!=null && IncludeInSurvey(b.Id,b.IsMissing,
+        b.DrawType,b.BlockMaterial,b.SideOpaque.All,b.Class,b.EntityClass)).ToArray();
     internal static HorizonTile Tile(ColumnPos p)=>new(p.X*32 & -Size,p.Z*32 & -Size,Size);
     internal static HorizonTile MeshTile(ColumnPos p)=>new(p.X*32 & -MeshSize,p.Z*32 & -MeshSize,MeshSize);
     internal static int Index(ColumnPos p)=>(p.Z&(Columns-1))*Columns+(p.X&(Columns-1));

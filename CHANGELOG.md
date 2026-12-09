@@ -1,5 +1,27 @@
 # TerraVista changes / 更新日志
 
+## 1.0.0-rc.1 · 2026-12-09 · Native rendering pipeline revision
+
+### 中文
+
+- 移除 TAAU、历史帧缓冲及 V 键开关，避免其时间重建带来的叶片/阴影闪烁。
+- 远景改用 Vintage Story 1.23-pre.3 原版 `applyLight`、雾、阴影贴图、水下效果和 SSAO 几何缓冲接口；删除额外天空截图混合、远距地形阴影估算和植被自制 AO。远景投影阴影仍受原版阴影级联范围限制。
+- 将采集到的天光写入普通地形面的顶点属性。未采集到天光时使用世界配置的开放天空亮度。
+- 雕刻/微方块按世界坐标读取原版动态网格和 UV，不使用占位立方体；雕刻实例仍是客户端会话缓存，现有 SQLite/服务器调查数据不包含每个实例网格。
+- 在同存档、同机位、1920×1080、9:00、原版视距512与 TerraVista/原版视距32下比较 577,771 个共同地表像素。最终截图平均亮度比为 **1.081**，仍比原版参考高约 **8.1%**；这次改动没有消除亮度差异。比较使用相同原版光照/雾/阴影接口，不添加自定义曝光补偿。
+
+验证：完整几何回归、主模组与 OverviewProbe Release 构建、无 OpenTK.Graphics 的专用服务器类型发现通过。最终包 SHA256：`C91AB7661868FCA3C2EE7FAB93C384333AF1D263B24AFB9E3C94D24AC345F804`。本次固定机位画面对比不测帧率，稳定 60 FPS 及级联阴影外的真实投影阴影仍未验证。
+
+### English
+
+- Remove TAAU, temporal history buffers and the V-key toggle to eliminate flicker introduced by temporal reconstruction.
+- Use Vintage Story 1.23-pre.3 native `applyLight`, fog, shadow-map, underwater and SSAO G-buffer interfaces for distant terrain. Remove the extra sky-framebuffer blend, estimated far-terrain shadows and custom foliage AO. Projected shadows remain limited by the native shadow cascades.
+- Carry captured skylight on ordinary terrain faces, falling back to the world's configured open-sky level when samples are unavailable.
+- Resolve chiseled/microblock shapes and atlas UVs from native dynamic meshes keyed by world position instead of placeholder cubes. Per-instance meshes remain session-cached because the existing SQLite/server survey format stores no instance mesh.
+- Compare 577,771 common surface pixels from the same save and camera at 1920×1080, 09:00, native view distance 512 versus TerraVista with native distance 32. Final screenshot mean-luminance ratio is **1.081**, about **8.1% brighter** than the native reference. This revision did not remove the brightness difference. The comparison uses the same native lighting/fog/shadow interfaces and adds no exposure compensation.
+
+Validation: full geometry regressions, main-mod and OverviewProbe Release builds, and dedicated-server type discovery without OpenTK.Graphics pass. Final package SHA256: `C91AB7661868FCA3C2EE7FAB93C384333AF1D263B24AFB9E3C94D24AC345F804`. The fixed-camera image comparison is not an FPS test. Stable 60 FPS and real projected shadows beyond native cascades remain unverified.
+
 ## 1.0.0-rc.1 · 2026-12-09 · Temporal foliage, lighting and capture slices
 
 ### 中文

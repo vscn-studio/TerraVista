@@ -42,6 +42,7 @@ internal sealed class HorizonClient : IDisposable
     private SurfaceColumn? captured;
     private ColumnPos activeColumn;
     private SurfaceStream? stream;
+    private VoxelModels? models;
     internal SurfaceStream? Stream => stream;
     private HorizonRenderer? renderer;
     private readonly CaptureRequests captures = new();
@@ -112,13 +113,12 @@ internal sealed class HorizonClient : IDisposable
         string path = SurfaceStore.DatabasePathWithMigration(Path.Combine(GamePaths.DataPath,".TerraVista"),
             Path.Combine(GamePaths.Cache,"TerraVista"),api.World.SavegameIdentifier,
             message=>api.Logger.Warning("TerraVista could not migrate its surface cache. Continuing from the previous location ({0}).",message));
-        var models=new VoxelModels(api);
+        models=new VoxelModels(api);
         var worldGate=NativeCaptureAccess.WorldGate(game.WorldMap);
         captureAccess=worldGate==null ? null : new(message=>api.Logger.Warning(message),worldGate);
         if(captureAccess==null) api.Logger.Warning("TerraVista client capture paused: the native chunk lookup lock is unavailable.");
         stream = new(path, b.MapSizeX, b.MapSizeZ, api.Logger,models,WorldSurvey.VisibleBlocks(api.World.Blocks));
         renderer = new(api, stream, config.HorizonDistanceBlocks,models,config.TextureOptimization);
-        renderer.SetTaau(config.TaauEnabled);
         api.Logger.Notification("TerraVista horizon ready (radius {0} blocks).", config.HorizonDistanceBlocks);
     }
 
@@ -462,6 +462,7 @@ internal sealed class HorizonClient : IDisposable
                 }
                 // Publish and finish under the same lock as dirty events.
                 if(!stream.Offer(activeColumn,captured)) break;
+                models?.RefreshInstances(activeColumn);
                 captures.Complete(); captured=null; observed++;
             }
             var patch=SurfaceClimate.Origin(activeColumn);
@@ -498,7 +499,6 @@ internal sealed class HorizonClient : IDisposable
         bool texturesChanged = next.TextureOptimization != config.TextureOptimization;
         config = next;
         if (texturesChanged) renderer?.SetTextureSettings(next.TextureOptimization);
-        renderer?.SetTaau(next.TaauEnabled);
         return true;
     }
 
@@ -537,6 +537,7 @@ internal sealed class HorizonClient : IDisposable
         captureAccess?.Dispose(); captureAccess=null;
         renderer?.Dispose(); renderer = null;
         stream?.Dispose(); stream = null;
+        models=null;
         lock (captures) captures.Clear();
         awaiting.Clear(); awaitingPatches.Clear(); previous = null;
         observedClimate.Clear();

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Numerics;
+using System.Reflection;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 using Vintagestory.API.MathTools;
@@ -11,10 +12,10 @@ internal sealed class VoxelModels
 {
     internal readonly record struct BlockInfo(bool Hidden, bool Model, bool Occludes, bool Cutout, bool TopSoil, int Color,int Maps=0,float LiquidInset=0,EnumBlockMaterial Collapse=default,
         bool Rotate=false,float SizeAdjust=0,int DrawOffset=0,bool VaryY=false,bool Water=false,EnumFaceCullMode CullMode=EnumFaceCullMode.Default,byte OpaqueFaces=0,bool Transparent=false,
-        bool HideEnclosedFoliage=false,bool Leaves=false,bool Ice=false,bool FarIceCube=false,bool SkipAtLod2=false);
+        bool HideEnclosedFoliage=false,bool Leaves=false,bool Ice=false,bool FarIceCube=false,bool SkipAtLod2=false,bool Dynamic=false);
     internal static readonly BlockFacing[] NativeFaces=[BlockFacing.UP,BlockFacing.WEST,BlockFacing.EAST,BlockFacing.NORTH,BlockFacing.SOUTH,BlockFacing.DOWN];
     private static readonly int[] Opposite=[5,2,1,4,3,0];
-    internal readonly record struct ModelVertex(Vector3 Position, Vector2 Uv,int Normal=-1,byte Wind=0);
+    internal readonly record struct ModelVertex(Vector3 Position, Vector2 Uv,int Normal=-1,byte Wind=0,bool Unshaded=false);
     internal sealed record Face(ModelVertex[] Corners, int Flags, int CullSide,int Tint=0,bool Detail=false,bool Fixed=false,int LightSide=6);
     internal const int ModelFlag = 1 << 28;
     internal const int ModelSpriteFlag = 1 << 24;
@@ -25,6 +26,13 @@ internal sealed class VoxelModels
     internal const int PageShift = 18;
     internal const int DetailFlag = 1 << 21;
     private const int MissingTexture = 7 << 12;
+    // The 1.23-pre.3 API assembly omits this constant, but the matching
+    // vertexflagbits.ash defines 0x0E1 << 13 as the reserved negative-zero
+    // normal used by the engine to disable directional shading.
+    private const int NativeUnshadedNormal = 0x0E1 << 13;
+    // Bit 25 is free in TerraVista's model flags; wind data remains in vertex
+    // color alpha. Preserve the engine's unshaded-normal marker across baking.
+    internal const int UnshadedModelFlag = 1 << 25;
     internal const int CutoutFlag = 1 << 22;
     internal const int TransparentFlag = 1 << 23;
     private readonly BlockInfo[] blocks;
@@ -40,6 +48,22 @@ internal sealed class VoxelModels
     }
     private readonly ConcurrentDictionary<int,ShapeSet> shapes=new();
     private readonly ConcurrentQueue<int> requests = new();
+    internal readonly record struct InstanceKey(int Id,int X,int Y,int Z);
+    private readonly ConcurrentDictionary<InstanceKey,Face[]> instances=new();
+    private readonly Dictionary<InstanceKey,HashSet<HorizonTile>> instanceUsers=[];
+    private readonly Dictionary<ColumnPos,HashSet<InstanceKey>> instanceColumns=[];
+    private readonly HashSet<InstanceKey> instancePending=[];
+    private readonly ConcurrentQueue<InstanceKey> instanceRequests=new();
+    private readonly PriorityQueue<InstanceKey,long> instanceRetries=new();
+    private readonly Dictionary<InstanceKey,long> instanceRetryAt=[];
+    private readonly HashSet<InstanceKey> instanceRefresh=[];
+    private readonly Dictionary<Type,FieldInfo?> instanceMeshFields=[];
+    private readonly Dictionary<InstanceKey,WeakReference<MeshData>> capturedInstanceMeshes=[];
+    private IEnumerator<Face>? instanceBake;
+    private MeshData? bakingNativeMesh;
+    private InstanceKey bakingInstance;
+    private List<Face>? bakingInstanceFaces;
+    private bool instanceTurn=true;
     private IEnumerator<bool>? bake;
     private int bakingId;
     private readonly object waitLock=new();
@@ -48,40 +72,41 @@ internal sealed class VoxelModels
     private readonly ConcurrentQueue<HorizonTile> changed=new();
     public bool TryChanged(out HorizonTile tile)=>changed.TryDequeue(out tile);
     private readonly ICoreClientAPI? api;
-    public int Count => shapes.Count;
+    public int Count => shapes.Count+instances.Count;
     public int MissingFaces { get; private set; }
+
+    internal static bool HiddenFromLod(int id,EnumDrawType drawType,string? blockClass,string? entityClass) =>
+        id==0 || drawType==EnumDrawType.Empty;
 
     public VoxelModels(ICoreClientAPI api)
     {
         this.api = api;
         spriteIndex=new(api.BlockTextureAtlas);
-        var curve=api.World.SunLightLevels;
-        for (int i=0;i<Math.Min(curve.Length,32);i++) sunLevels[i]=(byte)Math.Clamp(curve[i]*255.999f,0,255);
-        OpenSky=sunLevels.Max();
-        OpenSkyLevel=Array.IndexOf(sunLevels,OpenSky);
-        for(int i=0;i<normalizedSunlight.Length;i++) normalizedSunlight[i]=(byte)NormalizeSkylight(i,OpenSky);
+        ConfigureSkylight(api.World.SunLightLevels,api.World.SunBrightness);
         var maps=((ClientMain)api.World).ColorMaps;
         int Map(string? name)=>name!=null && maps.TryGetValue(name,out var map) && map.LoadIntoBlockTextureAtlas ? map.RectIndex+1 : 0;
         blocks = new BlockInfo[api.World.Blocks.Count];
         foreach (var b in api.World.Blocks)
         {
             if (b == null || (uint)b.Id >= blocks.Length) continue;
-            bool hidden = b.Id == 0 || b.DrawType == EnumDrawType.Empty;
-            bool model = !hidden && !SurfaceCapture.UsesCubeFaces(b);
+            bool hidden = HiddenFromLod(b.Id,b.DrawType,b.Class,b.EntityClass);
+            bool dynamic=WorldSurvey.HasDynamicShape(b.Class,b.EntityClass);
+            bool model = !hidden && (dynamic || !SurfaceCapture.UsesCubeFaces(b));
             bool cutout = b.BlockMaterial is EnumBlockMaterial.Leaves or EnumBlockMaterial.Plant;
             int tint=ColorMapData.FromValues((byte)Map(b.SeasonColorMap),(byte)Map(b.ClimateColorMap),0,0,b.Frostable,b.ExtraColorBits);
             float inset = b.DrawType==EnumDrawType.Liquid && b.LiquidLevel is >=1 and <=7 ? 1-b.LiquidLevel/8f : 0;
             byte opaqueFaces=0;
             for (int side=0;side<6;side++)
-                if (!hidden && b.SideOpaque[NativeFaces[side].Index]) opaqueFaces|=(byte)(1<<side);
+                if (!hidden && !dynamic && b.SideOpaque[NativeFaces[side].Index]) opaqueFaces|=(byte)(1<<side);
             blocks[b.Id] = new(hidden, model && !b.IsMissing, !hidden && !model && !cutout && b.SideOpaque.All,
                 cutout, b.DrawType == EnumDrawType.TopSoil, SurfaceCapture.MaterialColor(b),tint,inset,
-                b.FaceCullMode==EnumFaceCullMode.CollapseMaterial ? b.BlockMaterial : default,
-                b.RandomizeRotations,b.RandomSizeAdjust,b.RandomDrawOffset,b.RandomizeAxes==EnumRandomizeAxes.XYZ,
-                b.BlockMaterial==EnumBlockMaterial.Water && b.DrawType==EnumDrawType.Liquid,b.FaceCullMode,opaqueFaces,
+                !dynamic && b.FaceCullMode==EnumFaceCullMode.CollapseMaterial ? b.BlockMaterial : default,
+                !dynamic && b.RandomizeRotations,dynamic ? 0 : b.RandomSizeAdjust,dynamic ? 0 : b.RandomDrawOffset,!dynamic && b.RandomizeAxes==EnumRandomizeAxes.XYZ,
+                b.BlockMaterial==EnumBlockMaterial.Water && b.DrawType==EnumDrawType.Liquid,dynamic ? EnumFaceCullMode.NeverCull : b.FaceCullMode,opaqueFaces,
                 b.RenderPass==EnumChunkRenderPass.Transparent,cutout && b.Lod0Shape!=null &&
                 b.FaceCullMode==EnumFaceCullMode.CollapseMaterial && b.Lod2Shape==null,b.BlockMaterial==EnumBlockMaterial.Leaves,
-                b.BlockMaterial==EnumBlockMaterial.Ice,SurfaceCapture.UsesFarIceFaces(b),b.DoNotRenderAtLod2);
+                b.BlockMaterial==EnumBlockMaterial.Ice,SurfaceCapture.UsesFarIceFaces(b),b.DoNotRenderAtLod2,
+                dynamic);
         }
         VoxelPriorities = SurveyVoxels.Priorities(api.World.Blocks);
     }
@@ -103,8 +128,22 @@ internal sealed class VoxelModels
             (oneSided?1<<18:0)|(bareSoil?1<<19:0)|(info.Transparent || info.Water ? TransparentFlag : 0);
     }
     public byte Sunlight(int level) => sunLevels[level];
+    internal byte NormalizedSunlight(int level) => normalizedSunlight[Math.Clamp(level,0,255)];
+    internal void ConfigureSkylight(ReadOnlySpan<float> curve,int openSkyLevel)
+    {
+        for (int i=0;i<Math.Min(curve.Length,32);i++) sunLevels[i]=(byte)Math.Clamp(curve[i]*255.999f,0,255);
+        // SunBrightness is the world's configured open-sky level, not the
+        // time of day. Survival uses 22 even though the curve extends to 31.
+        // Both captured and fallback models must normalize against that same
+        // reference before the shader restores it with outdoorLight.
+        OpenSkyLevel=Math.Clamp(openSkyLevel,0,31);
+        OpenSky=sunLevels[OpenSkyLevel];
+        for(int i=0;i<normalizedSunlight.Length;i++) normalizedSunlight[i]=(byte)NormalizeSkylight(i,OpenSky);
+    }
     internal static int NormalizeSkylight(int brightness,int maximum) =>
         maximum<=0 ? 255 : Math.Clamp((brightness*255+maximum/2)/maximum,0,255);
+    internal static bool HasUnshadedNormal(int flags) =>
+        (flags&VertexFlags.NormalBitMask)==NativeUnshadedNormal;
     public static bool CoversFoliage(BlockInfo self,BlockInfo other,int side) =>
         self.Collapse==other.Collapse || (other.OpaqueFaces&(1<<Opposite[side]))!=0;
     public bool CullsFace(int adjacent,int id,int side,bool solid)
@@ -114,6 +153,10 @@ internal sealed class VoxelModels
         if (adjacent<=0) return false;
         var other=Info(adjacent);
         var self=Info(id);
+        // A block ID does not describe a sculpture's occupied volume. Two
+        // adjacent instances of the same chisel block can have different holes
+        // and silhouettes, even when its placeholder declares opaque cube faces.
+        if (self.Dynamic || other.Dynamic) return false;
         if (self.CullMode==EnumFaceCullMode.NeverCull) return false;
         // MergeSnowLayer also covers crossed plants with snow. Their baked
         // model can leave gaps over the nominally opaque underside.
@@ -126,24 +169,31 @@ internal sealed class VoxelModels
         if (adjacent!=id) return false;
         return self.CullMode==EnumFaceCullMode.Collapse ? side is not (0 or 1 or 3) : solid || self.CullMode==EnumFaceCullMode.Merge;
     }
-    internal static int CanopyLight(int depth,int occupiedSides) =>
-        Math.Clamp(250-Math.Max(0,depth)*11-3*BitOperations.PopCount((uint)occupiedSides),145,250);
-    internal static int CornerLight(int light,int side,Vector3 position,int blockers)
-    {
-        if (blockers==0 || side==6) return light;
-        if ((blockers&(1<<side))!=0) return (int)(0.67f*light);
-        float Exposure(float t,int low,int high)
-        {
-            t=Math.Clamp(t,0,1);
-            return ((blockers&(1<<low))==0 ? 1-t : 0)+((blockers&(1<<high))==0 ? t : 0);
-        }
-        bool horizontal=side is 0 or 5, alongZ=side is 1 or 2;
-        float u=alongZ ? Exposure(position.Z,3,4) : Exposure(position.X,1,2);
-        float v=horizontal ? Exposure(position.Z,3,4) : Exposure(position.Y,5,0);
-        return (int)(light*(0.67f+0.33f*u*v));
-    }
     public Face[]? Shape(int id,HorizonTile tile,int x,int y,int z)
     {
+        if (Info(id).Dynamic)
+        {
+            var key=new InstanceKey(id,x,y,z);
+            lock(waitLock)
+            {
+                if(!instanceUsers.TryGetValue(key,out var tiles))
+                {
+                    instanceUsers[key]=tiles=[];
+                    var column=ColumnPos.At(x,z);
+                    if(!instanceColumns.TryGetValue(column,out var keys)) instanceColumns[column]=keys=[];
+                    keys.Add(key);
+                }
+                bool firstUser=tiles.Count==0;
+                tiles.Add(tile);
+                if(instances.TryGetValue(key,out var instance))
+                {
+                    if(firstUser) QueueInstanceLocked(key,false);
+                    return instance;
+                }
+                QueueInstanceLocked(key,false);
+            }
+            return null;
+        }
         if (shapes.TryGetValue(id,out var model)) return model.At(x,y,z);
         lock (waitLock)
         {
@@ -158,28 +208,169 @@ internal sealed class VoxelModels
         return null;
     }
 
+    // Native block-entity mesh is immutable between edits. Keep the previous
+    // captured shape while the engine regenerates its replacement.
+    public void RefreshInstances(ColumnPos column)
+    {
+        lock(waitLock)
+            if(instanceColumns.TryGetValue(column,out var keys))
+                foreach(var key in keys)
+                    QueueInstanceLocked(key,true);
+    }
+
+    private void QueueInstanceLocked(InstanceKey key,bool refresh)
+    {
+        if(instanceRetryAt.Remove(key) || instancePending.Add(key)) instanceRequests.Enqueue(key);
+        else if(refresh) instanceRefresh.Add(key);
+    }
+
+    internal bool TryInstanceRequest(long now,out InstanceKey key)
+    {
+        lock(waitLock)
+        {
+            while(instanceRequests.TryDequeue(out key))
+                if(ClaimInstanceLocked(key)) return true;
+            while(instanceRetries.TryPeek(out key,out long due) && due<=now)
+            {
+                instanceRetries.Dequeue();
+                if(instanceRetryAt.GetValueOrDefault(key,-1)!=due) continue;
+                instanceRetryAt.Remove(key);
+                if(ClaimInstanceLocked(key)) return true;
+            }
+        }
+        key=default;
+        return false;
+    }
+
+    private bool ClaimInstanceLocked(InstanceKey key)
+    {
+        if(!instancePending.Contains(key)) return false;
+        if(instanceUsers.TryGetValue(key,out var tiles) && tiles.Count>0) return true;
+        instanceRefresh.Remove(key);
+        CompleteInstanceLocked(key);
+        return false;
+    }
+
+    internal void RetryInstance(InstanceKey key,long now)
+    {
+        lock(waitLock)
+        {
+            // Chunk/block-entity arrival and native tessellation are separate.
+            // Retry a missing native mesh without spinning every render frame;
+            // a native upload can promote this request immediately.
+            long due=now+500;
+            instancePending.Add(key);
+            instanceRetryAt[key]=due;
+            instanceRetries.Enqueue(key,due);
+            instanceRefresh.Remove(key);
+        }
+    }
+
+    private void CompleteInstanceLocked(InstanceKey key)
+    {
+        instancePending.Remove(key);
+        instanceRetryAt.Remove(key);
+        if(instanceRefresh.Remove(key)) QueueInstanceLocked(key,false);
+    }
+
+    internal void PruneInstanceUsers(ISet<HorizonTile> resident)
+    {
+        lock(waitLock)
+            foreach(var tiles in instanceUsers.Values) tiles.RemoveWhere(t=>!resident.Contains(t));
+    }
+
+    internal bool PublishInstance(InstanceKey key,Face[] faces)
+    {
+        instances[key]=faces;
+        lock(waitLock)
+        {
+            CompleteInstanceLocked(key);
+            if(!instanceUsers.TryGetValue(key,out var tiles)) return false;
+            foreach(var tile in tiles) changed.Enqueue(tile);
+            return tiles.Count>0;
+        }
+    }
+
+    private bool ResolveInstance(out bool published)
+    {
+        published=false;
+        if(api==null || instanceBake==null && !TryInstanceRequest(Environment.TickCount64,out bakingInstance)) return false;
+        var key=bakingInstance;
+        bool retry=false,complete=false;
+        try
+        {
+            if(instanceBake==null)
+            {
+                var entity=api.World.BlockAccessor.GetBlockEntity(new BlockPos(key.X,key.Y,key.Z));
+                if(entity!=null && entity.Block?.Id==key.Id)
+                {
+                    var type=entity.GetType();
+                    if(!instanceMeshFields.TryGetValue(type,out var field))
+                        instanceMeshFields[type]=field=type.GetField("Mesh",BindingFlags.Instance|BindingFlags.Public);
+                    if(field?.FieldType!=typeof(MeshData)) complete=true;
+                    else if(field.GetValue(entity) is MeshData native)
+                    {
+                        if(!capturedInstanceMeshes.TryGetValue(key,out var previous) ||
+                            !previous.TryGetTarget(out var prior) || !ReferenceEquals(prior,native))
+                        {
+                            instanceBake=ReadFaces(entity.Block,native,false).GetEnumerator();
+                            bakingNativeMesh=native;
+                            bakingInstanceFaces=[];
+                        }
+                        else complete=true;
+                    }
+                    else retry=true;
+                }
+                else retry=true;
+            }
+            if(instanceBake!=null)
+            {
+                for(int i=0;i<64;i++)
+                {
+                    if(instanceBake.MoveNext()) { bakingInstanceFaces!.Add(instanceBake.Current); continue; }
+                    published=PublishInstance(key,bakingInstanceFaces!.ToArray());
+                    capturedInstanceMeshes[key]=new(bakingNativeMesh!);
+                    instanceBake.Dispose(); instanceBake=null; bakingInstanceFaces=null; bakingNativeMesh=null;
+                    break;
+                }
+            }
+        }
+        catch(Exception e)
+        {
+            instanceBake?.Dispose(); instanceBake=null; bakingInstanceFaces=null; bakingNativeMesh=null;
+            retry=true;
+            api.Logger.Warning("TerraVista could not capture dynamic model at {0}/{1}/{2}: {3}",key.X,key.Y,key.Z,e.Message);
+        }
+        finally
+        {
+            if(retry) RetryInstance(key,Environment.TickCount64);
+            else if(complete && !published) lock(waitLock) CompleteInstanceLocked(key);
+        }
+        return true;
+    }
+
     // x and z are tile-local for upload; world coordinates select the native model variant.
     public bool Append(MeshData mesh,HorizonTile tile,int id,int x,int y,int z,int occluded,bool detail,int shade,int fallback,
-        ReadOnlySpan<byte> faceLight=default,int blockers=0,bool bounded=true,int footprint=1)
+        ReadOnlySpan<byte> faceLight=default,bool bounded=true,int footprint=1)
     {
         int wx=tile.X+x,wz=tile.Z+z;
         if (Shape(id,tile,wx,y,wz) is not {} shape) return false;
         var info=Info(id);
         float offsetX=0,offsetZ=0,heightOffset=0,scale=1;
-        if (info.DrawOffset!=0)
+        if (!info.Dynamic && info.DrawOffset!=0)
         {
             float divisor=24f+12f*info.DrawOffset;
             offsetX=(GameMath.oaatHash(wx,0,wz)%12)/divisor;
             offsetZ=(GameMath.oaatHash(wx,1,wz)%12)/divisor;
         }
-        if (info.SizeAdjust!=0)
+        if (!info.Dynamic && info.SizeAdjust!=0)
         {
             float amount=Math.Abs(info.SizeAdjust);
             float change=(amount%1)*(GameMath.MurmurHash3Mod(-wx,0,wz,2000)/1000f-1);
             scale+=change;
             heightOffset=(int)amount*change;
         }
-        int rotation=info.Rotate ? GameMath.MurmurHash3Mod(wx,info.VaryY?y:0,wz,TesselationMetaData.randomRotMatrices.Length) : -1;
+        int rotation=!info.Dynamic && info.Rotate ? GameMath.MurmurHash3Mod(wx,info.VaryY?y:0,wz,TesselationMetaData.randomRotMatrices.Length) : -1;
         float[]? matrix=rotation<0 ? null : TesselationMetaData.randomRotMatrices[rotation];
         // The shader unwraps these chunk residues around the actual vertex.
         // A branch protruding into another section still belongs to this block.
@@ -208,17 +399,18 @@ internal sealed class VoxelModels
                     }
                     p.X+=offsetX; p.Z+=offsetZ;
                 }
-                int normalized=normalizedSunlight[CornerLight(light,face.LightSide,p,blockers)];
+                int normalized=normalizedSunlight[light];
                 int color=missing ? fallback : normalized|(face.Tint<<8);
                 int rgba=(color&0xffffff)|((v.Wind|shell)<<24);
-                if (footprint>1)
+                if (footprint>1 && !info.Dynamic)
                 {
                     // Stretch the unit cell across its measured footprint, preserving
                     // native heights and the original length of protruding parts.
                     p.X+=(x & -footprint)-x+Math.Clamp(p.X,0,1)*(footprint-1);
                     p.Z+=(z & -footprint)-z+Math.Clamp(p.Z,0,1)*(footprint-1);
                 }
-                mesh.AddVertexWithFlags(x+p.X,y+p.Y+heightOffset,z+p.Z,v.Uv.X,v.Uv.Y,rgba,(face.Flags & ~4095)|normal|owner);
+                mesh.AddVertexWithFlags(x+p.X,y+p.Y+heightOffset,z+p.Z,v.Uv.X,v.Uv.Y,rgba,
+                    (face.Flags & ~4095)|normal|owner|(v.Unshaded?UnshadedModelFlag:0));
             }
             mesh.AddQuadIndices(first);
         }
@@ -228,6 +420,25 @@ internal sealed class VoxelModels
     // The game may lazily tessellate a block. Only the render thread accesses its
     // manager; the worker consumes immutable geometry copied out of the result.
     public bool ResolveNext(out bool published)
+    {
+        // A street full of sculptures must not starve ordinary block models,
+        // and a long static bake must not hold up visible instance materials.
+        bool resolved;
+        if(instanceTurn)
+        {
+            resolved=ResolveInstance(out published);
+            if(!resolved) resolved=ResolveBlock(out published);
+        }
+        else
+        {
+            resolved=ResolveBlock(out published);
+            if(!resolved) resolved=ResolveInstance(out published);
+        }
+        if(resolved) instanceTurn=!instanceTurn;
+        return resolved;
+    }
+
+    private bool ResolveBlock(out bool published)
     {
         published=false;
         if (api==null || bake==null && !requests.TryDequeue(out bakingId)) return false;
@@ -330,9 +541,10 @@ internal sealed class VoxelModels
             for (int k=0;k<4;k++)
             {
                 int i=k switch {0=>primitive.A,1=>primitive.B,2=>primitive.C,_=>primitive.D};
-                int lightNormal=((mesh.Flags?[i]??0)>>13)&4095;
+                int nativeVertexFlags=(mesh.Flags?[i]??0)|(b.VertexFlags?.All??0);
+                int lightNormal=(nativeVertexFlags>>13)&4095;
                 v[k]=new(new(mesh.xyz[i*3],mesh.xyz[i*3+1],mesh.xyz[i*3+2]),new(mesh.Uv[i*2],mesh.Uv[i*2+1]),
-                    lightNormal==0 ? -1 : lightNormal,(byte)((uint)((mesh.Flags?[i]??0)|(b.VertexFlags?.All??0))>>25));
+                    lightNormal==0 ? -1 : lightNormal,(byte)((uint)nativeVertexFlags>>25),HasUnshadedNormal(nativeVertexFlags));
                 mid+=v[k].Uv*0.25f;
             }
             var normal=Vector3.Cross(v[1].Position-v[0].Position,v[2].Position-v[0].Position);
@@ -343,6 +555,9 @@ internal sealed class VoxelModels
             bool missing=page is <0 or >=8 || atlas.UnknownTexturePosition is {} unknown &&
                 unknown.atlasNumber==page && unknown.ContainsUV(mid.X,mid.Y);
             if (missing) MissingFaces++;
+            // Unknown dynamic material data is not permission to invent a
+            // grey replacement face over the native sculpture.
+            if(missing && Info(b.Id).Dynamic) continue;
             int flags=ModelFlag | (missing?0:page)<<PageShift | PackNormal(normal);
             if (!missing)
             {

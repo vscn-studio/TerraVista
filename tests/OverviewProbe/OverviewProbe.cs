@@ -441,9 +441,7 @@ public sealed class OverviewProbe : ModSystem
             return value;
         }
         float density = Fog("fogDensity"), minimum = Fog("fogMin");
-        int layerLocation = GL.GetUniformLocation(program, "fogLayer");
-        var layer = new float[] { float.NaN, float.NaN };
-        if (layerLocation >= 0) GL.GetUniform(program, layerLocation, layer);
+        float layerDensity=Fog("flatFogDensity");
         int shadowQuality=api.Settings.Int["shadowMapQuality"];
         var shadowMap=api.Render.FrameBuffers[(int)EnumFrameBuffer.ShadowmapFar];
         float shadowIntensity=Fog("shadowIntensity"),texelWidth=Fog("shadowMapWidthInv");
@@ -451,9 +449,9 @@ public sealed class OverviewProbe : ModSystem
             GL.GetUniformLocation(program,"shadowMapFar")>=0 && shadowIntensity>0 &&
             Math.Abs(shadowIntensity-api.Render.ShaderUniforms.DropShadowIntensity)<0.001f && Math.Abs(texelWidth*shadowMap.Width-1)<0.001f;
         passed = shadows && api.Settings.Int["cloudRenderMode"]==0 && lodPixels>0 && unattributed==0 && missing==0 &&
-            missingPositions==0 && density==0 && minimum==0 && layer[0]==0;
+            missingPositions==0 && density==0 && minimum==0 && layerDensity==0;
         var fb=api.Render.FrameBuffers[(int)EnumFrameBuffer.Primary];
-        pendingResult = FormattableString.Invariant($"scope={area.Scope} radius={radius} columns={area.Width*area.Depth} owned_total={owned} x={area.X}..{area.X+area.Width-1} z={area.Z}..{area.Z+area.Depth-1} corners=4/4 altitude={altitude} elapsed_s={timer.Elapsed.TotalSeconds:F1} framebuffer={fb.Width}x{fb.Height} depth_region={left},{bottom},{regionWidth},{regionHeight} clear_before={clear} empty_after={missing} fog_density={density} fog_min={minimum} fog_layer_density={layer[0]}");
+        pendingResult = FormattableString.Invariant($"scope={area.Scope} radius={radius} columns={area.Width*area.Depth} owned_total={owned} x={area.X}..{area.X+area.Width-1} z={area.Z}..{area.Z+area.Depth-1} corners=4/4 altitude={altitude} elapsed_s={timer.Elapsed.TotalSeconds:F1} framebuffer={fb.Width}x{fb.Height} depth_region={left},{bottom},{regionWidth},{regionHeight} clear_before={clear} empty_after={missing} fog_density={density} fog_min={minimum} fog_layer_density={layerDensity}");
         using var process=Process.GetCurrentProcess();
         pendingResult+=FormattableString.Invariant($" native={native} coverage_s={coveredAt:F2} stable_s={timer.Elapsed.TotalSeconds-coveredAt:F2} terrain_mib={terrainBytes>>20} peak_workingset_mib={process.PeakWorkingSet64>>20} native_shadow_quality={shadowQuality} shadow_frames={shadowFrames} shadow_sampler={shadows} clouds={api.Settings.Int["cloudRenderMode"]}");
         pendingResult+=FormattableString.Invariant($" fov={api.Settings.Int["fieldOfView"]} shadow_map_w={shadowMap.Width} shadow_intensity={shadowIntensity:F3} lod_pixels={lodPixels} native_pixels={nativePixels} unattributed_pixels={unattributed} missing_positions={missingPositions}");

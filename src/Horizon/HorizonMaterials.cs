@@ -12,7 +12,6 @@ internal sealed class HorizonMaterials : IDisposable
 {
     private const int Width=256;
     private const int Entries=16, OverlayFlag=1<<14;
-    public const int SkyWidth=64, SkyHeight=36;
     private readonly ICoreClientAPI api;
     private readonly bool[] resolved;
     public HorizonTextureCache Cache { get; private set; }
@@ -26,9 +25,6 @@ internal sealed class HorizonMaterials : IDisposable
     private readonly float[] table, row=new float[Width*4];
     private readonly HashSet<int> changed=[];
     private readonly int lookup;
-    private readonly int skyFramebuffer;
-    private long nextSkySample;
-    public bool SkyReady { get; private set; }
     private readonly int[] previousTextures=new int[16];
     private readonly int[] touched=new int[16];
     private int touchedCount;
@@ -48,51 +44,15 @@ internal sealed class HorizonMaterials : IDisposable
         int old=GL.GetInteger(GetPName.TextureBinding2D);
         lookup=GL.GenTexture();
         GL.BindTexture(TextureTarget.Texture2D,lookup);
-        // Material rows use texelFetch. The last rows can share the same sampler
-        // for a filtered sky image, even on a GPU with just 16 fragment units.
-        GL.TexImage2D(TextureTarget.Texture2D,0,PixelInternalFormat.Rgba32f,Width,height+SkyHeight,0,PixelFormat.Rgba,PixelType.Float,IntPtr.Zero);
+        GL.TexImage2D(TextureTarget.Texture2D,0,PixelInternalFormat.Rgba32f,Width,height,0,PixelFormat.Rgba,PixelType.Float,IntPtr.Zero);
         GL.TexSubImage2D(TextureTarget.Texture2D,0,0,0,Width,height,PixelFormat.Rgba,PixelType.Float,table);
         GL.TexParameter(TextureTarget.Texture2D,TextureParameterName.TextureMinFilter,(int)TextureMinFilter.Linear);
         GL.TexParameter(TextureTarget.Texture2D,TextureParameterName.TextureMagFilter,(int)TextureMagFilter.Linear);
         GL.BindTexture(TextureTarget.Texture2D,old);
-        int oldDraw=GL.GetInteger(GetPName.DrawFramebufferBinding);
-        skyFramebuffer=GL.GenFramebuffer();
-        GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer,skyFramebuffer);
-        GL.FramebufferTexture2D(FramebufferTarget.DrawFramebuffer,FramebufferAttachment.ColorAttachment0,TextureTarget.Texture2D,lookup,0);
-        GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer,oldDraw);
         GL.SamplerParameter(climateSampler,SamplerParameterName.TextureMagFilter,(int)TextureMagFilter.Linear);
         GL.SamplerParameter(climateSampler,SamplerParameterName.TextureMinFilter,(int)TextureMinFilter.NearestMipmapLinear);
     }
 
-    // Sample after the sky dome and before the sun disk, terrain and clouds.
-    public void SampleSky(FrameBufferRef scene)
-    {
-        long now=Environment.TickCount64;
-        if (now<nextSkySample || scene.Width<=0 || scene.Height<=0) return;
-        int read=GL.GetInteger(GetPName.ReadFramebufferBinding);
-        int draw=GL.GetInteger(GetPName.DrawFramebufferBinding);
-        GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer,scene.FboId);
-        int source=GL.GetInteger(GetPName.ReadBuffer);
-        bool scissor=GL.IsEnabled(EnableCap.ScissorTest);
-        try
-        {
-            GL.ReadBuffer(ReadBufferMode.ColorAttachment0);
-            GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer,skyFramebuffer);
-            if (scissor) GL.Disable(EnableCap.ScissorTest);
-            int row=table.Length/(Width*4);
-            GL.BlitFramebuffer(0,0,scene.Width,scene.Height,0,row,SkyWidth,row+SkyHeight,
-                ClearBufferMask.ColorBufferBit,BlitFramebufferFilter.Linear);
-            SkyReady=true;
-            nextSkySample=now+64;
-        }
-        finally
-        {
-            if (scissor) GL.Enable(EnableCap.ScissorTest);
-            GL.ReadBuffer((ReadBufferMode)source);
-            GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer,read);
-            GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer,draw);
-        }
-    }
     public void Include(int[] ids)
     {
         foreach (int id in ids)
@@ -294,5 +254,5 @@ internal sealed class HorizonMaterials : IDisposable
         GL.BindSampler(2,previousClimateSampler);
         GL.ActiveTexture((TextureUnit)previousUnit);
     }
-    public void Dispose() { swatches?.Dispose(); Cache.Dispose(); GL.DeleteFramebuffer(skyFramebuffer); GL.DeleteSampler(climateSampler); GL.DeleteTexture(lookup); }
+    public void Dispose() { swatches?.Dispose(); Cache.Dispose(); GL.DeleteSampler(climateSampler); GL.DeleteTexture(lookup); }
 }

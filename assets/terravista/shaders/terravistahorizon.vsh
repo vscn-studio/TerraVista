@@ -18,20 +18,21 @@ uniform vec3 cameraOffset;
 uniform vec3 eyeOffset;
 uniform float nativeRadius;
 uniform int reversedDepth;
-uniform int taauLow;
-uniform vec2 taauJitter;
 uniform vec2 nativePlanes;
-uniform vec3 sun;
-uniform vec2 terrainLight;
+uniform vec3 ambientLight;
+uniform float fogMin;
+uniform float fogDensity;
 uniform float outdoorLight;
 #include vertexflagbits.ash
 #include vertexwarp.vsh
 #include colormap.vsh
 #include terravistaclimate.ash
 #include shadowcoords.vsh
-#if SHADOWQUALITY > 0
-out float blockBrightness;
-#endif
+// Use the same light calculation and automatic frame uniforms as chunks.
+// The fragment stage evaluates shadow coordinates per pixel on merged faces.
+#define blockBrightness nativeBlockBrightness
+#include fogandlight.vsh
+#undef blockBrightness
 out vec3 relativePos;
 out vec3 eyePos;
 out vec3 shadowWorldPos;
@@ -39,13 +40,14 @@ out vec3 albedo;
 out vec3 localPos;
 flat out int faceMaterial;
 flat out vec3 faceNormal;
-flat out vec3 eyeNormal;
+out vec3 eyeNormal;
 flat out int modelFlags;
 flat out vec2 modelOwner;
 flat out float modelOwnerY;
 flat out int modelShell;
 flat out int faceMaps;
-out float modelLight;
+out vec3 nativeLight;
+out float nativeFog;
 out vec2 modelUv;
 flat out int lodStep;
 uniform int tileStep;
@@ -181,28 +183,18 @@ void main() {
         if(reversedDepth!=0) gl_Position.z=nativePlanes.x;
         return;
     }
-    if (taauLow!=0) {
-        gl_Position.xy+=taauJitter*gl_Position.w;
-        gl_Position.z=nativePlanes.x;
-    }
     eyeNormal = mat3(view) * faceNormal;
-    modelLight=max(max(terrainLight.x,0.5+0.5*dot(faceNormal,sun)),faceNormal.y*0.95);
-    // Merging coplanar faces must not change their lighting. Terrain shadows
-    // are sampled per fragment; a synthetic normal per rectangle creates seams.
-    calcShadowMapCoords(view,shadowPos);
-#if SHADOWQUALITY > 0
-    shadowCoordsFar.w*=smoothstep(0.0,0.03,shadowCoordsFar.z);
-    blockBrightness=0.0;
-#endif
-#if SHADOWQUALITY > 1
-    shadowCoordsNear.w*=smoothstep(0.0,0.03,shadowCoordsNear.z);
-#endif
     bool texturedModel=model && ((flags>>12)&7)!=7;
-    albedo=texturedModel ? vec3(color.r) : color.rgb;
+    // Cache models carry the configured skylight relative to open sky. Restore
+    // its native curve value before applying the game's daylight/point lights.
+    float skylight=(texturedModel ? color.r : model ? 1.0 : color.a)*outdoorLight;
+    nativeLight=applyLight(ambientLight,vec4(0.0,0.0,0.0,skylight),0,vec4(eyePos,1.0)).rgb;
+    nativeFog=getFogLevel(shadowPos,fogMin,fogDensity);
+    albedo=texturedModel ? vec3(1.0) : color.rgb;
     faceMaps=model ? (texturedModel ? int(round(color.g*255.0))|(int(round(color.b*255.0))<<8) : 0) : flags&65535;
     if (model && faceMaps!=0) {
         // Native seasonal noise and frost use the game's floating shader origin.
-        calcColorMapUvs(horizonClimate(faceMaps,relativePos.xz,position.y),truePos+vec4(playerpos,1.0),albedo.r,(attributes&15)!=0);
+        calcColorMapUvs(horizonClimate(faceMaps,relativePos.xz,position.y),truePos+vec4(playerpos,1.0),skylight,(attributes&15)!=0);
     } else {
         climateColorMapUv=seasonColorMapUv=vec2(-1.0);
         frostAlpha=seasonWeight=heretemp=0.0;

@@ -20,7 +20,7 @@ Press **V** in a world. You can switch tabs while editing. Select **Apply** to s
 
 | Tab | Settings | Takes effect |
 | --- | --- | --- |
-| Terrain | Render radius (256–36,864 blocks), preload distance (0–4,096 blocks), server requests, full-map loading, TAAU | In the current world |
+| Terrain | Render radius (256–36,864 blocks), preload distance (0–4,096 blocks), server requests, full-map loading | In the current world |
 | Textures | Distant texture optimization, caching, maximum and minimum resolution, screen-space scaling, mipmap filtering | In the current world |
 | Server | Terrain assistance, missing-column generation policy, maximum request distance, concurrent column requests | After restarting the server or reopening a singleplayer world |
 
@@ -31,8 +31,6 @@ Client settings are saved in `ModConfig/terravista.json`. The Server tab reads `
 Under **V → Server → Map pregeneration**, enter **0** for the full map or a radius in blocks for a square around the map centre. **Start / resume** and **Pause** take effect immediately. The progress bar shows completed columns and the number in flight. All players can view progress. Admins can control the task, which continues when the window closes.
 
 ## Commands
-
-**V → Terrain → TAAU** is enabled by default; click **Apply** to switch immediately. Opaque distant terrain is shaded at about 67% resolution and reconstructed using depth and previous frames. Native near terrain, UI and transparent water keep their existing paths. Motion may look temporarily softer and history buffers use additional VRAM. Unsupported drivers fall back automatically. The configuration key is `TaauEnabled`.
 
 - `.terravista` shows terrain coverage, server assistance and texture cache usage.
 - `.terravista distance 16384` sets the render radius to 16,384 blocks.

@@ -15,7 +15,8 @@ internal sealed class LightingChecks
     private Vec3d? anchor;
     private float pitch,yaw;
     private int stage,frames,originalShadows;
-    private bool initialized,restored,hourReady;
+    private bool initialized,restored,hourReady,originalSmooth;
+    private byte[]? originalSunlight;
 
     public void Hold(ICoreClientAPI api)
     {
@@ -35,6 +36,7 @@ internal sealed class LightingChecks
             anchor=player.Pos.XYZ.Clone();
             pitch=api.Input.MousePitch; yaw=api.Input.MouseYaw;
             originalShadows=api.Settings.Int["shadowMapQuality"];
+            originalSmooth=api.Settings.Bool["smoothShadows"];
             initialized=true;
             File.WriteAllText(Path.Combine(output,"lighting-audit.txt"),FormattableString.Invariant(
                 $"Camera fixed after timed route: feet={anchor.X:F4},{anchor.Y:F4},{anchor.Z:F4} pitch={pitch:F7} yaw={yaw:F7}; original_shadows={originalShadows}\n"));
@@ -60,14 +62,19 @@ internal sealed class LightingChecks
         }
         frames++;
         if(wait.Elapsed.TotalSeconds<1.5 || frames<8) return false;
-        string name=stage switch { 0=>"day",1=>"night",2=>"day-no-shadows",_=>"day-restored" };
+        string name=stage switch { 0=>"day",1=>"night",2=>"day-no-shadows",3=>"day-flat-lighting",_=>"day-restored" };
         Record(api,output,name,wait.Elapsed.TotalSeconds,frames);
         Save(output,$"lighting-{name}.png");
         switch(stage++)
         {
             case 0: SetStage(api,0,2); return false;
             case 1: SetStage(api,12,0); return false;
-            case 2: SetStage(api,12,originalShadows); return false;
+            case 2:
+                api.Settings.Bool["smoothShadows"]=false;
+                SetStage(api,12,originalShadows); return false;
+            case 3:
+                api.Settings.Bool["smoothShadows"]=originalSmooth;
+                SetStage(api,12,originalShadows); return false;
             default:
                 restored=true;
                 File.AppendAllText(Path.Combine(output,"lighting-audit.txt"),"Complete: daylight and original shadow setting restored.\n");
@@ -97,11 +104,11 @@ internal sealed class LightingChecks
     {
         if(!initialized || restored) return;
         api.SendChatMessage("/time set 12");
-        try { SetShadows(api,originalShadows); }
+        try { api.Settings.Bool["smoothShadows"]=originalSmooth; SetShadows(api,originalShadows); }
         finally { restored=true; }
     }
 
-    private static void Record(ICoreClientAPI api,string output,string name,double elapsed,int frames)
+    private void Record(ICoreClientAPI api,string output,string name,double elapsed,int frames)
     {
         var uniforms=api.Render.ShaderUniforms;
         string Vector(Vec3f v)=>FormattableString.Invariant($"{v.X:F6},{v.Y:F6},{v.Z:F6}");
@@ -109,6 +116,14 @@ internal sealed class LightingChecks
         object? Field(object? o,string field)=>o?.GetType().GetField(field,members)?.GetValue(o);
         var system=api.ModLoader.Systems.Single(s=>s.GetType().FullName=="TerraVista.TerraVistaSystem");
         var renderer=Field(Field(system,"horizon"),"renderer");
+        var models=Field(renderer,"models");
+        var sampledCurve=Field(models,"sunLevels") as byte[] ?? throw new InvalidOperationException("The model's native skylight curve is unavailable.");
+        originalSunlight??=(byte[])sampledCurve.Clone();
+        if(!sampledCurve.SequenceEqual(originalSunlight))
+            throw new InvalidOperationException("Changing native lighting settings changed the sampled skylight curve.");
+        int openLevel=(int)(models?.GetType().GetProperty("OpenSkyLevel",members)?.GetValue(models)??-1);
+        if(openLevel!=Math.Clamp(api.World.SunBrightness,0,31))
+            throw new InvalidOperationException("Fallback models do not use the native world's open-sky level.");
         var shader=Field(renderer,"shader") as IShaderProgram;
         var modelShader=Field(renderer,"modelColorShader") as IShaderProgram;
         float Read(IShaderProgram? program,string uniform)
@@ -120,7 +135,9 @@ internal sealed class LightingChecks
             return value;
         }
         File.AppendAllText(Path.Combine(output,"lighting-audit.txt"),FormattableString.Invariant(
-            $"stage={name} settled_seconds={elapsed:F3} settled_frames={frames} hour={api.World.Calendar.HourOfDay:F6} gameSunBrightness={api.World.SunBrightness} daylight={api.World.Calendar.DayLightStrength:F6} shadows={api.Settings.Int["shadowMapQuality"]} shader_program={shader?.ProgramId??0} shader_outdoorLight={Read(shader,"outdoorLight"):F6} model_outdoorLight={Read(modelShader,"outdoorLight"):F6} shader_shadowIntensity={Read(shader,"shadowIntensity"):F6} ambient={Vector(api.Ambient.BlendedAmbientColor)} light_vector={Vector(uniforms.LightPosition3D)} sun_vector={Vector(uniforms.SunPosition3D)} sun_normalized={Vector(api.World.Calendar.SunPositionNormalized)} native_shadowIntensity={uniforms.DropShadowIntensity:F6}\n"));
+            $"model_open_sky_level={openLevel} sampled_skylight_unchanged=true\n"));
+        File.AppendAllText(Path.Combine(output,"lighting-audit.txt"),FormattableString.Invariant(
+            $"stage={name} settled_seconds={elapsed:F3} settled_frames={frames} hour={api.World.Calendar.HourOfDay:F6} gameSunBrightness={api.World.SunBrightness} daylight={api.World.Calendar.DayLightStrength:F6} shadows={api.Settings.Int["shadowMapQuality"]} smoothShadows={api.Settings.Bool["smoothShadows"]} ssaoQuality={api.Settings.Int["ssaoQuality"]} shader_program={shader?.ProgramId??0} shader_outdoorLight={Read(shader,"outdoorLight"):F6} model_outdoorLight={Read(modelShader,"outdoorLight"):F6} shader_shadowIntensity={Read(shader,"shadowIntensity"):F6} ambient={Vector(api.Ambient.BlendedAmbientColor)} light_vector={Vector(uniforms.LightPosition3D)} sun_vector={Vector(uniforms.SunPosition3D)} sun_normalized={Vector(api.World.Calendar.SunPositionNormalized)} native_shadowIntensity={uniforms.DropShadowIntensity:F6}\n"));
     }
 
     private static void Save(string output,string name)

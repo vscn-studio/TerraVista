@@ -6,13 +6,10 @@ in vec3 albedo;
 in vec3 localPos;
 flat in int faceMaterial;
 flat in vec3 faceNormal;
-flat in vec3 eyeNormal;
+in vec3 eyeNormal;
 uniform sampler2D materialTable;
 uniform sampler2D horizonDepth;
 uniform int depthPass;
-uniform int taauLow;
-uniform vec2 taauJitter;
-uniform vec2 renderSize;
 uniform sampler2D colorAtlas;
 uniform sampler2D atlas0;
 uniform sampler2D atlas1;
@@ -32,15 +29,15 @@ flat in vec2 modelOwner;
 flat in float modelOwnerY;
 flat in int modelShell;
 flat in int faceMaps;
-in float modelLight;
+in vec3 nativeLight;
+in float nativeFog;
+#if SHADOWQUALITY > 0
+in float nativeBlockBrightness;
+#endif
 in vec2 modelUv;
-uniform sampler2D liquidDepth;
 uniform sampler2D nativeSections;
 uniform vec2 nativeCamera;
 uniform vec2 depthProjection;
-uniform float underwater;
-uniform vec2 frameSize;
-uniform vec2 skySize;
 flat in int lodStep;
 uniform vec4 fogColor;
 #define rgbaFog fogColor
@@ -50,6 +47,7 @@ uniform vec4 fogColor;
 #define in
 #include fogandlight.fsh
 #undef in
+#include underwatereffects.fsh
 #define out
 #define shadowCoordsFar pixelShadowFar
 #define shadowCoordsNear pixelShadowNear
@@ -94,14 +92,7 @@ vec4 sprite(int page,vec2 uv,vec2 dx,vec2 dy) {
 }
 uniform float fogMin;
 uniform float fogDensity;
-uniform vec2 fogLayer;
-uniform vec3 ambientLight;
 uniform float outdoorLight;
-#if DYNLIGHTS > 0
-const float lightContrast=1.05;
-#else
-const float lightContrast=1.0;
-#endif
 uniform vec3 waterPhase;
 uniform float rainIntensity;
 uniform vec2 waterWind;
@@ -109,11 +100,8 @@ uniform vec3 foamOrigin;
 uniform vec3 playerpos;
 uniform vec3 sunPosition;
 uniform vec3 reflectColor;
-uniform vec3 murkColor;
 uniform float sunSpecular;
 uniform float windSpeed;
-uniform vec2 terrainLight;
-uniform vec3 sun;
 uniform float radius;
 uniform float nativeRadius;
 uniform int overview;
@@ -181,8 +169,10 @@ vec4 cachedFace(int flags,vec2 uv,float footprint,vec2 axis) {
     if (cacheSettings.z>0.0)
         level=clamp(max(level,log2(max(1.0,cell*footprint))),0.0,cacheSettings.w);
     else level=floor(level+0.5);
-    // At fractional LOD both bilinear footprints must stay inside this cell.
-    float inset=0.5*exp2(ceil(level))/cell;
+    // Mips are aligned to the power-of-two cell grid and use the native
+    // nearest-within-mip sampler. Keep coordinates at base-level texel centres;
+    // a ceil(level) inset made UVs jump whenever the selected mip changed.
+    float inset=0.5/cell;
     int slot=(flags>>15)-1;
     vec2 origin=vec2(slot%grid,slot/grid);
     int taps=axis==vec2(0.0) || level>=cacheSettings.w ? 1 : 4;
@@ -209,6 +199,16 @@ float spriteFootprint(vec2 dx,vec2 dy) {
 float requestedWidth(float footprint,float width) {
     float upper=textureRange.x>0.0 ? min(textureRange.x,width) : width;
     return textureRange.z>0.0 ? clamp(1.0/max(0.000001,footprint),min(textureRange.y,upper),upper) : upper;
+}
+
+// With an uncapped texture setting, keep the original atlas through the native
+// view edge and hand detail to the distant cache over two tile widths. This
+// avoids a hard blur step at the first pixel outside native chunks. Explicit
+// texture caps remain authoritative and skip this quality override.
+float nativeTextureWeight(float distance) {
+    if (textureRange.x!=0.0) return 0.0;
+    float band=max(64.0,nativeRadius*0.25);
+    return 1.0-smoothstep(nativeRadius,nativeRadius+band,distance);
 }
 
 // RGB and coverage are independent. Native alpha still shapes leaves, ice,
@@ -305,13 +305,14 @@ vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shad
     if ((flags&32)!=0) {
         isWater=true;
         float waterFootprint=spriteFootprint(dx,dy);
+        float nativeWeight=nativeTextureWeight(length(relativePos.xz));
         vec2 flow=texelFetch(materialTable,ivec2((index&240)+14,at.y),0).xy;
         if (normal.y<0.5) flow=vec2(0,-min(0.65,length(flow)));
         float detail=1.0-smoothstep(1.0,3.0,max(length(dx),length(dy)));
         vec3 pos=relativePos+foamOrigin;
         vec4 tex=vec4(0.0);
         float waterSourceWidth=max(size.x*textureSize(atlas0,0).x,size.y*textureSize(atlas0,0).y);
-        bool useMean=textureRange.x>=0.0 && sub>0 && requestedWidth(waterFootprint,waterSourceWidth)<=1.0;
+        bool useMean=nativeWeight<=0.0 && textureRange.x>=0.0 && sub>0 && requestedWidth(waterFootprint,waterSourceWidth)<=1.0;
         if (useMean) {
             vec4 mean=texelFetch(materialTable,spriteAddress(sub)+ivec2(3,0),0);
             useMean=mean.w>0.5;
@@ -332,10 +333,16 @@ vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shad
         float stretch=min(1.0,0.5/max(0.0001,max(length(dx),length(dy))));
         vec2 gx=dx*size*stretch,gy=dy*size*stretch;
         tex=sprite(page,rect.xy+uv*size,gx,gy);
-        tex.rgb=regionColor(sub,0,page,rect.xy,size,uv,waterFootprint,tex.rgb);
+        if (nativeWeight<1.0) {
+            vec3 reducedTex=regionColor(sub,0,page,rect.xy,size,uv,waterFootprint,tex.rgb);
+            tex.rgb=mix(reducedTex,tex.rgb,nativeWeight);
+        }
         if (flow==vec2(0.0)) {
             vec4 reverse=sprite(page,rect.xy+(1.0-uv)*size,-gx,-gy);
-            reverse.rgb=regionColor(sub,0,page,rect.xy,size,1.0-uv,waterFootprint,reverse.rgb);
+            if (nativeWeight<1.0) {
+                vec3 reducedReverse=regionColor(sub,0,page,rect.xy,size,1.0-uv,waterFootprint,reverse.rgb);
+                reverse.rgb=mix(reducedReverse,reverse.rgb,nativeWeight);
+            }
             tex=mix(reverse,tex,weight);
         }
         }
@@ -344,7 +351,7 @@ vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shad
         float fresnel=max(0.2,0.01+4.5*pow(max(0.0,1.0+dot(eye,normal)),3.0));
         float mappedAlpha=tex.a*tint.a;
         float viewAlpha=min(1.5,fresnel)*0.8*(normal.y<0.5 ? 1.0/3.0 : 1.0);
-        vec3 sunlight=ambientLight*(outdoorLight*lightContrast);
+        vec3 sunlight=nativeLight;
         vec3 water=tex.rgb*tint.rgb*sunlight*shadow;
 #if FOAMEFFECT > 0
         float alpha=mappedAlpha*(viewAlpha+max(0.0,mappedAlpha-0.4));
@@ -364,7 +371,7 @@ vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shad
 #if SHADOWQUALITY > 0
         weightSpec*=pow(shadow,4.0)*clamp(1.5*shadowIntensity,0.0,1.0);
 #endif
-        water=mix(water,mix(reflectColor,fogColor.rgb,haze),weightSpec);
+        water=mix(water,applyFog(vec4(reflectColor,1.0),haze).rgb,weightSpec);
         alpha+=max(0.0,scatter/((12.0-8.0*min(1.0,windSpeed))*clamp(fresnel,0.5,1.0)))+weightSpec*spec*0.5;
         if (rainIntensity>0.001 && normal.y>0.5 && detail>0.0) {
             vec2 rp=pos.xz*(5.0*rainIntensity), cell=floor(rp);
@@ -383,15 +390,7 @@ vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shad
 #endif
         if (flow!=vec2(0.0)) alpha*=1.2*length(flow);
         opacity=clamp(alpha+haze,0.0,1.0);
-        vec3 surface=mix(water,fogColor.rgb,haze);
-        if (normal.y>0.5 && underwater<0.7) {
-            float bed=texelFetch(horizonDepth,ivec2(gl_FragCoord.xy),0).r;
-            float murk=clamp((bed+eyePos.z)*350.0/zFar,0.0,1.0);
-            float absorbed=(1.0-opacity)*murk;
-            surface=(surface*opacity+murkColor*0.4*absorbed)/max(0.00001,opacity+absorbed);
-            opacity+=absorbed;
-        }
-        return surface;
+        return applySpheresFog(applyFog(vec4(water,opacity),haze),haze,relativePos).rgb;
     }
 #endif
     // Explicit derivatives preserve tiling on greedy quads. Limit the far mip footprint
@@ -402,30 +401,39 @@ vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shad
     vec2 sourceSize=size*vec2(textureSize(atlas0,0));
     float sourceWidth=max(sourceSize.x,sourceSize.y);
     float wanted=textureRange.x<0.0 ? 1e5 : requestedWidth(footprint,sourceWidth);
-    float nativeWeight=0.0;
+    float nativeWeight=nativeTextureWeight(length(relativePos.xz));
     if (cached && textureNativeDetail>0.0) {
         float cell=float(textureSize(atlas7,0).x/16);
-        nativeWeight=1.0-smoothstep(0.5,1.0,cell*footprint);
+        nativeWeight=max(nativeWeight,1.0-smoothstep(0.5,1.0,cell*footprint));
     }
-    vec4 tex;
-    // The per-face material table also covers opaque sprites outside the cache.
-    // A fixed 1x1 selection needs no private atlas or source texture fetch.
-    if ((flags&1024)!=0 && sourceWidth>4.0 && wanted<=4.0 && sub>0 && texelFetch(materialTable,spriteAddress(sub)+ivec2(1,0),0).w>0.5) tex=vec4(average,1.0);
-    else if ((flags&1024)!=0 && (textureAverageAllowed>1.5 || textureAverageAllowed>0.0 && footprint>=1.8)) tex=vec4(average,1.0);
-    else if (!cached || nativeWeight>=1.0) tex=sampleFace(page,rect.xy,size,worldUV,gx,gy,axis);
-    else {
-        tex=cachedFace(flags,worldUV,footprint,axis);
-        if (nativeWeight>0.0) tex=mix(tex,sampleFace(page,rect.xy,size,worldUV,gx,gy,axis),nativeWeight);
+    vec4 tex, nativeTex=vec4(average,1.0);
+    if (nativeWeight>=1.0) {
+        tex=sampleFace(page,rect.xy,size,worldUV,gx,gy,axis);
+        nativeTex=tex;
+    } else {
+        // Opaque palette levels need no atlas fetch. Select the complete distant
+        // representation independently of the blend weight, including in the band.
+        bool paletteOnly=(flags&1024)!=0 &&
+            ((sourceWidth>4.0 && wanted<=4.0 && sub>0 && texelFetch(materialTable,spriteAddress(sub)+ivec2(1,0),0).w>0.5) ||
+             textureAverageAllowed>1.5 || textureAverageAllowed>0.0 && footprint>=1.8);
+        if (paletteOnly) tex=vec4(average,1.0);
+        else if (cached) tex=cachedFace(flags,worldUV,footprint,axis);
+        else tex=sampleFace(page,rect.xy,size,worldUV,gx,gy,axis);
+        if (nativeWeight>0.0)
+            nativeTex=!cached && !paletteOnly ? tex : sampleFace(page,rect.xy,size,worldUV,gx,gy,axis);
     }
-    opacity=tex.a;
-    if ((flags&16)!=0 && tex.a<0.25) discard;
-    vec3 filtered=mix(tex.rgb,average,smoothstep(0.85,1.8,minor));
-    if (textureRange.x>=0.0) {
-        // The private opaque atlas handles the intermediate levels. Other
-        // materials can use their native rectangle all the way to this palette.
-        if (!cached || wanted<8.0)
-            filtered=regionColor(sub,0,page,rect.xy,size,fract(worldUV),footprint,tex.rgb);
-        else filtered=tex.rgb;
+    opacity=mix(tex.a,nativeTex.a,nativeWeight);
+    if ((flags&16)!=0 && opacity<0.25) discard;
+    vec3 filtered=tex.rgb;
+    if (nativeWeight<1.0) {
+        filtered=mix(tex.rgb,average,smoothstep(0.85,1.8,minor));
+        if (textureRange.x>=0.0) {
+            // Complete the palette/average reduction before mixing. Skipping it
+            // for any nonzero native weight made its final colour pop at zero.
+            filtered=(!cached || wanted<8.0) ?
+                regionColor(sub,0,page,rect.xy,size,fract(worldUV),footprint,tex.rgb) : tex.rgb;
+        }
+        if (nativeWeight>0.0) filtered=mix(filtered,nativeTex.rgb,nativeWeight);
     }
     if ((flags & 16384)!=0 && (modelFlags & (1<<19))==0) {
         // Vintage Story stores the grass side and top side by side, over a
@@ -437,7 +445,10 @@ vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shad
         vec2 extent=(layer.zw-layer.xy)*vec2(0.5,1.0);
         vec2 uv0=layer.xy+vec2(side==0?extent.x:0.0,0.0);
         vec4 grass=sampleGrass(grassPage,uv0,extent,worldUV,gx,gy,axis);
-        grass.rgb=regionColor(int(overlayInfo.x)>>8,side==0 ? 2 : 1,grassPage,uv0,extent,fract(worldUV),footprint,grass.rgb);
+        if (nativeWeight<1.0) {
+            vec3 reduced=regionColor(int(overlayInfo.x)>>8,side==0 ? 2 : 1,grassPage,uv0,extent,fract(worldUV),footprint,grass.rgb);
+            grass.rgb=mix(reduced,grass.rgb,nativeWeight);
+        }
         return mix(filtered,getColorMapped(colorAtlas,grass).rgb,grass.a);
     }
     return getColorMapped(colorAtlas,vec4(filtered,1.0)).rgb;
@@ -462,21 +473,28 @@ void main() {
     vec2 uv=model ? modelUv : abs(faceNormal.y)>0.5 ? vec2(-worldPos.x,-faceNormal.y*worldPos.z) :
         (abs(faceNormal.x)>abs(faceNormal.z) ? vec2(-faceNormal.x*worldPos.z,-worldPos.y) : vec2(faceNormal.z*worldPos.x,-worldPos.y));
     vec2 dx=dFdx(uv),dy=dFdy(uv);
+    // As in native chunkopaque, derivatives for unshaded model SSAO must be
+    // evaluated before any depth/ownership/alpha discard diverges the quad.
+    vec3 normal=eyeNormal;
+#if !defined(depthPass) || depthPass == 2
+    if (model && (modelFlags&(1<<25))!=0)
+        normal=normalize(cross(dFdx(eyePos),dFdy(eyePos)));
+#endif
     // The short-range native projection can quantize a far cave floor,
     // ceiling and ground to the same depth. Compare their actual distances.
     float eyeDepth=-eyePos.z;
     float invZ=1.0/max(0.01,eyeDepth);
     vec2 depthGradient=vec2(dFdx(invZ),dFdy(invZ));
-    if (depthPass==1 && eyeDepth<256.0 && underwater>=0.7) discard;
-    if (depthPass!=1 && taauLow==0 && eyeDepth>=256.0 &&
+    if (depthPass==1 && eyeDepth<256.0 && cameraUnderwater>=0.7) discard;
+    if (depthPass!=1 && eyeDepth>=256.0 &&
         eyeDepth>texelFetch(horizonDepth,ivec2(gl_FragCoord.xy),0).r+max(0.001,eyeDepth*0.000001)) discard;
     vec2 owner=model ? modelOwner : relativePos.xz-faceNormal.xz*0.003;
     if (any(lessThan(owner,worldBounds.xy)) || any(greaterThanEqual(owner,worldBounds.zw))) discard;
     ivec2 cell=ivec2(floor((owner+coverageCamera)/32.0));
     if (any(lessThan(cell,ivec2(0))) || any(greaterThanEqual(cell,textureSize(coverageMap,0)))) discard;
-    int ownerCode=int(round(texelFetch(coverageMap,cell,0).r*65535.0))&7;
-    if (ownerCode==0 || (1<<(ownerCode-1))!=lodStep) discard;
-    bool waterTop=!model && (modelFlags&(1<<17))!=0 && faceNormal.y>0.5 && underwater<0.7;
+    int ownerStep=int(round(texelFetch(coverageMap,cell,0).r*255.0));
+    if (ownerStep!=lodStep) discard;
+    bool waterTop=!model && (modelFlags&(1<<17))!=0 && faceNormal.y>0.5 && cameraUnderwater<0.7;
     // Opaque chunk pools may be ready while the water pool is still missing.
     // Only the actual liquid prepass may take ownership of these pixels.
     if (!waterTop && nativeOwns(owner,model ? modelOwnerY : localPos.y-faceNormal.y*0.003,model)) discard;
@@ -533,70 +551,54 @@ void main() {
         OITreveal=vec4(eyeDepth);
         return;
     }
-    // The low-resolution TAAU colour pass must preserve cutout holes too;
-    // otherwise a leaf can write opaque colour where exact full-res depth is sky.
-    if (depthPass==2 && taauLow!=0 && !model && (modelFlags&(1<<16))!=0 && cutoutHole(uv,dx,dy)) discard;
-    float distanceToEye=length(eyePos);
-    float depth = min(distanceToEye, 250.0);
-    float opticalDepth = depth * (fogDensity + max(0.0, -fogLayer.x * fogLayer.y / 60.0));
-    float layerDepth = (relativePos.y - fogLayer.y) * fogLayer.x;
-    float weather = 1.0 - exp(-max(0.0, max(opticalDepth, layerDepth)));
-    float proximity=clamp((8.0-depth)/8.0,0.0,0.9);
-    float nativeFog=clamp(fogMin+max(min(0.04,weather),weather-proximity),0.0,1.0);
+    // Match the exact-depth prepass for cutout foliage.
+    if (depthPass==2 && !model && (modelFlags&(1<<16))!=0 && cutoutHole(uv,dx,dy)) discard;
     setFaceClimate(model);
     calcShadowMapCoords(mat4(1.0),vec4(shadowWorldPos,1.0));
 #if SHADOWQUALITY > 0
     shadowCoordsFar=pixelShadowFar;
-    shadowCoordsFar.w*=smoothstep(0.0,0.03,shadowCoordsFar.z);
-    blockBrightness=0.0;
+    if (shadowCoordsFar.z<=0.0) shadowCoordsFar.w=0.0;
+    blockBrightness=nativeBlockBrightness;
 #endif
 #if SHADOWQUALITY > 1
     shadowCoordsNear=pixelShadowNear;
-    shadowCoordsNear.w*=smoothstep(0.0,0.03,shadowCoordsNear.z);
+    if (shadowCoordsNear.z<=0.0) shadowCoordsNear.w=0.0;
 #endif
     float shadow=getBrightnessFromShadowMap();
-#if SHADOWQUALITY > 0
-    float cascades=shadowCoordsFar.w;
-#if SHADOWQUALITY > 1
-    cascades+=shadowCoordsNear.w;
-#endif
-    shadow=min(shadow,terrainVisibility(relativePos.xz,localPos.y,sun,cascades));
-#endif
     if (model) {
-        if (knownSprite) {
+        float nativeWeight=nativeTextureWeight(length(relativePos.xz));
+        if (knownSprite && nativeWeight<1.0) {
             vec2 extent=modelRect.zw-modelRect.xy;
-            modelTex.rgb=regionColor(faceMaterial,0,(modelFlags>>18)&7,modelRect.xy,extent,
+            vec3 nativeTex=modelTex.rgb;
+            vec3 reducedTex=regionColor(faceMaterial,0,(modelFlags>>18)&7,modelRect.xy,extent,
                 (uv-modelRect.xy)/extent,spriteFootprint(dx/extent,dy/extent),modelTex.rgb);
+            modelTex.rgb=mix(reducedTex,nativeTex,nativeWeight);
         }
         vec4 mapped=getColorMapped(colorAtlas,modelTex);
         surface=texturedModel ? mapped.rgb*albedo : albedo;
         opacity=mapped.a;
     } else surface=surfaceColor(faceNormal,uv,dx,dy,nativeFog,shadow,isWater,opacity);
-    // Model vertex red stores skylight normalized against the brightest curve
-    // value, so current day/night brightness is applied just like terrain.
-    float sunlight=outdoorLight;
-    vec3 normal=eyeNormal;
-    float light=modelLight;
-    vec3 lit=isWater ? surface : surface*ambientLight*(sunlight*lightContrast*min(light,shadow)*terrainLight.y);
-    vec3 color=isWater ? lit : mix(lit,fogColor.rgb,nativeFog);
-    if (depthPass==2 && underwater<0.7 && nativeWaterRange) {
-        vec2 screenUv=gl_FragCoord.xy/renderSize-taauJitter*0.5;
+    // Match chunkopaque's directional brightness and fog/shadow helper. The
+    // game controls ambient light, dynamic lights, night vision and contrast.
+#if SHADOWQUALITY > 0
+    float minNormalShade=0.34+(1.0-shadowIntensity)/8.0;
+#else
+    float minNormalShade=0.45;
+#endif
+    float normalBrightness=model && (modelFlags&(1<<25))!=0 ? 1.0 :
+        getBrightnessFromNormal(faceNormal,1.0,minNormalShade);
+    float murkiness=0.0;
+    if (depthPass==2 && cameraUnderwater<0.7 && nativeWaterRange) {
+        vec2 screenUv=gl_FragCoord.xy/frameSize;
         float liquid=max(texture(liquidDepth,screenUv).r,
             texture(liquidDepth,screenUv+vec2(0,3)/frameSize).r);
-        float nativeZ=depthProjection.y/(liquid*2.0-1.0+depthProjection.x);
-        if (liquid<1.0) color=mix(color,murkColor*0.4,clamp((eyeDepth-nativeZ)*350.0/zFar,0.0,1.0));
+        // Native murkiness uses depth normalized by zFar. The distant depth
+        // range is compressed, so supply its exact eye depth to that calculation.
+        if (liquid<1.0) murkiness=clamp(max(0.0,eyeDepth/zFar-linearDepth(liquid))*350.0,0.0,1.0);
     }
-    float extra=distanceToEye-max(nativeRadius,250.0);
-    if (overview==0 && underwater<0.7 && extra>0.0 && skySize.x>0.0) {
-        vec2 tableSize=vec2(textureSize(materialTable,0));
-        vec2 skyPixel=clamp((gl_FragCoord.xy/renderSize-taauJitter*0.5)*skySize,vec2(0.5),skySize-0.5);
-        skyPixel.y+=tableSize.y-skySize.y;
-        vec3 sky=textureLod(materialTable,skyPixel/tableSize,0.0).rgb;
-        float extinction=0.000055+0.025*max(0.0,fogDensity);
-        float air=1.0-exp(-extra*extinction);
-        color=mix(color,sky,air);
-        nativeFog+=(1.0-nativeFog)*air;
-    }
+    vec3 color=isWater ? surface : applyFogAndShadowFromBrightness(
+        vec4(surface*nativeLight,opacity),clamp(nativeFog-50.0*murkiness,0.0,1.0),min(normalBrightness,shadow),shadowWorldPos).rgb;
+    color=applyUnderwaterEffects(color,murkiness);
     if (depthPass==3) {
         if (opacity<=0.001) discard;
         float clipDepth=(gl_FragCoord.z*2.0-1.0)/gl_FragCoord.w;
@@ -604,18 +606,8 @@ void main() {
     } else {
         OITreveal=vec4(color,1.0);
         outReveal=vec4(0.0,0.0,0.0,1.0);
-        float reactive=0.0;
-        if (taauLow!=0) {
-            int modelCut=(modelFlags>>12)&7;
-            reactive=model ? (((modelFlags&(1<<22))!=0 || modelCut>0 && modelCut<7) ? 1.0 : 0.0) :
-                ((modelFlags&(1<<16))!=0 ? 1.0 : 0.0);
-        }
         float leaves=model && (modelFlags&(1<<22))!=0 ? 1.0 : 0.0;
-        // Private TAAU target carries both flags; the final resolve restores
-        // the native leaves marker so cutout reactivity cannot alter SSAO.
-        outGlow=vec4(normal,taauLow!=0 ? reactive+2.0*leaves : leaves);
-        // TAAU reconstructs eye X/Y from the full-resolution depth. Its
-        // private RG32F target stores only positive eye depth and fog.
-        OITaccumulation0=taauLow!=0 ? vec4(eyeDepth,2.0*nativeFog,0,0) : vec4(eyePos,2.0*nativeFog);
+        outGlow=vec4(normal,leaves);
+        OITaccumulation0=vec4(eyePos,2.0*nativeFog+murkiness);
     }
 }

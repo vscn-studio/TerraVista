@@ -4,7 +4,7 @@ namespace TerraVista;
 
 internal sealed record TileGeometry(HorizonTile Tile, MeshData? SourceMesh, int MinY, int MaxY,
     int SurfaceTriangles, ColumnPos Witness, int WitnessY, bool Complete = true, bool Volumetric = false,
-    byte[]? ColumnCoverage = null, int[]? Revisions = null,bool Lightweight=false,GpuGeometry? Packed=null,TileDrawData? DrawData=null,bool Survey=false,byte[]? SampleSteps=null,ushort[]? ColumnHeights=null)
+    byte[]? ColumnCoverage = null, int[]? Revisions = null,bool Lightweight=false,GpuGeometry? Packed=null,TileDrawData? DrawData=null,bool Survey=false,byte[]? SampleSteps=null)
 {
     public MeshData Mesh=>SourceMesh??throw new InvalidOperationException("Tile already packed for the GPU.");
 }
@@ -117,7 +117,6 @@ internal static class SurfaceMesher
         if (volume!=null) { wx=volume.Witness.X*32; wz=volume.Witness.Z*32; }
         var owned=new byte[cols*cols];
         var sampleSteps=new byte[cols*cols];
-        var heights=volume?.ColumnHeights ?? new ushort[cols*cols];
         bool complete=true;
         for (int z=0;z<cols;z++)
         for (int x=0;x<cols;x++)
@@ -125,7 +124,6 @@ internal static class SurfaceMesher
             int px=tile.X+x*32,pz=tile.Z+z*32;
             if (volumetric[z*cols+x]) sampleSteps[z*cols+x]=1;
             var col=sampler.At(px,pz);
-            if (col!=null) heights[z*cols+x]=(ushort)col.Sample(16,16).Height;
             if ((uint)px>=mapX || (uint)pz>=mapZ || col!=null) owned[z*cols+x]=volume?.ColumnCoverage?[z*cols+x]??2;
             else complete=false;
         }
@@ -143,6 +141,7 @@ internal static class SurfaceMesher
         void Quad(int start) { mesh.AddQuadIndices(start); faces++; }
         void Top(int x0,int z0,int x1,int z1,SurfacePoint p)
         {
+            if(models?.Info(Math.Abs(p.Material)) is {Dynamic:true} or {Hidden:true}) return;
             axis=0;
             float y=SurfaceY(p);
             int color=Color(p.Rgb),start=mesh.VerticesCount,material=Math.Abs(p.Material);
@@ -153,6 +152,7 @@ internal static class SurfaceMesher
         }
         void Walls(int x,int z,int size,SurfacePoint p)
         {
+            if(models?.Info(Math.Abs(p.Material)) is {Dynamic:true} or {Hidden:true}) return;
             float y=SurfaceY(p);
             if (y==0) return;
             for (int side=0;side<4;side++)
@@ -305,6 +305,7 @@ internal static class SurfaceMesher
                     return;
                 }
                 if (c.Height==0) return;
+                if (models?.Info(c.Material) is {Hidden:true}) return;
                 int y=(int)c.Height, baseY=c.Base, mat=c.Material, color=Color(c.Rgb);
                 int x1=x0+size,z1=z0+size;
                 if (witnessY==0) { wx=tile.X+x0; wz=tile.Z+z0; witnessY=y; }
@@ -316,7 +317,7 @@ internal static class SurfaceMesher
                     for (int x=x0;x<x1;x++)
                     for (int h=baseY;h<y;h++)
                     {
-                        int wx=tile.X+x,wz=tile.Z+z,occ=0,blockers=0;
+                        int wx=tile.X+x,wz=tile.Z+z,occ=0;
                         bool detail=info.Collapse==default;
                         for (int side=0;side<6;side++)
                         {
@@ -325,12 +326,10 @@ internal static class SurfaceMesher
                             int id=neighbour?.CoverBlockAt(ax,h+(side==0?1:side==5?-1:0),az)??0;
                             if (models.CullsFace(id,mat,side,false)) occ|=1<<side;
                             var next=models.Info(id);
-                            if (id==-1 || next.Occludes || next.Cutout) blockers|=1<<side;
                             if (side<5 && id!=-1 && !next.Occludes && next.Collapse!=info.Collapse) detail=true;
                         }
                         if (occ==63) continue;
-                        int shade=info.Cutout ? VoxelModels.CanopyLight((int)col.CoverAt(x,z).Height-h-1,blockers) : 255;
-                        if (!models.Append(mesh,tile,mat,x,h,z,occ,fineModels && step<=2 && detail,shade,color,blockers:info.Cutout?blockers:0))
+                        if (!models.Append(mesh,tile,mat,x,h,z,occ,fineModels && step<=2 && detail,255,color))
                             owned[(z>>5)*cols+(x>>5)]=1;
                     }
                     topTriangles+=(mesh.IndicesCount-before)/3;
@@ -373,6 +372,6 @@ internal static class SurfaceMesher
             }
         }
         return new(tile,mesh,low==int.MaxValue?0:low,high,topTriangles,ColumnPos.At(wx,wz),witnessY,complete,volume!=null,
-            complete && !owned.AsSpan().Contains((byte)1) ? null : owned,SampleSteps:sampleSteps,ColumnHeights:heights);
+            complete && !owned.AsSpan().Contains((byte)1) ? null : owned,SampleSteps:sampleSteps);
     }
 }

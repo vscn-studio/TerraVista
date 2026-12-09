@@ -31,8 +31,8 @@ internal sealed class HorizonOwnership
         bytes=0;
         if (width<=0 || height<=0) return false;
         long pixels=(long)width*height;
-        if (pixels>Array.MaxLength/(4L*sizeof(ushort))) return false;
-        bytes=(int)(pixels*4*sizeof(ushort));
+        if (pixels>Array.MaxLength/4) return false;
+        bytes=(int)(pixels*4);
         return true;
     }
 

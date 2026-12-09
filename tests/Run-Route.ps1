@@ -17,13 +17,12 @@ param(
     [ValidateSet(16384,32768)][int]$Radius=32768,
     [ValidateRange(1,3)][int]$Shadows=1,
     [ValidateRange(32,1024)][int]$NativeDistance=128,
+    [ValidateRange(0,3)][int]$SsaoQuality=0,
     [switch]$RequireStable60,
     [switch]$MaterialAudit,
     [switch]$CaptureTransitions,
-    [switch]$TaauCheck,
     [switch]$TemporalAudit,
     [switch]$LightingAudit,
-    [switch]$DisableTaau,
     [string]$ModPackage
 )
 $ErrorActionPreference='Stop'
@@ -51,13 +50,13 @@ if(!$ModPackage) {
 }
 Copy-Item -LiteralPath $ModPackage -Destination "$directory/Mods/terravista_1.0.0-rc.1.zip"
 $settings=@{
-    intSettings=@{viewDistance=$NativeDistance;vsyncMode=0;maxFPS=250;ssaoQuality=0;shadowMapQuality=$Shadows
+    intSettings=@{viewDistance=$NativeDistance;vsyncMode=0;maxFPS=250;ssaoQuality=$SsaoQuality;shadowMapQuality=$Shadows
         cloudRenderMode=0;fieldOfView=70;gameWindowMode=0;screenWidth=1920;screenHeight=1080}
-    boolSettings=@{allowSSBOs=$true;wavyWater=$true;wavingStuff=$true;skipNvidiaProfileCheck=$true}
+    boolSettings=@{allowSSBOs=$true;wavyWater=$true;wavingStuff=$true;smoothShadows=$true;skipNvidiaProfileCheck=$true}
     floatSettings=@{ssaa=1.0}
 }
 $settings | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$directory/clientsettings.json"
-@{HorizonDistanceBlocks=$Radius;FullWorldLoad=($Route -eq 'Overview');UseServerAssistance=$true;PreloadDistanceBlocks=4096;TaauEnabled=(!$DisableTaau)} |
+@{HorizonDistanceBlocks=$Radius;FullWorldLoad=($Route -eq 'Overview');UseServerAssistance=$true;PreloadDistanceBlocks=4096} |
     ConvertTo-Json | Set-Content -LiteralPath "$directory/ModConfig/terravista.json"
 @{EnableWorldgenAssistance=$true;GenerateMissingColumns=($Route -eq 'Walk' -or $StreamingFlight);MaxDistanceBlocks=$Radius;ConcurrentColumns=2} |
     ConvertTo-Json | Set-Content -LiteralPath "$directory/ModConfig/terravista-server.json"
@@ -84,7 +83,6 @@ if ($Route -eq 'Overview') {
     if ($null -ne $Seed) { $variables.TERRAVISTA_TEST_SEED=[string]$Seed }
     if($MaterialAudit) { $variables.TERRAVISTA_MATERIAL_AUDIT='1' }
     if($CaptureTransitions) { $variables.TERRAVISTA_CAPTURE_TRANSITIONS='1' }
-    if($TaauCheck) { $variables.TERRAVISTA_TAAU_CHECK='1' }
     if($StreamingFlight) { $variables.TERRAVISTA_STREAMING_FLIGHT='1' }
     if($RetreatFlight) { $variables.TERRAVISTA_RETREAT_FLIGHT='1' }
     if($null -ne $FlightHeading) { $variables.TERRAVISTA_FLIGHT_HEADING=$FlightHeading.ToString([Globalization.CultureInfo]::InvariantCulture) }

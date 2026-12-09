@@ -24,7 +24,6 @@ internal static class SurveyMesher
         int span=tile.Size/32;
         var mask = new byte[span*span];
         var sampleSteps = new byte[mask.Length];
-        var heights = new ushort[mask.Length];
         int width = Math.Clamp(mapX - tile.X, 0, tile.Size), depth = Math.Clamp(mapZ - tile.Z, 0, tile.Size);
         int low = int.MaxValue, high = 0, witnessY = 0;
         var witness = ColumnPos.At(tile.X, tile.Z);
@@ -155,7 +154,7 @@ internal static class SurveyMesher
                 for (int i = 0; i < runs.Length; i++)
                 {
                     var run = runs[i];
-                    if (models.Info(run.Material).Hidden) continue;
+                    if (models.Info(run.Material) is {Hidden:true} || !readableModels && models.Info(run.Material).Dynamic) continue;
                     hasFaces = true;
                     low = Math.Min(low, run.Bottom);
                     high = Math.Max(high, run.Top);
@@ -199,7 +198,7 @@ internal static class SurveyMesher
                         {
                             var run = runs[i];
                             var info = models.Info(run.Material);
-                            if (info.Hidden || readableModels && info.Model) continue;
+                            if (info.Hidden || info.Dynamic || readableModels && info.Model) continue;
                             if (unknown && !(column.Step==1 && column.MeasuredHeights && column.Floor>=0) &&
                                 run.Bottom<=Math.Max(0,column.Floor)) continue;
                             int upper = i+1<runs.Length && runs[i+1].Bottom==run.Top ? runs[i+1].Material : 0;
@@ -234,15 +233,13 @@ internal static class SurveyMesher
                 // every visible authored model has also finished baking.
                 mask[index]=column.ExactShape && !unresolvedModels ? (byte)2 : (byte)1;
                 sampleSteps[index]=column.ExactShape ? (byte)1 : column.Step==1 ? byte.MaxValue : (byte)column.Step;
-                var center=column.Ray((16/column.Step)*(32/column.Step)+16/column.Step);
-                if (!center.IsEmpty) heights[index]=(ushort)center[^1].Top;
             }
         }
         Emit(flatWater,false);
 
         var result = new TileGeometry(tile, mesh, low == int.MaxValue ? 0 : low, high,
             mesh.IndicesCount / 3 + 2 * (rectangles?.Count ?? 0), witness, witnessY, false,
-            ColumnCoverage: mask, Lightweight: true, Survey: true, SampleSteps: sampleSteps,ColumnHeights:heights);
+            ColumnCoverage: mask, Lightweight: true, Survey: true, SampleSteps: sampleSteps);
         return rectangles == null ? result : result with
         {
             Packed = result.SurfaceTriangles > 0 ? rectangles.Finish(result) : null,
@@ -257,7 +254,7 @@ internal static class SurveyMesher
             int color=unchecked((int)0xff000000)|(rgb&255)<<16|(rgb&0xff00)|rgb>>16;
             for (int y=run.Bottom;y<run.Top;y++)
             {
-                int occupied=0,blockers=0;
+                int occupied=0;
                 bool enclosed=info.HideEnclosedFoliage;
                 for (int side=0;side<6;side++)
                 {
@@ -273,12 +270,10 @@ internal static class SurveyMesher
                     if (models.CullsFace(other,run.Material,side,false)) occupied|=1<<side;
                     var adjacent=models.Info(other);
                     if (side<5 && (other==0 || !VoxelModels.CoversFoliage(info,adjacent,side))) enclosed=false;
-                    if (adjacent.Occludes || adjacent.Cutout) blockers|=1<<side;
                 }
                 if (enclosed || occupied==63) continue;
-                int shade=info.Cutout ? VoxelModels.CanopyLight(run.Top-y-1,blockers) : 255;
-                if (!models.Append(mesh,tile,run.Material,x,y,z,occupied,detail,shade,color,
-                    blockers:info.Cutout?blockers:0,bounded:false)) return false;
+                if (!models.Append(mesh,tile,run.Material,x,y,z,occupied,detail,255,color,
+                    bounded:false)) return false;
                 low=Math.Min(low,y-1); high=Math.Max(high,y+2);
             }
             return true;

@@ -32,7 +32,6 @@ internal sealed class HorizonRenderer : IRenderer
     private readonly long geometryBudget;
     private readonly HorizonMaterials materials;
     private readonly IRenderer projectionPass;
-    private readonly IRenderer skyPass;
     private int submissions;
     private bool rendered;
     private bool compiled, disposed;
@@ -47,15 +46,9 @@ internal sealed class HorizonRenderer : IRenderer
     private long ReservedBytes=>batch?.ReservedBytes??tileBytes;
     internal static float CloudNear, CloudFar, CloudReach;
     private readonly VoxelModels models;
+    private HashSet<HorizonTile>? instanceResidents;
     private readonly HorizonCoverage coverage;
     private readonly HorizonDepth depth=new();
-    private HorizonTaau? taau;
-    private bool taauEnabled=true,taauFailed;
-    public void SetTaau(bool enabled)
-    {
-        if(taauEnabled==enabled) return;
-        taauEnabled=enabled; taau?.Dispose(); taau=null; taauFailed=false;
-    }
     private readonly HorizonOwnership ownership = new();
     private readonly NativeSections nativeSections;
     private readonly List<HorizonTile> drawList = [];
@@ -71,23 +64,17 @@ internal sealed class HorizonRenderer : IRenderer
     public HorizonRenderer(ICoreClientAPI api, SurfaceStream stream, int distance,VoxelModels models,TextureOptimizationSettings textures)
     {
         this.api = api; this.stream = stream; Distance = distance; this.models=models;
-        coverage=new(api.World.BlockAccessor.MapSizeY);
+        coverage=new();
         api.Event.ReloadShader += LoadShader;
         LoadShader();
         materials = new HorizonMaterials(api,textures);
         models.UseSprite=materials.UseSprite;
-        nativeSections=new((ClientMain)api.World);
+        nativeSections=new((ClientMain)api.World,models.RefreshInstances);
         geometryBudget=HorizonBatch.GeometryBudget();
         batch = HorizonBatch.TryCreate(api,geometryBudget);
         stream.PackGpuMeshes=batch!=null;
         projectionPass = new DummyRenderer { RenderOrder = 0.98, RenderRange = RenderRange, action = _ => PrepareProjection() };
         api.Event.RegisterRenderer(projectionPass, EnumRenderStage.Before, "terravista-projection");
-        skyPass=new DummyRenderer { RenderOrder=0.25, RenderRange=RenderRange, action=_=>
-        {
-            if (compiled && drawList.Count>0 && stream.View is {Overview:false} && api.World.Player?.Entity?.Pos.Dimension==0)
-                materials.SampleSky(api.Render.FrameBuffers[(int)EnumFrameBuffer.Primary]);
-        }};
-        api.Event.RegisterRenderer(skyPass,EnumRenderStage.Opaque,"terravista-sky");
         api.Logger.Notification("TerraVista horizon renderer: {0}.", batch != null ? "GPU culling and multi-draw indirect" : "OpenGL tile draws");
         api.Event.RegisterRenderer(this, EnumRenderStage.Opaque, "terravista-horizon");
         api.Event.RegisterRenderer(this, EnumRenderStage.OIT, "terravista-transparent");
@@ -97,7 +84,6 @@ internal sealed class HorizonRenderer : IRenderer
 
     private bool LoadShader()
     {
-        taau?.Dispose(); taau=null; taauFailed=false;
         rendered=false;
         shader?.Dispose();
         depthShader?.Dispose(); transparentShader?.Dispose(); shaderLocations.Clear();
@@ -151,6 +137,7 @@ internal sealed class HorizonRenderer : IRenderer
             var units=((ShaderProgramBase)program).textureLocations;
             units["shadowMapFar"]=0;
             units["shadowMapNear"]=1;
+            units["liquidDepth"]=14;
             shaderLocations[program.ProgramId]=(OpenTK.Graphics.OpenGL.GL.GetUniformLocation(program.ProgramId,"cameraBlock"),
                 OpenTK.Graphics.OpenGL.GL.GetUniformLocation(program.ProgramId,"geometryPage"));
             return program;
@@ -172,7 +159,7 @@ internal sealed class HorizonRenderer : IRenderer
         bool transparent=stage==EnumRenderStage.OIT;
         if (!transparent) { drawn = beyond = farthest = submissions = 0; witness = null; rendered = false; }
         else if (!rendered || !hasTransparent) return;
-        if (player.Pos.Dimension != 0 || (transparent ? previousView : stream.View) is not {} view) { taau?.Reset(); return; }
+        if (player.Pos.Dimension != 0 || (transparent ? previousView : stream.View) is not {} view) return;
         var camera = player.CameraPos;
         if (!transparent)
         {
@@ -181,7 +168,7 @@ internal sealed class HorizonRenderer : IRenderer
             if (dt>1f/60) stream.SlowFrame();
             PrepareTiles(view,Math.Clamp((1000.0/60-dt*1000)*0.35,0.25,1.5));
         }
-        if (drawList.Count==0) { taau?.Reset(); return; }
+        if (drawList.Count==0) return;
         Render(view,camera,transparent);
     }
 
@@ -190,6 +177,11 @@ internal sealed class HorizonRenderer : IRenderer
         var r=api.Render;
         long start = Stopwatch.GetTimestamp();
         uploadRetry.CancelObsolete(view);
+        if (!ReferenceEquals(instanceResidents,view.Resident))
+        {
+            instanceResidents=view.Resident;
+            models.PruneInstanceUsers(view.Resident);
+        }
         waitingForSpace.RemoveWhere(t=>!view.Resident.Contains(t));
         bool retryProgress=false;
         bool resolved=false;
@@ -302,7 +294,6 @@ internal sealed class HorizonRenderer : IRenderer
                 changedRegions.Add(HorizonOwnership.Region(t));
                 ready[t] = g.ColumnCoverage;
                 if(g.SampleSteps!=null) samples[t]=g.SampleSteps; else samples.Remove(t);
-                coverage.SetHeights(t,g.ColumnHeights);
                 if (g.Revisions!=null) versions[t]=g.Revisions; else versions.Remove(t);
                 if (Stopwatch.GetElapsedTime(start).TotalMilliseconds >= budgetMs) break;
             }
@@ -349,20 +340,6 @@ internal sealed class HorizonRenderer : IRenderer
         bool oldCull=OpenTK.Graphics.OpenGL.GL.IsEnabled(OpenTK.Graphics.OpenGL.EnableCap.CullFace);
         try
         {
-            bool temporal=!transparent && taauEnabled && !taauFailed && depth.ReversedDepth;
-            if(temporal)
-            {
-                try
-                {
-                    taau??=new HorizonTaau(api);
-                    taau.Prepare(primary.Width,primary.Height,camera,r.CurrentProjectionMatrix[5]);
-                }
-                catch(Exception e)
-                {
-                    taau?.Dispose(); taau=null; taauFailed=true; temporal=false;
-                    api.Logger.Warning("TerraVista TAAU disabled for this session: {0}",e.Message);
-                }
-            }
             r.GLEnableDepthTest(); r.GLDepthMask(!transparent); r.GlDisableCullFace();
             SetFrameUniforms(view,camera,shader,primary,!transparent);
             materials.Bind(shader);
@@ -384,19 +361,7 @@ internal sealed class HorizonRenderer : IRenderer
             }
             shader.BindTexture2D("horizonDepth",depth.Texture,3);
             shader.Uniform("depthPass",transparent?3:2);
-            if(temporal)
-            {
-                shader.Uniform("taauLow",1);
-                shader.Uniform("taauJitter",taau!.JitterX,taau.JitterY);
-                shader.Uniform("renderSize",(float)taau.Width,(float)taau.Height);
-                taau.Begin();
-                try { Draw(true); }
-                finally { taau.End(); }
-                shader.Stop();
-                taau.Resolve(depth.Texture,r.CameraMatrixOriginf,r.CurrentProjectionMatrix,viewProjection,camera,Native);
-                shader.Use();
-            }
-            else Draw(true);
+            Draw(true);
             rendered=true;
 
             void Draw(bool color)
@@ -420,11 +385,6 @@ internal sealed class HorizonRenderer : IRenderer
                             shader.BindTexture2D("nativeSections",nativeSections.Texture,15);
                             shader.BindTexture2D("horizonDepth",color ? depth.Texture : coverage.Texture,3);
                             shader.Uniform("depthPass",color?2:1);
-                            if(color && temporal)
-                            {
-                                shader.Uniform("taauLow",1); shader.Uniform("taauJitter",taau!.JitterX,taau.JitterY);
-                                shader.Uniform("renderSize",(float)taau.Width,(float)taau.Height);
-                            }
                             batch.Draw(shader.ProgramId,shaderLocations[shader.ProgramId].Camera,viewProjection,camera,view.CullRadius,nativeSections,false,false,
                                 primary,r.CurrentProjectionMatrix,eyeOffset,color ? depth.Texture : 0,1);
                             submissions+=batch.Submissions;
@@ -478,9 +438,6 @@ internal sealed class HorizonRenderer : IRenderer
         float nativeFar=projection[14]/(projection[10]+1);
         float farPlane=Math.Max(nativeFar,view.CullRadius*1.6f+Math.Abs((float)camera.Y)+512);
         shader.Uniform("reversedDepth",depth.ReversedDepth?1:0);
-        shader.Uniform("taauLow",0);
-        shader.Uniform("taauJitter",0f,0f);
-        shader.Uniform("renderSize",(float)primary.Width,(float)primary.Height);
         CloudNear=nearPlane; CloudFar=nativeFar; CloudReach=farPlane;
         Array.Copy(projection,horizonProjection,16);
         horizonProjection[10]=-(farPlane+nearPlane)/(farPlane-nearPlane);
@@ -497,18 +454,18 @@ internal sealed class HorizonRenderer : IRenderer
         shader.UniformMatrix("view", rotation); shader.UniformMatrix("projection", horizonProjection);
         shader.Uniform("eyeOffset",eyeOffset);
         shader.Uniform("nativePlanes",nearPlane,nativeFar);
-        shader.Uniform("underwater",r.ShaderUniforms.CameraUnderwater);
         shader.Uniform("fogColor", api.Ambient.BlendedFogColor);
-        shader.Uniform("skySize",materials.SkyReady ? (float)HorizonMaterials.SkyWidth : 0f,(float)HorizonMaterials.SkyHeight);
         shader.Uniform("fogMin", view.Overview ? 0f : api.Ambient.BlendedFogMin);
         shader.Uniform("fogDensity", view.Overview ? 0f : api.Ambient.BlendedFogDensity);
-        shader.Uniform("fogLayer", view.Overview ? 0f : r.ShaderUniforms.FlagFogDensity, r.ShaderUniforms.FlatFogStartYPos - (float)camera.Y);
+        // fogandlight.vsh makes Use() supply the game's flat fog, local fog
+        // volumes, dynamic lights and night vision. Overview only suppresses fog.
+        if (view.Overview)
+        {
+            shader.Uniform("flatFogDensity",0f);
+            shader.Uniform("fogSphereQuantity",0);
+        }
         shader.Uniform("ambientLight",api.Ambient.BlendedAmbientColor[0],api.Ambient.BlendedAmbientColor[1],api.Ambient.BlendedAmbientColor[2]);
         shader.Uniform("outdoorLight",models.Sunlight(Math.Clamp(api.World.SunBrightness,0,31))/255f);
-        shader.Uniform("sun", r.ShaderUniforms.LightPosition3D);
-        float shadow=r.ShaderUniforms.DropShadowIntensity;
-        shader.Uniform("terrainLight",api.Settings.Int["shadowMapQuality"]>0 ? 0.34f+(1-shadow)/8 : 0.45f,
-            1+Math.Max(0,2*shadow-1.66f)/1.5f);
         shader.Uniform("radius", (float)Distance);
         shader.Uniform("modelProjectionScale",(float)ProjectionScale);
         shader.Uniform("overview",view.Overview?1:0);
@@ -522,8 +479,6 @@ internal sealed class HorizonRenderer : IRenderer
         shader.Uniform("sunPosition",r.ShaderUniforms.SunPosition3D);
         shader.Uniform("reflectColor",api.World.Calendar.ReflectColor);
         shader.Uniform("sunSpecular",r.ShaderUniforms.SunSpecularIntensity);
-        var murk=r.ShaderUniforms.WaterMurkColor;
-        shader.Uniform("murkColor",murk.X,murk.Y,murk.Z);
         shader.Uniform("windSpeed",r.ShaderUniforms.WindSpeed);
         shader.Uniform("foamOrigin",r.ShaderUniforms.PlayerPosForFoam);
         shader.Uniform("pooled", batch != null ? 1 : 0);
@@ -533,7 +488,6 @@ internal sealed class HorizonRenderer : IRenderer
         shader.Uniform("frameSize",(float)primary.Width,(float)primary.Height);
         shader.Uniform("nativeRadius",(float)Native);
         shader.Uniform("coverageCamera",(float)(camera.X-ownership.X),(float)(camera.Z-ownership.Z));
-        shader.Uniform("terrainHeightScale",(float)coverage.HeightScale);
         if (batch!=null)
             shader.Uniform("cameraOffset",(float)(camera.X-Math.Floor(camera.X)),(float)camera.Y,(float)(camera.Z-Math.Floor(camera.Z)));
     }
@@ -563,7 +517,6 @@ internal sealed class HorizonRenderer : IRenderer
         void Release(HorizonTile t)
         {
             ready.Remove(t);
-            coverage.SetHeights(t,null);
             versions.Remove(t);
             samples.Remove(t);
             if (!uploaded.Remove(t,out var g)) return;
@@ -626,7 +579,6 @@ internal sealed class HorizonRenderer : IRenderer
                 foreach (var cluster in slot.Clusters)
                     if (cluster.FirstRecord<0) modelFaces+=cluster.Count/6; else rectangles+=cluster.Count/6;
         return $"native={Native}, horizon={Distance} blocks | drawn={drawn}, wholly beyond={beyond}, " +
-            $"TAAU={(!taauEnabled ? "off" : taauFailed || !depth.ReversedDepth ? "fallback" : taau==null ? "pending" : $"{taau.Width}x{taau.Height}")}, " +
             $"farthest near edge={farthest} blocks, surface chunk={evidence}, texture cache={materials.Cache.Statistics}, sampled sprites={materials.SampledSprites}, palette={materials.PaletteKiB} KiB, " +
             $"selection calls={batch?.SelectionCalls ?? 0}, uploads={batch?.SelectionUploads ?? 0}, unchanged={batch?.SelectionUnchanged ?? 0}, upload bytes={batch?.SelectionUploadBytes ?? 0} (cumulative since renderer creation), " +
             $"mode={(batch != null ? "GPU indirect" : "tile draws")}, submissions={submissions}, textured materials={materials.Count}, voxel tiles={drawList.Count(t=>uploaded[t].Volume)}, baked models={models.Count}, substituted faces={models.MissingFaces}, mixed LOD={drawList.Count(t=>uploaded[t].Volume && t.Step>1)}, native sections={nativeSections.Count}, climate patches={coverage.ClimateCount}, owned columns={ownership.OwnedColumns}, GPU terrain={ReservedBytes>>20} MiB, resident mesh={tileBytes>>20} MiB, cube quads={rectangles}, model quads={modelFaces}, decoded={stream.CacheBytes>>20} MiB, pending GPU={waitingForSpace.Count}, overview={previousView?.Overview}";
@@ -639,7 +591,6 @@ internal sealed class HorizonRenderer : IRenderer
         NativeFadeDistance = 0;
         WaterRadius = 0;
         api.Event.UnregisterRenderer(projectionPass, EnumRenderStage.Before);
-        api.Event.UnregisterRenderer(skyPass, EnumRenderStage.Opaque);
         api.Event.UnregisterRenderer(this, EnumRenderStage.Opaque);
         api.Event.UnregisterRenderer(this, EnumRenderStage.OIT);
         foreach (var mesh in uploaded.Values) mesh.Ref?.Dispose();
@@ -649,6 +600,5 @@ internal sealed class HorizonRenderer : IRenderer
         uploaded.Clear(); batch?.Dispose(); nativeSections.Dispose(); coverage.Dispose(); depth.Dispose(); models.UseSprite=null; materials.Dispose(); shader?.Dispose();
         depthShader?.Dispose(); transparentShader?.Dispose();
         modelDepthShader?.Dispose(); modelColorShader?.Dispose();
-        taau?.Dispose();
     }
 }

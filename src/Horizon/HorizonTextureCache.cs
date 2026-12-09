@@ -88,7 +88,10 @@ internal sealed class HorizonTextureCache : IDisposable
                     Bytes+=(long)width*width*4;
                 }
                 GL.TexParameter(TextureTarget.Texture2D,TextureParameterName.TextureMaxLevel,lastLevel);
-                GL.TexParameter(TextureTarget.Texture2D,TextureParameterName.TextureMinFilter,(int)TextureMinFilter.LinearMipmapLinear);
+                // Match the native terrain sampler: nearest texels within a mip,
+                // with linear interpolation between adjacent mip levels. Blending
+                // texels within each level softens distant detail prematurely.
+                GL.TexParameter(TextureTarget.Texture2D,TextureParameterName.TextureMinFilter,(int)TextureMinFilter.NearestMipmapLinear);
                 GL.TexParameter(TextureTarget.Texture2D,TextureParameterName.TextureMagFilter,(int)TextureMagFilter.Nearest);
             }
             GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer,readFbo);

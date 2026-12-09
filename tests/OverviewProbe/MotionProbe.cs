@@ -78,7 +78,6 @@ public sealed class MotionProbe : ModSystem
     private readonly List<(double Time,double Moved,bool Loaded,bool Ahead,bool Collision)> flightWalls=[];
     private double flightProgressAt,flightBlockedSeconds;
     private int unloadedFlightSamples;
-    private readonly TaauChecks taauChecks=new();
     private LightingChecks? lightingChecks;
     private bool lightingDone;
     private const BindingFlags Members=BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic;
@@ -122,11 +121,6 @@ public sealed class MotionProbe : ModSystem
                 wideImageSaved=true;
             }
             if (finalReport is not {} report) return;
-            if(Environment.GetEnvironmentVariable("TERRAVISTA_TAAU_CHECK")=="1")
-            {
-                try { if(!taauChecks.Step(api,game,output)) return; }
-                catch(Exception e) { report="FAIL TAAU "+e; }
-            }
             if (!auditDone && Environment.GetEnvironmentVariable("TERRAVISTA_MATERIAL_AUDIT")=="1")
             {
                 if(!auditStarted) { materialAudit=MaterialCatalog.Write(api,output).GetEnumerator(); auditStarted=true; }
@@ -597,22 +591,8 @@ public sealed class MotionProbe : ModSystem
                 temporalFrames??=new(output);
                 var depth=Field(renderer,"depth")!;
                 int texture=(int)depth.GetType().GetProperty("Texture")!.GetValue(depth)!;
-                var taa=Field(renderer,"taau");
-                int resolved=0,color=0,normal=0,position=0,taaWidth=0,taaHeight=0;
-                float jitterX=0,jitterY=0;
-                if(taa!=null)
-                {
-                    var history=(int[])Field(taa,"history")!;
-                    var colors=(int[])Field(taa,"colors")!;
-                    int index=(int)Field(taa,"index")!;
-                    resolved=history[1-index]; color=colors[0]; normal=colors[2]; position=colors[3];
-                    taaWidth=(int)taa.GetType().GetProperty("Width")!.GetValue(taa)!;
-                    taaHeight=(int)taa.GetType().GetProperty("Height")!.GetValue(taa)!;
-                    jitterX=(float)taa.GetType().GetProperty("JitterX")!.GetValue(taa)!;
-                    jitterY=(float)taa.GetType().GetProperty("JitterY")!.GetValue(taa)!;
-                }
-                temporalFrames.Capture(frame,fb.FboId,fb.Width,fb.Height,texture,resolved,color,normal,position,
-                    taaWidth,taaHeight,jitterX,jitterY,cam.X,cam.Y,cam.Z,entity.Pos.Pitch,entity.Pos.Yaw,
+                temporalFrames.Capture(frame,fb.FboId,fb.Width,fb.Height,texture,
+                    cam.X,cam.Y,cam.Z,entity.Pos.Pitch,entity.Pos.Yaw,
                     api.Settings.Int["fieldOfView"],proj[5],phase);
             }
             foreach(var p in initiallyFinest)

@@ -104,7 +104,6 @@ internal static class FarMesher
         using var rectangles=pack && models!=null ? new GpuGeometry.Rectangles(tile,models) : null;
         byte[]? mask=null;
         var sampleSteps=new byte[cols*cols];
-        var heights=new ushort[cols*cols];
         var drawable=new bool[cols*cols];
         int low=int.MaxValue,high=0,modelVertices=0;
         bool measured=false;
@@ -126,7 +125,6 @@ internal static class FarMesher
             var detail=fine ? store.Get(key) : null;
             var column=detail?.Volume==null ? store.GetFar(key) : null;
             if (detail?.Volume==null && column==null) { Quality(cx,cz,0); continue; }
-            heights[(cz>>5)*cols+(cx>>5)]=(ushort)(detail?.Sample(16,16).Height ?? column!.At(16,16).Height);
             for (int z=cz;z<Math.Min(depth,cz+32);z+=unit)
             for (int x=cx;x<Math.Min(width,cx+32);x+=unit)
             {
@@ -294,7 +292,7 @@ internal static class FarMesher
             for (int i=0;i<mask.Length;i++)
                 if (mask[i]==1 && !drawable[i]) mask[i]=0;
         var result=new TileGeometry(tile,mesh,low==int.MaxValue?0:low,high,mesh.IndicesCount/3+2*(rectangles?.Count??0),witness,witnessY,
-            mask==null || !mask.AsSpan().Contains((byte)0),measured,mask,Lightweight:lightweight,SampleSteps:sampleSteps,ColumnHeights:heights);
+            mask==null || !mask.AsSpan().Contains((byte)0),measured,mask,Lightweight:lightweight,SampleSteps:sampleSteps);
         return rectangles!=null && result.SurfaceTriangles>0 ? result with { Packed=rectangles.Finish(result),SourceMesh=null } : result;
 
         void MergeCaps(Cap[] gridCaps,int stride,int countX,int countZ,int scale,int ox,int oz)
@@ -355,7 +353,7 @@ internal static class FarMesher
                 // The bounded far canopy is visited across spatially
                 // distributed columns. Buildings and terrain retain all faces.
                 if (!ray.Exact && !fine && info.Cutout && modelVertices>=modelBudget) break;
-                int occupied=0,blockers=0;
+                int occupied=0;
                 bool enclosed=farModels && info.HideEnclosedFoliage;
                 for (int side=0;side<6;side++)
                 {
@@ -370,13 +368,11 @@ internal static class FarMesher
                     if (models.CullsFace(id,run.Material,side,false)) occupied|=1<<side;
                     var adjacent=models.Info(id);
                     if (enclosed && side<5 && (id<=0 || !VoxelModels.CoversFoliage(info,adjacent,side))) enclosed=false;
-                    if (id>0 && (adjacent.Occludes || adjacent.Cutout)) blockers|=1<<side;
                 }
                 if (enclosed || occupied==63) continue;
                 int before=mesh.VerticesCount;
-                int shade=info.Cutout?VoxelModels.CanopyLight(run.Top-1-y,blockers):255;
-                models.Append(mesh,tile,run.Material,x,y,z,occupied,fineModels,shade,color,
-                    blockers:info.Cutout?blockers:0,bounded:false,footprint:ray.Size);
+                models.Append(mesh,tile,run.Material,x,y,z,occupied,fineModels,255,color,
+                    bounded:false,footprint:ray.Size);
                 if (mesh.VerticesCount>before) drawable[(z>>5)*cols+(x>>5)]=true;
                 if (info.Cutout) modelVertices+=mesh.VerticesCount-before;
                 Bounds(y-1,y+2);
