@@ -124,12 +124,17 @@ internal sealed class HorizonView
     // Keep the surrounding geometry at the same quality during camera rotation.
     internal double ProjectedPixels(double size,double distance)=>ProjectionScale*size/Math.Max(1,distance);
 
+    internal bool HasSameSelectedTiles(HorizonView other)=>Selected.SetEquals(other.Selected);
+
     internal int FarSampleStep(HorizonTile tile)
     {
         if (ProjectionScale<=0) return FarSurface.Unit;
         double distance=Math.Sqrt(tile.DistanceSquared(CenterX,CenterZ,CameraMargin)+(double)Altitude*Altitude);
         int step=FarSurface.Unit;
-        while(step<32 && ProjectedPixels(step*2,distance)<=0.75) step*=2;
+        // Keep projected sampling at roughly one framebuffer pixel. Subpixel
+        // far profiles cannot add stable visible contour detail, while they
+        // multiply CPU mesh work and GPU fragment/geometry cost over large radii.
+        while(step<32 && ProjectedPixels(step*2,distance)<=1.0) step*=2;
         return step;
     }
 

@@ -153,11 +153,10 @@ internal sealed class HorizonMaterials : IDisposable
     public void Prepare(bool spareTime)
     {
         long now=Environment.TickCount64;
-        if (!spareTime && now<nextDeferredBake) return;
+        if (!spareTime || now<nextDeferredBake) return;
         nextDeferredBake=now+40;
-        int limit=spareTime ? 2 : 1;
-        Cache.Prepare(limit);
-        swatches?.Prepare(limit);
+        Cache.Prepare(1);
+        swatches?.Prepare(1);
     }
 
     private void Define(int k,int sub,int flags,bool cache=false)

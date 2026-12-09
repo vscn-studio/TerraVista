@@ -432,6 +432,15 @@ internal static class HorizonChecks
             SurfaceCapture.FindTops(tops,3,31,i=>lower[i])==1 &&
             tops[9]==146 && tops[10]==154 && tops[11]==96 && tops[12]==-1,
             "top scan replaced a liquid or shape with the floor, or filled unknown air");
+        var expectedTops=Enumerable.Repeat(-1,1024).ToArray();
+        int expectedCount=SurfaceCapture.FindTops(expectedTops,4,31,i=>upper[i]);
+        var batchedTops=Enumerable.Repeat(-1,1024).ToArray();
+        var upperSection=VoxelVolume.Section.Pack(upper);
+        int batchedCount=0;
+        for(int start=0;start<1024;start+=128)
+            batchedCount+=SurfaceCapture.FindTopsBatch(batchedTops,4,31,upperSection,start,128);
+        Require(expectedCount==batchedCount && expectedTops.SequenceEqual(batchedTops),
+            "time-sliced top scan changed the highest occupied block or skipped unmeasured columns");
         var materials=Flat(SurfaceSource.Saved,64);
         materials.Set(5*32+3,64,0xffffff,97);
         materials.Set(5*32+2,71,0xffffff,98);
@@ -638,6 +647,13 @@ internal static class HorizonChecks
         var view=new HorizonView(16,16,36864,128,0,1,25000,25000,true,36864,surveyAssistance:true);
         var turn=new HorizonView(16,16,36864,128,1,0,25000,25000,true,36864,previous:view,surveyAssistance:true);
         var projected=new HorizonView(1000,1000,48000,128,0,1,50000,50000,true,48000,projectionScale:960);
+        var sameSelection=new HorizonView(16,16,36864,128,0,1,25000,25000,true,36864,surveyAssistance:true);
+        Require(!ReferenceEquals(view.Selected,sameSelection.Selected) && view.HasSameSelectedTiles(sameSelection),
+            "equal selected tile sets were treated as a layout change because they were separately allocated");
+        var subpixel=new HorizonView(16,16,32768,128,0,1,50000,50000,false,projectionScale:800);
+        var zoomed=new HorizonView(16,16,32768,128,0,1,50000,50000,false,projectionScale:1600);
+        Require(subpixel.FarSampleStep(new(16000,0,32))==16 && zoomed.FarSampleStep(new(16000,0,32))==8,
+            "far terrain sampling did not hold one-pixel error as projection/FOV changed");
         Require(projected.FarSampleStep(new(1024,1024,2048))==FarSurface.Unit &&
             projected.FarSampleStep(new(45056,45056,2048))==32,
             "far terrain sampling did not reduce according to projected pixel footprint");
@@ -758,7 +774,13 @@ internal static class HorizonChecks
         for(int side=0;side<6;side++)
             Require(!models.CullsFace(1,1,side,true) && !models.CullsFace(1,2,side,true) && !models.CullsFace(2,1,side,true),
                 "cube metadata culled a face against an unknown per-instance sculpture volume");
-        var other=nativeFace with { Corners=nativeFace.Corners.Select(v=>v with { Position=v.Position+new Vector3(0,0.5f,0),Uv=v.Uv+new Vector2(0.3f,0) }).ToArray() };
+        var other=nativeFace with
+        {
+            A=nativeFace.A with { Position=nativeFace.A.Position+new Vector3(0,0.5f,0), Uv=nativeFace.A.Uv+new Vector2(0.3f,0) },
+            B=nativeFace.B with { Position=nativeFace.B.Position+new Vector3(0,0.5f,0), Uv=nativeFace.B.Uv+new Vector2(0.3f,0) },
+            C=nativeFace.C with { Position=nativeFace.C.Position+new Vector3(0,0.5f,0), Uv=nativeFace.C.Uv+new Vector2(0.3f,0) },
+            D=nativeFace.D with { Position=nativeFace.D.Position+new Vector3(0,0.5f,0), Uv=nativeFace.D.Uv+new Vector2(0.3f,0) }
+        };
         models.PublishInstance(first,[nativeFace]); models.PublishInstance(second,[other]);
         models.RefreshInstances(new(1,1));
         Require(models.Shape(1,tile,40,70,40)![0]==nativeFace && models.Shape(1,tile,41,70,40)![0]==other,

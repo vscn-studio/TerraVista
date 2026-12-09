@@ -15,12 +15,16 @@ internal sealed class HorizonTextureCache : IDisposable
     {
         public readonly TextureAtlasPosition Position=position;
         public readonly int FirstLevel=firstLevel;
+        public int NextLevel=firstLevel;
+        public int Source,SourceMip,X,Y,Width;
+        public bool SourceInitialized;
         public int Slot=-1;
         public List<int>? Waiting=[];
     }
     private readonly Dictionary<int,Sprite> sprites=[];
     private readonly Queue<Sprite> pending=[];
     private readonly Action<int,int> publish;
+    private Sprite? active;
     private readonly int size, distanceLevels, lastLevel;
     private int texture,readFbo,drawFbo;
     private bool enabled;
@@ -51,7 +55,7 @@ internal sealed class HorizonTextureCache : IDisposable
         if (!enabled || size==1) return 0;
         if (!sprites.TryGetValue(sub,out var sprite))
         {
-            if (pending.Count+Count>=Grid*Grid) return 0;
+            if (pending.Count+Count+(active==null ? 0 : 1)>=Grid*Grid) return 0;
             var atlas=api.BlockTextureAtlas;
             int w=(int)MathF.Round((pos.x2-pos.x1+2*atlas.SubPixelPaddingX)*atlas.Size.Width);
             int h=(int)MathF.Round((pos.y2-pos.y1+2*atlas.SubPixelPaddingY)*atlas.Size.Height);
@@ -97,14 +101,25 @@ internal sealed class HorizonTextureCache : IDisposable
             GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer,readFbo);
             GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer,drawFbo);
             GL.ReadBuffer(ReadBufferMode.ColorAttachment0); GL.DrawBuffer(DrawBufferMode.ColorAttachment0);
-            for (int n=0;n<limit && pending.TryDequeue(out var sprite);n++)
+            for (int n=0;n<limit;n++)
             {
-                if (Copy(Count,sprite.Position,sprite.FirstLevel))
+                var sprite=active;
+                if(sprite==null)
                 {
-                    sprite.Slot=Count++;
-                    foreach (int index in sprite.Waiting!) publish(index,Flags(sprite));
+                    if(!pending.TryDequeue(out sprite)) break;
+                    active=sprite;
                 }
-                sprite.Waiting=null;
+                if (Copy(Count,sprite))
+                {
+                    if(sprite.NextLevel>lastLevel)
+                    {
+                        sprite.Slot=Count++;
+                        foreach (int index in sprite.Waiting!) publish(index,Flags(sprite));
+                        sprite.Waiting=null;
+                        active=null;
+                    }
+                }
+                else { sprite.Waiting=null; active=null; }
             }
         }
         finally
@@ -117,35 +132,44 @@ internal sealed class HorizonTextureCache : IDisposable
         }
     }
 
-    private bool Copy(int slot,TextureAtlasPosition p,int firstLevel)
+    private bool Copy(int slot,Sprite sprite)
     {
         var atlas=api.BlockTextureAtlas;
-        int x=(int)MathF.Round((p.x1-atlas.SubPixelPaddingX)*atlas.Size.Width);
-        int y=(int)MathF.Round((p.y1-atlas.SubPixelPaddingY)*atlas.Size.Height);
-        int width=(int)MathF.Round((p.x2-p.x1+2*atlas.SubPixelPaddingX)*atlas.Size.Width);
-        int src=atlas.AtlasTextures[p.atlasNumber].TextureId;
-        GL.BindTexture(TextureTarget.Texture2D,src);
-        // When a pack supplies high-resolution textures, start with an aligned
-        // native mip so that a linear blit integrates the entire source area.
-        int mip=0;
-        while (width>2*size && ((x|y)&1)==0)
+        if(!sprite.SourceInitialized)
         {
-            GL.GetTexLevelParameter(TextureTarget.Texture2D,mip+1,GetTextureParameter.TextureWidth,out int next);
-            if (next==0) return false;
-            x>>=1; y>>=1; width>>=1; mip++;
+            var p=sprite.Position;
+            sprite.X=(int)MathF.Round((p.x1-atlas.SubPixelPaddingX)*atlas.Size.Width);
+            sprite.Y=(int)MathF.Round((p.y1-atlas.SubPixelPaddingY)*atlas.Size.Height);
+            sprite.Width=(int)MathF.Round((p.x2-p.x1+2*atlas.SubPixelPaddingX)*atlas.Size.Width);
+            sprite.Source=atlas.AtlasTextures[p.atlasNumber].TextureId;
+            GL.BindTexture(TextureTarget.Texture2D,sprite.Source);
+            // When a pack supplies high-resolution textures, start with an aligned
+            // native mip so that a linear blit integrates the entire source area.
+            while (sprite.Width>2*size && ((sprite.X|sprite.Y)&1)==0)
+            {
+                GL.GetTexLevelParameter(TextureTarget.Texture2D,sprite.SourceMip+1,GetTextureParameter.TextureWidth,out int next);
+                if (next==0) return false;
+                sprite.X>>=1; sprite.Y>>=1; sprite.Width>>=1; sprite.SourceMip++;
+            }
+            // Unaligned large source rectangles would require reading neighboring sprites.
+            if (sprite.Width>2*size) return false;
+            sprite.SourceInitialized=true;
         }
-        // Unaligned large source rectangles would require reading neighboring sprites.
-        if (width>2*size) return false;
-        for (int level=firstLevel;level<=lastLevel;level++)
-        {
-            int cell=size>>level,dx=slot%Grid*cell,dy=slot/Grid*cell;
-            GL.FramebufferTexture2D(FramebufferTarget.ReadFramebuffer,FramebufferAttachment.ColorAttachment0,TextureTarget.Texture2D,src,mip);
-            GL.FramebufferTexture2D(FramebufferTarget.DrawFramebuffer,FramebufferAttachment.ColorAttachment0,TextureTarget.Texture2D,texture,level);
-            if (GL.CheckFramebufferStatus(FramebufferTarget.ReadFramebuffer)!=FramebufferErrorCode.FramebufferComplete ||
-                GL.CheckFramebufferStatus(FramebufferTarget.DrawFramebuffer)!=FramebufferErrorCode.FramebufferComplete) return false;
-            GL.BlitFramebuffer(x,y,x+width,y+width,dx,dy,dx+cell,dy+cell,ClearBufferMask.ColorBufferBit,BlitFramebufferFilter.Linear);
-            src=texture; mip=level; x=dx; y=dy; width=cell;
-        }
+        int level=sprite.NextLevel;
+        int cell=size>>level,dx=slot%Grid*cell,dy=slot/Grid*cell;
+        int source=level==sprite.FirstLevel ? sprite.Source : texture;
+        int sourceMip=level==sprite.FirstLevel ? sprite.SourceMip : level-1;
+        int x=level==sprite.FirstLevel ? sprite.X : sprite.Slot%Grid*(size>>sourceMip);
+        int y=level==sprite.FirstLevel ? sprite.Y : sprite.Slot/Grid*(size>>sourceMip);
+        int width=level==sprite.FirstLevel ? sprite.Width : size>>sourceMip;
+        GL.BindTexture(TextureTarget.Texture2D,source);
+        GL.FramebufferTexture2D(FramebufferTarget.ReadFramebuffer,FramebufferAttachment.ColorAttachment0,TextureTarget.Texture2D,source,sourceMip);
+        GL.FramebufferTexture2D(FramebufferTarget.DrawFramebuffer,FramebufferAttachment.ColorAttachment0,TextureTarget.Texture2D,texture,level);
+        if (GL.CheckFramebufferStatus(FramebufferTarget.ReadFramebuffer)!=FramebufferErrorCode.FramebufferComplete ||
+            GL.CheckFramebufferStatus(FramebufferTarget.DrawFramebuffer)!=FramebufferErrorCode.FramebufferComplete) return false;
+        GL.BlitFramebuffer(x,y,x+width,y+width,dx,dy,dx+cell,dy+cell,ClearBufferMask.ColorBufferBit,BlitFramebufferFilter.Linear);
+        sprite.Slot=slot;
+        sprite.NextLevel++;
         return true;
     }
 
@@ -164,5 +188,6 @@ internal sealed class HorizonTextureCache : IDisposable
     {
         GL.DeleteFramebuffer(readFbo); GL.DeleteFramebuffer(drawFbo); GL.DeleteTexture(texture);
         readFbo=drawFbo=texture=0; Bytes=0; Count=0;
+        active=null; pending.Clear(); sprites.Clear();
     }
 }

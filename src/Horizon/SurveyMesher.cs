@@ -60,16 +60,23 @@ internal static class SurveyMesher
                 {
                     if (!pages.TryGetValue((page,s),out var tops)) pages[(page,s)]=tops=survey.Read(page,s);
                     if (tops == null) continue;
-                    var rays = new Run[Rays(s)][];
+                    var profiles=new SurveyVoxels.ProfileBuilder(s,-1,Rays(s));
+                    Span<Run> profile=stackalloc Run[1];
                     bool any = false;
-                    for (int r = 0; r < rays.Length; r++)
+                    int rayCount=Rays(s);
+                    for (int r = 0; r < rayCount; r++)
                     {
-                        var top = Read(tops, index * rays.Length + r);
+                        var top = Read(tops, index * rayCount + r);
                         bool visible = top.Height > 0 && top.Block > 0 && !models.Info(top.Block).Hidden;
-                        rays[r] = visible ? [new(Math.Max(0, top.Height - 1), top.Height, top.Block)] : [];
+                        if (visible)
+                        {
+                            profile[0]=new(Math.Max(0,top.Height-1),top.Height,top.Block);
+                            profiles.Add(profile);
+                        }
+                        else profiles.Add(ReadOnlySpan<Run>.Empty);
                         any |= visible;
                     }
-                    if (any) source = SurveyVoxels.FromProfiles(s, -1, rays,measuredHeights:false);
+                    if (any) source=profiles.Finish(measuredHeights:false);
                     break;
                 }
             }

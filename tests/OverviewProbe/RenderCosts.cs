@@ -23,12 +23,20 @@ internal sealed class RenderCosts : IDisposable
     private static RenderCosts? current;
     private readonly int depthArgument=-1;
     private readonly List<(string Phase,string Method,double Ms,int Thread,int Frame,double End)> slowWork=[];
+    private readonly Dictionary<System.Reflection.MethodBase,WorkStats> workStats=[];
     private readonly System.Reflection.FieldInfo? captureAccess,batchBudget;
     private readonly System.Reflection.PropertyInfo? captureStage,captureStageMs,batchReserved;
     private readonly List<(string Phase,int Frame,int Records,long Reserved,long Budget)> reserveFailures=[];
     private long reserveCalls,reserveFailed,reservedPeak,budgetSeen;
     private int largestReservation;
     private sealed record DrawSample(int A,int B,long Start,string Phase,string Pass,int Frame);
+    private readonly record struct WorkStart(long Timestamp,long AllocatedBytes);
+    private sealed class WorkStats(string method)
+    {
+        public readonly string Method=method;
+        public long Calls,TotalBytes,MaxBytes;
+        public double TotalMs,MaxMs;
+    }
     public RenderCosts(ICoreClientAPI api,string directory,Func<string> phase,Func<double> elapsed)
     {
         this.api=api; this.directory=directory; this.phase=phase; this.elapsed=elapsed;
@@ -62,20 +70,37 @@ internal sealed class RenderCosts : IDisposable
         foreach(var (typeName,methodName) in new[]{("HorizonRenderer","PrepareTiles"),("HorizonRenderer","RebuildSelection"),
             ("HorizonCoverage","Upload"),("HorizonBatch","Reserve"),("HorizonBatch","SetSelection"),
             ("HorizonBatch+Page","Upload"),("HorizonMaterials","Prepare"),("VoxelModels","ResolveNext"),
+            ("HorizonTextureCache","Prepare"),("HorizonSwatches","Prepare"),("HorizonSwatches","Collect"),
+            ("HorizonSwatches","PollFence"),("HorizonSwatches","IssueReadback"),
+            ("HorizonSwatches","ReadBuffer"),("HorizonSwatches","Accumulate"),
+            ("HorizonSwatches","CaptureReadbackState"),("HorizonSwatches","ConfigureReadback"),
+            ("HorizonSwatches","RestoreReadbackState"),("HorizonSwatches","EnsureTransferBuffer"),
+            ("HorizonSwatches","AttachSource"),("HorizonSwatches","CreateReadFramebuffer"),
             ("HorizonClient","Capture")})
         {
             var type=AccessTools.TypeByName("TerraVista."+typeName);
             var method=type==null?null:AccessTools.Method(type,methodName);
-            if(method!=null) profiler.Patch(method,prefix:new HarmonyMethod(typeof(RenderCosts),nameof(BeginWork)),
-                postfix:new HarmonyMethod(typeof(RenderCosts),nameof(EndWork)));
+            if(method!=null)
+            {
+                workStats[method]=new($"{typeName}.{methodName}");
+                profiler.Patch(method,prefix:new HarmonyMethod(typeof(RenderCosts),nameof(BeginWork)),
+                    postfix:new HarmonyMethod(typeof(RenderCosts),nameof(EndWork)));
+            }
         }
     }
-    private static void BeginWork(out long __state)=>__state=Stopwatch.GetTimestamp();
-    private static void EndWork(object __instance,long __state,System.Reflection.MethodBase __originalMethod)
+    private static void BeginWork(out WorkStart __state)=>__state=new(Stopwatch.GetTimestamp(),GC.GetAllocatedBytesForCurrentThread());
+    private static void EndWork(object __instance,WorkStart __state,System.Reflection.MethodBase __originalMethod)
     {
-        double ms=Stopwatch.GetElapsedTime(__state).TotalMilliseconds;
-        if(ms<=2 || current is not {} p) return;
-        string method=__originalMethod.DeclaringType!.Name+"."+__originalMethod.Name;
+        if(current is not {} p || !p.workStats.TryGetValue(__originalMethod,out var stats)) return;
+        double ms=Stopwatch.GetElapsedTime(__state.Timestamp).TotalMilliseconds;
+        long bytes=Math.Max(0,GC.GetAllocatedBytesForCurrentThread()-__state.AllocatedBytes);
+        stats.Calls++;
+        stats.TotalBytes+=bytes;
+        stats.MaxBytes=Math.Max(stats.MaxBytes,bytes);
+        stats.TotalMs+=ms;
+        stats.MaxMs=Math.Max(stats.MaxMs,ms);
+        if(ms<=2) return;
+        string method=stats.Method;
         double end=p.elapsed();
         int thread=Environment.CurrentManagedThreadId;
         p.slowWork.Add((p.phase(),method,ms,thread,p.frame,end));
@@ -155,6 +180,10 @@ internal sealed class RenderCosts : IDisposable
         using var work=File.CreateText(Path.Combine(directory,"slow-render-work.csv"));
         work.WriteLine("phase,method,ms,thread,frame,end_s");
         foreach(var r in slowWork) work.WriteLine(FormattableString.Invariant($"{r.Phase},{r.Method},{r.Ms:F4},{r.Thread},{r.Frame},{r.End:F5}"));
+        using var allocations=File.CreateText(Path.Combine(directory,"render-work-allocations.csv"));
+        allocations.WriteLine("method,calls,total_allocated_bytes,average_bytes_per_call,max_allocated_bytes,total_ms,max_ms");
+        foreach(var r in workStats.Values.OrderByDescending(s=>s.TotalBytes))
+            allocations.WriteLine(FormattableString.Invariant($"{r.Method},{r.Calls},{r.TotalBytes},{(r.Calls==0?0:(double)r.TotalBytes/r.Calls):F1},{r.MaxBytes},{r.TotalMs:F3},{r.MaxMs:F3}"));
         File.WriteAllText(Path.Combine(directory,"gpu-reservations.txt"),FormattableString.Invariant($"calls={reserveCalls} failed={reserveFailed} reserved_peak_bytes={reservedPeak} budget_bytes={budgetSeen} largest_request_records={largestReservation}\n"));
         using var reservations=File.CreateText(Path.Combine(directory,"gpu-reservation-failures.csv"));
         reservations.WriteLine("phase,frame,requested_records,reserved_bytes,budget_bytes");

@@ -49,8 +49,7 @@ internal sealed class ModelSpriteIndex
             bool inside = true;
             foreach (var corner in corners)
             {
-                var uv = corner.Uv;
-                if (uv.X >= p.x1 - padX && uv.X <= p.x2 + padX && uv.Y >= p.y1 - padY && uv.Y <= p.y2 + padY) continue;
+                if (Contains(p,corner.Uv)) continue;
                 inside = false;
                 break;
             }
@@ -58,6 +57,24 @@ internal sealed class ModelSpriteIndex
         }
         return -1;
     }
+
+    public int Find(int page,Vector2 center,in VoxelModels.ModelVertex a,in VoxelModels.ModelVertex b,
+        in VoxelModels.ModelVertex c,in VoxelModels.ModelVertex d)
+    {
+        var key=(page,(int)(center.X*width)/BucketSize,(int)(center.Y*height)/BucketSize);
+        if(!buckets.TryGetValue(key,out var ids)) return -1;
+        foreach(int id in ids)
+        {
+            var p=positions[id];
+            if(p.ContainsUV(center.X,center.Y) && Contains(p,a.Uv) && Contains(p,b.Uv) &&
+                Contains(p,c.Uv) && Contains(p,d.Uv)) return id;
+        }
+        return -1;
+    }
+
+    private bool Contains(TextureAtlasPosition position,Vector2 uv) =>
+        uv.X>=position.x1-padX && uv.X<=position.x2+padX &&
+        uv.Y>=position.y1-padY && uv.Y<=position.y2+padY;
 
     // Keep 23 fractional UV bits (less than 0.002 texel error on a 16K
     // atlas). The sign and exponent carry one byte of sprite ID per axis.

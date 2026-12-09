@@ -292,125 +292,158 @@ internal static class SurfaceCapture
                     ColorUtil.ReverseColorBytes(block.GetColor(client,blockPos));
             return palette[id]=rgb;
         }
-        int[] tops = new int[1024];
-        Array.Fill(tops,-1);
-        bool survey=source==SurfaceSource.TerrainSnapshot;
-        int remaining = tops.Length;
-        for (int cy = last; cy >= 0 && remaining > 0; cy--)
+        const int topCount=32*32;
+        int[] tops=System.Buffers.ArrayPool<int>.Shared.Rent(topCount);
+        try
         {
-            if (sliced) yield return null;
-            int high = Math.Min(31, mapHeight-1 - cy * 32);
-            if (column.Volume is {} volume && cy >= volume.First && cy < volume.First + volume.Sections.Length)
+            Array.Fill(tops,-1,0,topCount);
+            bool survey=source==SurfaceSource.TerrainSnapshot;
+            int remaining=topCount;
+            int[]? scanIds=sliced ? System.Buffers.ArrayPool<int>.Shared.Rent(32768) : null;
+            try
             {
-                var section = volume.Sections[cy-volume.First];
-                if (section.Palette is [0]) continue;
-                access?.Stage("scan-tops");
-                remaining -= FindTops(tops, cy, high, section.Get);
-                continue;
-            }
-            var chunk = Layer(cy);
-            if (chunk == null || chunk.Disposed || chunk is IClientChunk { LoadedFromServer: false })
-            {
-                if (survey) break;
-                yield break;
-            }
-            BlockRead read;
-            while(!TryRead(chunk,access,out read)) { if(!Available(chunk)) yield break; yield return null; }
-            using(read)
-            {
-                if (read.Empty) continue;
-                access?.Stage("scan-tops");
-                remaining -= FindTops(tops, cy, high, read.Block);
-            }
-        }
-        static bool Cover(Block block) => block.BlockMaterial is EnumBlockMaterial.Leaves or EnumBlockMaterial.Wood or EnumBlockMaterial.Plant ||
-            block.DrawType!=EnumDrawType.Empty && !UsesCubeFaces(block);
-        int i = 0;
-        for (int z = 0; z < 32; z += SurfaceColumn.Step)
-        for (int x = 0; x < 32; x += SurfaceColumn.Step, i++)
-        {
-            if (sliced && (i&127)==0) yield return null;
-            access?.Stage("surface-scan");
-            int y = tops[i];
-            if (y < 0) continue;
-            int id;
-            while((id=ReadId(x,y,z))==-2) yield return null;
-            if (id <= 0 || id >= blocks.Count)
-            {
-                if (survey) continue;
-                yield break;
-            }
-            if (Cover(blocks[id]))
-            {
-                int top=y+1, topId=id, bottom=y, ground=-1;
-                (int Id,int Top,int Length) wood=default,foliage=default;
-                int runId=0,runTop=0;
-                bool contiguous=true;
-                for (int below=y-1;below>=0;below--)
+                for (int cy = last; cy >= 0 && remaining > 0; cy--)
                 {
-                    int next;
-                    while((next=ReadId(x,below,z))==-2) yield return null;
-                    if (next<0)
+                    int high = Math.Min(31, mapHeight-1 - cy * 32);
+                    if (column.Volume is {} volume && cy >= volume.First && cy < volume.First + volume.Sections.Length)
                     {
-                        if (!survey) yield break;
-                        break;
-                    }
-                    if (next>0 && next<blocks.Count)
-                    {
-                        if (!Cover(blocks[next])) { ground=below; id=next; break; }
-                        if (contiguous && next==topId) { bottom=below; continue; }
-                        if (next!=runId) { runId=next; runTop=below+1; }
-                        int length=runTop-below;
-                        var material=blocks[next].BlockMaterial;
-                        if (material==EnumBlockMaterial.Wood && length>wood.Length) wood=(next,runTop,length);
-                        if (material is EnumBlockMaterial.Leaves or EnumBlockMaterial.Plant && length>foliage.Length)
-                            foliage=(next,runTop,length);
-                    }
-                    else runId=0;
-                    contiguous=false;
-                }
-                if (survey && ground<0) continue;
-                column.SetCover(i,top,bottom,Color(topId,x,y,z),topId);
-                if (wood.Length>0) column.SetCover(i,wood.Top,wood.Top-wood.Length,Color(wood.Id,x,wood.Top-1,z),wood.Id,CoverLayer.Wood);
-                if (foliage.Length>0) column.SetCover(i,foliage.Top,foliage.Top-foliage.Length,Color(foliage.Id,x,foliage.Top-1,z),foliage.Id,CoverLayer.Foliage);
-                if (ground<0) continue;
-                y=ground;
-            }
-            column.Set(i,y+1,Color(id,x,y,z),blocks[id].BlockMaterial==EnumBlockMaterial.Water ? -id : id);
-        }
-        if (source>=SurfaceSource.Saved && column.Volume==null && first<=last)
-        {
-            bool available=true;
-            for (int cy=first;cy<=last;cy++) available &= Available(Layer(cy));
-            if (available && last-first<VoxelVolume.MaxSections)
-            {
-                // Copy native layers in their contiguous order under one read
-                // lock per section. Sampling every X/Z must not relock the
-                // live chunk for every block, or unpack a saved section twice.
-                var ids=System.Buffers.ArrayPool<int>.Shared.Rent((last-first+1)*32768);
-                try
-                {
-                    for (int cy=first;cy<=last;cy++)
-                    {
-                        var chunk=chunks[cy]!;
-                        BlockRead read;
-                        while(!TryRead(chunk,access,out read)) { if(!Available(chunk)) yield break; yield return null; }
-                        using(read)
+                        var section = volume.Sections[cy-volume.First];
+                        if (section.Palette is [0]) continue;
+                        access?.Stage("scan-tops");
+                        if (!sliced) remaining-=FindTops(tops.AsSpan(0,topCount),cy,high,section.Get);
+                        else
                         {
-                            int start=(cy-first)*32768;
-                            if (read.Empty) Array.Clear(ids,start,32768);
-                            else read.Copy(ids.AsSpan(start,32768));
+                            for(int scanStart=0;scanStart<topCount && remaining>0;scanStart+=128)
+                            {
+                                yield return null;
+                                int count=Math.Min(128,topCount-scanStart);
+                                remaining-=FindTopsBatch(tops,cy,high,section,scanStart,count);
+                            }
+                        }
+                        continue;
+                    }
+                    var chunk = Layer(cy);
+                    if (chunk == null || chunk.Disposed || chunk is IClientChunk { LoadedFromServer: false })
+                    {
+                        if (survey) break;
+                        yield break;
+                    }
+                    BlockRead read;
+                    while(!TryRead(chunk,access,out read)) { if(!Available(chunk)) yield break; yield return null; }
+                    bool empty;
+                    using(read)
+                    {
+                        empty=read.Empty;
+                        if (!empty)
+                        {
+                            access?.Stage("scan-tops");
+                            if(sliced) read.Copy(scanIds!.AsSpan(0,32768));
+                            else remaining-=FindTops(tops.AsSpan(0,topCount),cy,high,read.Block);
                         }
                     }
-                    int bottom=first*32;
-                    column.FarVoxels=FarSurface.Capture(column,bottom,Math.Min(mapHeight,(last+1)*32),
-                        (x,y,z)=>ids[((y-bottom)<<10)+(z<<5)+x]);
+                    if(empty) continue;
+                    if(sliced)
+                        for(int scanStart=0;scanStart<topCount && remaining>0;scanStart+=128)
+                        {
+                            yield return null;
+                            int count=Math.Min(128,topCount-scanStart);
+                            remaining-=FindTopsBatch(tops,cy,high,scanIds!,scanStart,count);
+                        }
                 }
-                finally { System.Buffers.ArrayPool<int>.Shared.Return(ids); }
             }
-            else if (available) column.FarVoxels=FarSurface.Capture(column,first*32,Math.Min(mapHeight,(last+1)*32),ReadId);
+            finally { if(scanIds!=null) System.Buffers.ArrayPool<int>.Shared.Return(scanIds); }
+            static bool Cover(Block block) => block.BlockMaterial is EnumBlockMaterial.Leaves or EnumBlockMaterial.Wood or EnumBlockMaterial.Plant ||
+                block.DrawType!=EnumDrawType.Empty && !UsesCubeFaces(block);
+            int i = 0;
+            for (int z = 0; z < 32; z += SurfaceColumn.Step)
+            for (int x = 0; x < 32; x += SurfaceColumn.Step, i++)
+            {
+                if (sliced && (i&127)==0) yield return null;
+                access?.Stage("surface-scan");
+                int y = tops[i];
+                if (y < 0) continue;
+                int id;
+                while((id=ReadId(x,y,z))==-2) yield return null;
+                if (id <= 0 || id >= blocks.Count)
+                {
+                    if (survey) continue;
+                    yield break;
+                }
+                if (Cover(blocks[id]))
+                {
+                    int top=y+1, topId=id, bottom=y, ground=-1;
+                    (int Id,int Top,int Length) wood=default,foliage=default;
+                    int runId=0,runTop=0;
+                    bool contiguous=true;
+                    int scannedBelow=0;
+                    for (int below=y-1;below>=0;below--)
+                    {
+                        if(sliced && (scannedBelow++&63)==0) yield return null;
+                        int next;
+                        while((next=ReadId(x,below,z))==-2) yield return null;
+                        if (next<0)
+                        {
+                            if (!survey) yield break;
+                            break;
+                        }
+                        if (next>0 && next<blocks.Count)
+                        {
+                            if (!Cover(blocks[next])) { ground=below; id=next; break; }
+                            if (contiguous && next==topId) { bottom=below; continue; }
+                            if (next!=runId) { runId=next; runTop=below+1; }
+                            int length=runTop-below;
+                            var material=blocks[next].BlockMaterial;
+                            if (material==EnumBlockMaterial.Wood && length>wood.Length) wood=(next,runTop,length);
+                            if (material is EnumBlockMaterial.Leaves or EnumBlockMaterial.Plant && length>foliage.Length)
+                                foliage=(next,runTop,length);
+                        }
+                        else runId=0;
+                        contiguous=false;
+                    }
+                    if (survey && ground<0) continue;
+                    column.SetCover(i,top,bottom,Color(topId,x,y,z),topId);
+                    if (wood.Length>0) column.SetCover(i,wood.Top,wood.Top-wood.Length,Color(wood.Id,x,wood.Top-1,z),wood.Id,CoverLayer.Wood);
+                    if (foliage.Length>0) column.SetCover(i,foliage.Top,foliage.Top-foliage.Length,Color(foliage.Id,x,foliage.Top-1,z),foliage.Id,CoverLayer.Foliage);
+                    if (ground<0) continue;
+                    y=ground;
+                }
+                column.Set(i,y+1,Color(id,x,y,z),blocks[id].BlockMaterial==EnumBlockMaterial.Water ? -id : id);
+            }
+            if (source>=SurfaceSource.Saved && column.Volume==null && first<=last)
+            {
+                bool available=true;
+                for (int cy=first;cy<=last;cy++) available &= Available(Layer(cy));
+                if (available && last-first<VoxelVolume.MaxSections)
+                {
+                    // Copy native layers in their contiguous order under one read
+                    // lock per section. Sampling every X/Z must not relock the
+                    // live chunk for every block, or unpack a saved section twice.
+                    var ids=System.Buffers.ArrayPool<int>.Shared.Rent((last-first+1)*32768);
+                    try
+                    {
+                        for (int cy=first;cy<=last;cy++)
+                        {
+                            var chunk=chunks[cy]!;
+                            BlockRead read;
+                            while(!TryRead(chunk,access,out read)) { if(!Available(chunk)) yield break; yield return null; }
+                            using(read)
+                            {
+                                int start=(cy-first)*32768;
+                                if (read.Empty) Array.Clear(ids,start,32768);
+                                else read.Copy(ids.AsSpan(start,32768));
+                            }
+                        }
+                        int bottom=first*32;
+                        column.FarVoxels=FarSurface.Capture(column,bottom,Math.Min(mapHeight,(last+1)*32),
+                            (x,y,z)=>ids[((y-bottom)<<10)+(z<<5)+x]);
+                    }
+                    finally { System.Buffers.ArrayPool<int>.Shared.Return(ids); }
+                }
+                else if (available) column.FarVoxels=FarSurface.Capture(column,first*32,Math.Min(mapHeight,(last+1)*32),ReadId);
+            }
+            yield return column;
         }
-        yield return column;
+        finally { System.Buffers.ArrayPool<int>.Shared.Return(tops); }
     }
 
     // The atlas already owns these baked colors. Calling a block's virtual
@@ -436,6 +469,34 @@ internal static class SurfaceCapture
                 found++;
                 break;
             }
+        }
+        return found;
+    }
+
+    internal static int FindTopsBatch(int[] tops,int sectionY,int highest,VoxelVolume.Section section,int first,int count)
+    {
+        int found=0;
+        int end=first+count;
+        for(int i=first;i<end;i++)
+        {
+            if(tops[i]>=0) continue;
+            for(int y=highest;y>=0;y--)
+                if(section.Get((y<<10)+i)!=0)
+                { tops[i]=sectionY*32+y; found++; break; }
+        }
+        return found;
+    }
+
+    private static int FindTopsBatch(int[] tops,int sectionY,int highest,int[] blocks,int first,int count)
+    {
+        int found=0;
+        int end=first+count;
+        for(int i=first;i<end;i++)
+        {
+            if(tops[i]>=0) continue;
+            for(int y=highest;y>=0;y--)
+                if(blocks[(y<<10)+i]!=0)
+                { tops[i]=sectionY*32+y; found++; break; }
         }
         return found;
     }

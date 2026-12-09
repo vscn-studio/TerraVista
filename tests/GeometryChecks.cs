@@ -80,6 +80,7 @@ internal static class GeometryChecks
         CheckLightingGradient();
         CheckUnsupportedGeometry();
         HorizonChecks.Run();
+        SurveyProfileBuilderChecks.Run();
         NativeCaptureChecks.Run();
         VoxelPackingChecks.Run();
         LoadingRegressionChecks.Run();

@@ -85,17 +85,43 @@ internal sealed class SurveyVoxels
         return buffer;
     }
 
+    internal sealed class ProfileBuilder
+    {
+        private readonly int step,floor;
+        private readonly RayRange[] ranges;
+        private readonly ArrayBufferWriter<Run> buffer;
+        private RayRange previous;
+        private int count;
+
+        internal ProfileBuilder(int step,int floor,int rayCount)
+        {
+            if (step is not (1 or 2 or 4 or 8 or 16 or 32) || rayCount!=WorldSurvey.Rays(step))
+                throw new ArgumentOutOfRangeException(nameof(rayCount));
+            this.step=step;
+            this.floor=floor;
+            ranges=new RayRange[rayCount];
+            buffer=Buffer();
+        }
+
+        public void Add(ReadOnlySpan<Run> profile)
+        {
+            if (count>=ranges.Length) throw new InvalidOperationException("Too many survey profiles.");
+            profile.CopyTo(buffer.GetSpan(profile.Length));
+            ranges[count++]=previous=Commit(buffer,profile.Length,previous);
+        }
+
+        public SurveyVoxels Finish(bool measuredHeights=true)
+        {
+            if (count!=ranges.Length) throw new InvalidOperationException("Survey profile set is incomplete.");
+            return new(step,floor,ranges,buffer,measuredHeights);
+        }
+    }
+
     internal static SurveyVoxels FromProfiles(int step, int floor, Run[][] profiles,bool measuredHeights=true)
     {
-        var buffer=Buffer();
-        var ranges=new RayRange[profiles.Length];
-        RayRange previous=default;
-        for (int i=0;i<profiles.Length;i++)
-        {
-            profiles[i].CopyTo(buffer.GetSpan(profiles[i].Length));
-            ranges[i]=previous=Commit(buffer,profiles[i].Length,previous);
-        }
-        return new(step,floor,ranges,buffer,measuredHeights);
+        var builder=new ProfileBuilder(step,floor,profiles.Length);
+        foreach (var profile in profiles) builder.Add(profile);
+        return builder.Finish(measuredHeights);
     }
 
     // Adjacent equal profiles share the same immutable slice, including during

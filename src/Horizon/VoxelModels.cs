@@ -16,7 +16,15 @@ internal sealed class VoxelModels
     internal static readonly BlockFacing[] NativeFaces=[BlockFacing.UP,BlockFacing.WEST,BlockFacing.EAST,BlockFacing.NORTH,BlockFacing.SOUTH,BlockFacing.DOWN];
     private static readonly int[] Opposite=[5,2,1,4,3,0];
     internal readonly record struct ModelVertex(Vector3 Position, Vector2 Uv,int Normal=-1,byte Wind=0,bool Unshaded=false);
-    internal sealed record Face(ModelVertex[] Corners, int Flags, int CullSide,int Tint=0,bool Detail=false,bool Fixed=false,int LightSide=6);
+    // Keep the four corners inline. A face array used to allocate one
+    // ModelVertex[] per quad, multiplying bakery allocations and pointer
+    // chasing for large block models.
+    internal readonly record struct Face(ModelVertex A,ModelVertex B,ModelVertex C,ModelVertex D,
+        int Flags,int CullSide,int Tint=0,bool Detail=false,bool Fixed=false,int LightSide=6)
+    {
+        public Face(ModelVertex[] Corners,int Flags,int CullSide,int Tint=0,bool Detail=false,bool Fixed=false,int LightSide=6)
+            : this(Corners[0],Corners[1],Corners[2],Corners[3],Flags,CullSide,Tint,Detail,Fixed,LightSide) { }
+    }
     internal const int ModelFlag = 1 << 28;
     internal const int ModelSpriteFlag = 1 << 24;
     private readonly ModelSpriteIndex? spriteIndex;
@@ -395,7 +403,8 @@ internal sealed class VoxelModels
         // A branch protruding into another section still belongs to this block.
         int owner=((x>>5)&3)<<26 | ((z>>5)&3)<<29 | ((y>>5)&1)<<31;
         int shell=(x&31) is 0 or 31 || (y&31) is 0 or 31 || (z&31) is 0 or 31 ? 128 : 0;
-        foreach (var face in shape)
+        Span<ModelVertex> corners=stackalloc ModelVertex[4];
+        foreach (ref readonly var face in shape.AsSpan())
         {
             bool transformed=!face.Fixed && (matrix!=null || scale!=1 || offsetX!=0 || offsetZ!=0);
             if (face.Detail && !detail || !transformed && face.CullSide>=0 && (occluded&(1<<face.CullSide))!=0) continue;
@@ -403,7 +412,8 @@ internal sealed class VoxelModels
             int first=mesh.VerticesCount;
             int light=faceLight.IsEmpty ? (shade*OpenSky+127)/255 : faceLight[face.LightSide];
             bool missing=(face.Flags & MissingTexture)==MissingTexture;
-            foreach (var v in face.Corners)
+            corners[0]=face.A; corners[1]=face.B; corners[2]=face.C; corners[3]=face.D;
+            foreach(var v in corners)
             {
                 var p=v.Position;
                 int normal=v.Normal<0 ? face.Flags&4095 : v.Normal;
@@ -543,6 +553,17 @@ internal sealed class VoxelModels
         var atlas=api!.BlockTextureAtlas;
         if (mesh?.Uv==null || mesh.IndicesCount==0) yield break;
         bool dynamic=Info(b.Id).Dynamic;
+        int blockFlags=b.VertexFlags?.All??0;
+        int[]? texturePages=null;
+        if(mesh.TextureIds is {Length:>0} textureIds)
+        {
+            texturePages=new int[textureIds.Length];
+            Array.Fill(texturePages,-1);
+            for(int index=0;index<textureIds.Length;index++)
+                for(int atlasPage=0;atlasPage<atlas.AtlasTextures.Count;atlasPage++)
+                    if(atlas.AtlasTextures[atlasPage].TextureId==textureIds[index])
+                    { texturePages[index]=atlasPage; break; }
+        }
         foreach (var primitive in IndexedFaces(mesh))
         {
             int face=primitive.Face;
@@ -550,33 +571,24 @@ internal sealed class VoxelModels
             // Guessing page 0 turns missing/malformed sculpture material data
             // into visible grey or white faces on unrelated atlas pages.
             int page=dynamic ? -1 : 0;
-            if (mesh.TextureIds is { Length: >0 })
+            if (texturePages is not null)
             {
                 int idx=-1;
                 if (mesh.TextureIndicesCount>face) idx=mesh.TextureIndices[face];
                 // Some native single-material meshes omit the redundant
                 // per-face index array. Their sole texture ID is unambiguous.
-                else if (dynamic && mesh.TextureIds.Length==1) idx=0;
-                if ((uint)idx<(uint)mesh.TextureIds.Length)
-                {
-                    page=0;
-                    while (page<atlas.AtlasTextures.Count && atlas.AtlasTextures[page].TextureId!=mesh.TextureIds[idx]) page++;
-                    if (page==atlas.AtlasTextures.Count) page=-1;
-                }
+                else if (dynamic && texturePages.Length==1) idx=0;
+                if ((uint)idx<(uint)texturePages.Length) page=texturePages[idx];
             }
-            var v=new ModelVertex[4]; Vector2 mid=default;
-            for (int k=0;k<4;k++)
-            {
-                int i=k switch {0=>primitive.A,1=>primitive.B,2=>primitive.C,_=>primitive.D};
-                int nativeVertexFlags=(mesh.Flags?[i]??0)|(b.VertexFlags?.All??0);
-                int lightNormal=(nativeVertexFlags>>13)&4095;
-                v[k]=new(new(mesh.xyz[i*3],mesh.xyz[i*3+1],mesh.xyz[i*3+2]),new(mesh.Uv[i*2],mesh.Uv[i*2+1]),
-                    lightNormal==0 ? -1 : lightNormal,(byte)((uint)nativeVertexFlags>>25),HasUnshadedNormal(nativeVertexFlags));
-                mid+=v[k].Uv*0.25f;
-            }
-            var normal=Vector3.Cross(v[1].Position-v[0].Position,v[2].Position-v[0].Position);
+            var v0=ReadVertex(mesh,blockFlags,primitive.A); var v1=ReadVertex(mesh,blockFlags,primitive.B);
+            var v2=ReadVertex(mesh,blockFlags,primitive.C); var v3=ReadVertex(mesh,blockFlags,primitive.D);
+            Vector2 mid=v0.Uv*0.25f;
+            mid+=v1.Uv*0.25f;
+            mid+=v2.Uv*0.25f;
+            mid+=v3.Uv*0.25f;
+            var normal=Vector3.Cross(v1.Position-v0.Position,v2.Position-v0.Position);
             if (normal.LengthSquared()<1e-10f)
-                normal=Vector3.Cross(v[2].Position-v[0].Position,v[3].Position-v[0].Position);
+                normal=Vector3.Cross(v2.Position-v0.Position,v3.Position-v0.Position);
             if (normal.LengthSquared()<1e-10f) continue;
             normal=Vector3.Normalize(normal);
             bool missing=page is <0 or >=8 || atlas.UnknownTexturePosition is {} unknown &&
@@ -588,12 +600,14 @@ internal sealed class VoxelModels
             int flags=ModelFlag | (missing?0:page)<<PageShift | PackNormal(normal);
             if (!missing)
             {
-                int sub = spriteIndex!.Find(page, mid, v);
+                int sub = spriteIndex!.Find(page,mid,in v0,in v1,in v2,in v3);
                 if (sub >= 0 && UseSprite?.Invoke(sub)==true)
                 {
                     flags |= ModelSpriteFlag;
-                    for (int i = 0; i < v.Length; i++)
-                        v[i] = v[i] with { Uv = new(ModelSpriteIndex.Pack(v[i].Uv.X, sub), ModelSpriteIndex.Pack(v[i].Uv.Y, sub >> 8)) };
+                    v0=v0 with { Uv = new(ModelSpriteIndex.Pack(v0.Uv.X, sub), ModelSpriteIndex.Pack(v0.Uv.Y, sub >> 8)) };
+                    v1=v1 with { Uv = new(ModelSpriteIndex.Pack(v1.Uv.X, sub), ModelSpriteIndex.Pack(v1.Uv.Y, sub >> 8)) };
+                    v2=v2 with { Uv = new(ModelSpriteIndex.Pack(v2.Uv.X, sub), ModelSpriteIndex.Pack(v2.Uv.Y, sub >> 8)) };
+                    v3=v3 with { Uv = new(ModelSpriteIndex.Pack(v3.Uv.X, sub), ModelSpriteIndex.Pack(v3.Uv.Y, sub >> 8)) };
                 }
             }
             if (detail) flags|=DetailFlag;
@@ -601,7 +615,7 @@ internal sealed class VoxelModels
             int rawPass=face<mesh.RenderPassCount ? mesh.RenderPassesAndExtraBits[face] : -1;
             var pass=rawPass<0 ? b.RenderPass : (EnumChunkRenderPass)(rawPass&1023);
             if (pass==EnumChunkRenderPass.Transparent) flags|=TransparentFlag;
-            int nativeFlags=(mesh.Flags?[primitive.A]??0)|(b.VertexFlags?.All??0);
+            int nativeFlags=(mesh.Flags?[primitive.A]??0)|blockFlags;
             int cut=pass switch
             {
                 EnumChunkRenderPass.OpaqueNoCull or EnumChunkRenderPass.OpaqueWaterPlant=>2,
@@ -615,8 +629,8 @@ internal sealed class VoxelModels
                 if (Math.Abs(normal[axis])<0.9999f) continue;
                 bool positive=normal[axis]>0;
                 float plane=positive?1:0;
-                if (Math.Abs(v[0].Position[axis]-plane)<0.0001 && Math.Abs(v[1].Position[axis]-plane)<0.0001 &&
-                    Math.Abs(v[2].Position[axis]-plane)<0.0001 && Math.Abs(v[3].Position[axis]-plane)<0.0001)
+                if (Math.Abs(v0.Position[axis]-plane)<0.0001 && Math.Abs(v1.Position[axis]-plane)<0.0001 &&
+                    Math.Abs(v2.Position[axis]-plane)<0.0001 && Math.Abs(v3.Position[axis]-plane)<0.0001)
                     side=axis==1?(positive?0:5):axis==0?(positive?2:1):(positive?4:3);
             }
             int tint=Info(b.Id).Maps;
@@ -629,8 +643,16 @@ internal sealed class VoxelModels
             {
                 1=>3,2=>2,3=>4,4=>1,5=>0,6=>5,_=>6
             } : 6;
-            yield return new(v,flags,side,tint,detail,rawPass>=1024,lightSide);
+            yield return new(v0,v1,v2,v3,flags,side,tint,detail,rawPass>=1024,lightSide);
         }
+    }
+
+    private static ModelVertex ReadVertex(MeshData mesh,int blockFlags,int index)
+    {
+        int nativeVertexFlags=(mesh.Flags?[index]??0)|blockFlags;
+        int lightNormal=(nativeVertexFlags>>13)&4095;
+        return new(new(mesh.xyz[index*3],mesh.xyz[index*3+1],mesh.xyz[index*3+2]),new(mesh.Uv[index*2],mesh.Uv[index*2+1]),
+            lightNormal==0 ? -1 : lightNormal,(byte)((uint)nativeVertexFlags>>25),HasUnshadedNormal(nativeVertexFlags));
     }
 
     internal static int PackNormal(Vector3 n) => (VertexFlags.PackNormal(n.X,n.Y,n.Z)>>13)&4095;

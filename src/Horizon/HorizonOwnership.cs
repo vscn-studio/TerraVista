@@ -140,7 +140,7 @@ internal sealed class HorizonOwnership
             X<=bounds.X && Z<=bounds.Z && X+Width*32>=bounds.X+bounds.Width*32 && Z+Height*32>=bounds.Z+bounds.Height*32 &&
             Width<=bounds.Width+128 && Height<=bounds.Height+128) bounds=(X,Z,Width,Height);
         bool moved=(X,Z,Width,Height)!=bounds;
-        if (layout?.Selected != view.Selected || moved)
+        if (layout==null || !layout.HasSameSelectedTiles(view) || moved)
         {
             if (layout==null || moved) changed=null;
             (X,Z,Width,Height)=bounds;

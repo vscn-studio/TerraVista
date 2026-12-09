@@ -27,6 +27,7 @@ internal sealed class HorizonRenderer : IRenderer
     private readonly float[] frameTimes=new float[120];
     private int frameTimeCount,frameTimeCursor;
     private float lastPrepareMilliseconds,lastRenderMilliseconds;
+    private long selectionRebuilds,selectionReuses;
     private IShaderProgram? shader;
     private IShaderProgram? depthShader,transparentShader;
     private IShaderProgram? modelDepthShader,modelColorShader;
@@ -327,12 +328,18 @@ internal sealed class HorizonRenderer : IRenderer
             coverage.SetClimate(climate.Pos,climate.Data);
             climateChanged=true;
         }
-        if (previousView?.Selected != view.Selected || coverageChanged)
+        bool layoutChanged=SelectionChanged(view);
+        if (layoutChanged || coverageChanged)
         {
-            RebuildSelection(view);
+            selectionRebuilds++;
+            RebuildSelection(view,layoutChanged);
             coverageChanged = false;
         }
-        else if (climateChanged) coverage.Upload(ownership,changedRegions);
+        else
+        {
+            selectionReuses++;
+            if (climateChanged) coverage.Upload(ownership,changedRegions);
+        }
         previousView = view;
         if ((spaceFreed || retryProgress) && waitingForSpace.Count>0)
         {
@@ -544,10 +551,26 @@ internal sealed class HorizonRenderer : IRenderer
         }
     }
 
-    private void RebuildSelection(HorizonView view)
+    private bool SelectionChanged(HorizonView view)
+    {
+        var previous=previousView;
+        if(previous==null || previous.Overview!=view.Overview || previous.Bounds!=view.Bounds ||
+            !previous.HasSameSelectedTiles(view)) return true;
+        foreach(var tile in ready.Keys)
+        {
+            if(previous.Refines(tile)!=view.Refines(tile)) return true;
+            var position=ColumnPos.At(tile.X,tile.Z);
+            var oldParent=previous.SurveyTile(position);
+            var newParent=view.SurveyTile(position);
+            if(oldParent!=newParent || previous.Refines(oldParent)!=view.Refines(newParent)) return true;
+        }
+        return false;
+    }
+
+    private void RebuildSelection(HorizonView view,bool layoutChanged)
     {
         var changed=ownership.SelectRenderable(view,ready,versions,samples,uploaded.ContainsKey,changedRegions,
-            previousView?.Selected!=view.Selected,waitingForSpace.Count>0,Release);
+            layoutChanged,waitingForSpace.Count>0,Release);
         drawList.Clear();
         foreach (var tile in ownership.Owners)
             if (uploaded.ContainsKey(tile)) drawList.Add(tile);
@@ -652,7 +675,7 @@ internal sealed class HorizonRenderer : IRenderer
         }
         return $"Frame p95/max={p95:F1}/{(frameTimeCount==0?0:recent[frameTimeCount-1]):F1} ms | prepare/draw CPU={lastPrepareMilliseconds:F1}/{lastRenderMilliseconds:F1} ms | GPU time unavailable\n"+
             $"GPU geometry={batch?.UsedBytes>>20}/{ReservedBytes>>20}/{geometryBudget>>20} MiB used/reserved/budget | reserve failures={batch?.FailedReservations??0} | resident CPU mesh={tileBytes>>20} MiB\n"+
-            $"Tiles={uploaded.Count} | visible owners={drawList.Count} | covered columns={ownership.OwnedColumns} | sampled profile cells 1/2/4/8/16={step1}/{step2}/{step4}/{step8}/{step16}\n"+
+            $"Tiles={uploaded.Count} | visible owners={drawList.Count} | covered columns={ownership.OwnedColumns} | selection rebuild/reuse={selectionRebuilds}/{selectionReuses} | sampled profile cells 1/2/4/8/16={step1}/{step2}/{step4}/{step8}/{step16}\n"+
             $"Queues mesh/request/column/GPU-wait={stream.PendingMeshes}/{stream.PendingRequests}/{stream.PendingColumns}/{waitingForSpace.Count} | decoded={stream.CacheBytes>>20} MiB | mesh builds={stream.MeshBuilds}, total={stream.MeshBuildMicroseconds/1000} ms";
     }
 
