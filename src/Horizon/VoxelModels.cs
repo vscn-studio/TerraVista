@@ -531,9 +531,13 @@ internal sealed class VoxelModels
             // Guessing page 0 turns missing/malformed sculpture material data
             // into visible grey or white faces on unrelated atlas pages.
             int page=dynamic ? -1 : 0;
-            if (mesh.TextureIndicesCount>face && mesh.TextureIds is { Length: >0 })
+            if (mesh.TextureIds is { Length: >0 })
             {
-                int idx=mesh.TextureIndices[face];
+                int idx=-1;
+                if (mesh.TextureIndicesCount>face) idx=mesh.TextureIndices[face];
+                // Some native single-material meshes omit the redundant
+                // per-face index array. Their sole texture ID is unambiguous.
+                else if (dynamic && mesh.TextureIds.Length==1) idx=0;
                 if ((uint)idx<(uint)mesh.TextureIds.Length)
                 {
                     page=0;
