@@ -9,7 +9,7 @@
 - V 键地形设置页新增默认开启的原版远景云层/天气效果选项。它将当前天气下的原版云层和远景水面雨滴效果延伸至 TerraVista 地形范围。雨雪粒子仍由游戏按原版距离渲染。
 - Ctrl+V 调试信息新增非阻塞 OpenGL 时间戳查询，分别显示不透明、透明和阴影阶段最近完成的 GPU 耗时；设备不支持时会标明不可用。查询结果只在 GPU 完成后读取。
 
-验证：Vintage Story 1.23.0-pre.3 Release 构建零警告/错误，完整 `GeometryChecks` 与专服 ModSystem 类型发现通过。使用 1.22.7 API 的构建会按版本检查失败。OverviewProbe Release 构建通过，其非增量编译曾报告 3 个既有 `Caller.Caller()` 弃用警告。此次未运行游戏帧率回归，GPU 新计时尚无真实场景数据，不能据此认为 60 FPS 目标已达成。
+验证：Vintage Story 1.23.0-pre.3 Release 构建零警告/错误，完整 `GeometryChecks` 与专服 ModSystem 类型发现通过。使用 1.22.7 API 的构建会按版本检查失败。OverviewProbe Release 构建通过，其非增量编译曾报告 3 个既有 `Caller.Caller()` 弃用警告。RTX 4070 Laptop / i7-12800HX、1920×1080、原版视距128的30秒隔离单人飞行中，宽 FOV opaque GPU 时间均值/P95 为 **7.78/9.98 ms**。尝试让颜色阶段复用深度预通过滤命令后变为 **9.58/12.86 ms**，该优化已撤回；两轮完整帧平均分别为 **98.8/90.2 FPS**，第二轮还有 **1.475 秒 GC 长帧**。两次路线均因 `sampled_targets=0` 未通过细化断言，因此这些计时仅用于探索，不能证明 LOD 回归通过或稳定60 FPS已达成。
 
 ### English
 
@@ -18,7 +18,7 @@
 - Add a default-on native distant-cloud/weather option to the V-key terrain settings page. It extends native clouds and rain-on-water effects over TerraVista terrain using current weather state. Rain and snow particles remain at the game's normal rendering distance.
 - Add nonblocking OpenGL timestamp queries to Ctrl+V diagnostics for the latest completed opaque, transparent and shadow GPU timings. Unsupported devices report the feature as unavailable. Results are read only after the GPU completes them.
 
-Validation: the Vintage Story 1.23.0-pre.3 Release build has zero warnings/errors. All `GeometryChecks` and dedicated-server ModSystem discovery pass. A build using the 1.22.7 API is rejected by the version check. OverviewProbe also builds, and its non-incremental compile reported three pre-existing `Caller.Caller()` deprecation warnings. No in-game frame-rate regression was run, so the new GPU timings have no real-scene readings yet and do not establish that the stable 60 FPS target is met.
+Validation: the Vintage Story 1.23.0-pre.3 Release build has zero warnings/errors. All `GeometryChecks` and dedicated-server ModSystem discovery pass. A build using the 1.22.7 API is rejected by the version check. OverviewProbe also builds, and its non-incremental compile reported three pre-existing `Caller.Caller()` deprecation warnings. A 30-second isolated single-player flight on an RTX 4070 Laptop / i7-12800HX at 1920×1080 and native distance 128 measured **7.78/9.98 ms** mean/P95 opaque GPU time in the wide-FOV phase. An experiment reusing depth-prepass cull commands in the color pass increased that to **9.58/12.86 ms** and was reverted. Whole-phase average frame rates were **98.8/90.2 FPS**, and the second run included a **1.475-second GC stall**. Both route runs failed the refinement assertion with `sampled_targets=0`, so these readings are exploratory. They do not establish a passing LOD regression or stable 60 FPS.
 
 ## 1.0.0-rc.1 · 2026-12-09 · Native rendering pipeline revision
 
