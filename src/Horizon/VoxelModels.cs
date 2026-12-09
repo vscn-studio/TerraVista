@@ -304,11 +304,11 @@ internal sealed class VoxelModels
                 var entity=api.World.BlockAccessor.GetBlockEntity(new BlockPos(key.X,key.Y,key.Z));
                 if(entity!=null && entity.Block?.Id==key.Id)
                 {
-                    var type=entity.GetType();
-                    if(!instanceMeshFields.TryGetValue(type,out var field))
-                        instanceMeshFields[type]=field=type.GetField("Mesh",BindingFlags.Instance|BindingFlags.Public);
-                    if(field?.FieldType!=typeof(MeshData)) complete=true;
-                    else if(field.GetValue(entity) is MeshData native)
+                    MeshData? native=ReadInstanceMesh(entity);
+                    if(native==null)
+                        foreach(var behavior in entity.Behaviors)
+                            if((native=ReadInstanceMesh(behavior))!=null) break;
+                    if(native!=null)
                     {
                         if(!capturedInstanceMeshes.TryGetValue(key,out var previous) ||
                             !previous.TryGetTarget(out var prior) || !ReferenceEquals(prior,native))
@@ -347,6 +347,25 @@ internal sealed class VoxelModels
             else if(complete && !published) lock(waitLock) CompleteInstanceLocked(key);
         }
         return true;
+    }
+
+    private MeshData? ReadInstanceMesh(object owner)
+    {
+        var type=owner.GetType();
+        if(!instanceMeshFields.TryGetValue(type,out var field))
+            instanceMeshFields[type]=field=FindMeshField(type);
+        return field?.GetValue(owner) as MeshData;
+    }
+
+    internal static FieldInfo? FindMeshField(Type type)
+    {
+        for(Type? current=type;current!=null;current=current.BaseType)
+        {
+            var field=current.GetField("Mesh",BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic|BindingFlags.DeclaredOnly) ??
+                current.GetField("mesh",BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic|BindingFlags.DeclaredOnly);
+            if(field?.FieldType==typeof(MeshData)) return field;
+        }
+        return null;
     }
 
     // x and z are tile-local for upload; world coordinates select the native model variant.

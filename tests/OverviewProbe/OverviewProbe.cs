@@ -142,7 +142,7 @@ public sealed class OverviewProbe : ModSystem
 
     private void ClientCommand(string command) =>
         api.ChatCommands.ExecuteUnparsed(command, new TextCommandCallingArgs {
-            Caller = Caller.FromPlayer(api.World.Player,privileges:["*"]) },
+            Caller = new Caller { Player=api.World.Player,CallerPrivileges=["*"] } },
             result => api.Logger.Notification("TerraVista overview test command {0} {1}", command, result.StatusMessage));
 
     private void Pose()

@@ -53,6 +53,10 @@ internal sealed class HorizonClient : IDisposable
     private int observed, saved, serverLimit = TerraVistaConfig.MaxRadius;
     private bool overview;
     private bool disposed;
+    private long debugAllocatedBytes,debugSampleTime;
+    private double debugAllocationMiBPerSecond;
+    private int debugGen0,debugGen1,debugGen2;
+    private string debugGcRate="0/0/0";
 
     public HorizonClient(ICoreClientAPI api, TerraVistaConfig config)
     {
@@ -484,6 +488,8 @@ internal sealed class HorizonClient : IDisposable
         return enabled ? "TerraVista clear square overview enabled." : "TerraVista normal view enabled.";
     }
 
+    internal bool SetCullDiagnosticMode(string mode)=>renderer?.SetCullDiagnosticMode(mode)??false;
+
     public TextCommandResult SetDistance(int blocks)
     {
         return ApplySettings(config with { HorizonDistanceBlocks = blocks })
@@ -530,6 +536,27 @@ internal sealed class HorizonClient : IDisposable
         $"captured={observed}, server columns={saved}, cache reads={stream?.Restored ?? 0}, " +
         $"writes={stream?.Writes ?? 0}, assistance={(config.UseServerAssistance && channel?.Connected == true ? "on" : "off")}, preload={config.PreloadDistanceBlocks} blocks"+
         (stream?.View is {SurveyAssistance:true} ? $", saved-world survey={surveyed.Count+surveyPartial.Count} pages visited, background columns={extended}" : "");
+
+    internal string DebugStatistics()
+    {
+        long now=api.ElapsedMilliseconds;
+        long allocated=GC.GetTotalAllocatedBytes(false);
+        if(debugSampleTime!=0 && now>debugSampleTime)
+        {
+            debugAllocationMiBPerSecond=Math.Max(0,allocated-debugAllocatedBytes)*1000d/(now-debugSampleTime)/(1<<20);
+            int gen0=GC.CollectionCount(0),gen1=GC.CollectionCount(1),gen2=GC.CollectionCount(2);
+            debugGcRate=$"{gen0-debugGen0}/{gen1-debugGen1}/{gen2-debugGen2}";
+        }
+        debugAllocatedBytes=allocated;
+        debugSampleTime=now;
+        debugGen0=GC.CollectionCount(0); debugGen1=GC.CollectionCount(1); debugGen2=GC.CollectionCount(2);
+        long managed=GC.GetTotalMemory(false)>>20;
+        return $"TerraVista | {renderer?.DebugStatistics() ?? "renderer starting"}\n"+
+            $"capture queued/active={captures.Count}/{(capture!=null || captured!=null ? 1 : 0)}, server requests={awaiting.Count}, survey requests={surveyPending.Count}, " +
+            $"captured/saved={observed}/{saved}, cache read/write={stream?.Restored??0}/{stream?.Writes??0}, managed={managed} MiB, allocated={debugAllocationMiBPerSecond:F1} MiB/s, GC 0/1/2 per 0.5s={debugGcRate}\n"+
+            $"settings radius/native/preload={config.HorizonDistanceBlocks}/{api.Settings.Int["viewDistance"]}/{config.PreloadDistanceBlocks}, " +
+            $"FOV={api.Settings.Int["fieldOfView"]}, assistance={config.UseServerAssistance && channel?.Connected==true}, frame pressure={stream?.UnderFramePressure??false}";
+    }
 
     private void Close()
     {

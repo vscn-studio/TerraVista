@@ -13,6 +13,7 @@ uniform vec2 frameSize;
 uniform vec4 worldBounds;
 uniform int pooled;
 uniform int depthPass;
+uniform int shadowRender;
 uniform ivec2 cameraBlock;
 uniform vec3 cameraOffset;
 uniform vec3 eyeOffset;
@@ -127,7 +128,7 @@ void main() {
         faceNormal = normals[side%6];
         // All four vertices of an axis-aligned face lie on the same plane.
         // Cull its back before rasterization without changing foliage or water.
-        if ((flags&(1<<18))!=0 && dot(faceNormal,relativePos-eyeOffset)>0.001) {
+        if (shadowRender==0 && (flags&(1<<18))!=0 && dot(faceNormal,relativePos-eyeOffset)>0.001) {
             gl_Position=vec4(0.0,0.0,2.0,1.0);
             return;
         }
@@ -143,7 +144,7 @@ void main() {
     shadowWorldPos=shadowPos.xyz;
     // Greedy faces meet at T-junctions at every tile size. Cover subpixel rounding
     // while sampling UVs, ownership and lighting at the original position.
-    if (!model) {
+    if (!model && shadowRender==0) {
         float guard=clamp(-(view*drawnPos).z/(32.0*frameSize.y*projection[1][1]),0.0,0.5);
         int corner=gl_VertexID&3, face=side%6;
         if (face==0 || face==5) {
@@ -160,6 +161,7 @@ void main() {
     }
     eyePos = (view * drawnPos).xyz;
     gl_Position = projection * vec4(eyePos, 1.0);
+    if(shadowRender!=0) return;
     // Bias only comparison depth along the viewing ray, keeping the original
     // screen silhouette. The existing native depth wins overlapping fragments.
     // For a perspective matrix this is the exact change in clip-space z

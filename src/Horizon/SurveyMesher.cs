@@ -35,9 +35,9 @@ internal static class SurveyMesher
             if (columns.TryGetValue(p, out var found)) return found;
             var page = Tile(p);
             int index = Index(p);
-            // Receding terrain keeps its finest cached contours. Distance may
-            // change material/model detail and batch size, not its occupied X/Z.
-            SurveyVoxels? source=survey.ReadFinest(p);
+            // Use the finest profile that can still affect a screen pixel.
+            // The exact cached column remains intact for close-range refinement.
+            SurveyVoxels? source=survey.ReadVoxel(p,sampleStep) ?? survey.ReadFinest(p);
             if (source is {Step:>1} && view is {ProjectionScale:>0})
             {
                 double distance=view.SurfaceDistance(p.X*32,p.Z*32,32,source.MinY,source.MaxY);
@@ -50,6 +50,8 @@ internal static class SurveyMesher
                     if (hasModel) source=survey.ReadMeasured(p) ?? source;
                 }
             }
+            if (view is {ProjectionScale:>0} && source is {} finest && finest.Step<sampleStep)
+                source=survey.Coarsen(finest,sampleStep);
             // Older servers and caches supply measured flat caps until a
             // voxel page arrives. Their unknown interiors remain air.
             if (source == null)

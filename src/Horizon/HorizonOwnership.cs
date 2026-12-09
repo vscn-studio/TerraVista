@@ -60,6 +60,11 @@ internal sealed class HorizonOwnership
                 if (-nextVersion<Math.Abs(oldVersion) || oldQuality>0 && -nextVersion<=Math.Abs(oldVersion)) return false;
                 continue;
             }
+            // A rebuild can temporarily contain no faces while its block models
+            // or source columns are still arriving. Keep the published tile until
+            // a drawable replacement is ready. Only the explicit withdrawal
+            // branch above may remove previously visible coverage.
+            if (!hasFaces && nextMask!=null && nextQuality>0 && oldQuality>0) return false;
             // No faces from a newer observation can mean models are pending.
             // Only an explicit withdrawal is allowed to erase old geometry.
             if (nextQuality==0) { if (oldQuality>0 || oldVersion<0) return false; continue; }
@@ -73,7 +78,7 @@ internal sealed class HorizonOwnership
     }
 
     internal static bool CanHandOff(HorizonTile child,byte[]? childMask,int[]? childVersions,byte[] parentMask,int[]? parentVersions,
-        byte[]? childSamples=null,byte[]? parentSamples=null)
+        byte[]? childSamples=null,byte[]? parentSamples=null,bool allowCoarser=false)
     {
         int parentSpan=(int)Math.Sqrt(parentMask.Length);
         int span=child.Size/32,x0=child.X/32&(parentSpan-1),z0=child.Z/32&(parentSpan-1);
@@ -85,8 +90,9 @@ internal sealed class HorizonOwnership
             if ((childCovered || childVersion<0) && parentMask[p]==0 && parentVersion>=0 ||
                 Math.Abs(childVersion)>Math.Abs(parentVersion) ||
                 childVersion<0 && parentVersion>=0 && -childVersion==parentVersion) return false;
-            if(childCovered && childVersion==parentVersion && parentMask[p]<(childMask?[i]??2)) return false;
-            if(childCovered && childVersion==parentVersion && LosesFidelity(childSamples?[i]??0,parentSamples?[p]??0)) return false;
+            bool sampledFallback=allowCoarser && parentMask[p]==1;
+            if(childCovered && childVersion==parentVersion && parentMask[p]<(childMask?[i]??2) && !sampledFallback) return false;
+            if(childCovered && childVersion==parentVersion && LosesFidelity(childSamples?[i]??0,parentSamples?[p]??0) && !sampledFallback) return false;
         }
         return true;
     }
@@ -112,13 +118,13 @@ internal sealed class HorizonOwnership
                 if(tile.Size>=parent.Size || view.Refines(tile) || !layoutChanged && !changed.Contains(Region(tile))) continue;
                 if(uploaded(parent) && ready.TryGetValue(parent,out var broad) && broad!=null &&
                     CanHandOff(tile,mask,versions.GetValueOrDefault(tile),broad,versions.GetValueOrDefault(parent),
-                        samples.GetValueOrDefault(tile),samples.GetValueOrDefault(parent))) fallback.Add(tile);
+                        samples.GetValueOrDefault(tile),samples.GetValueOrDefault(parent),allowCoarser:!view.Refines(parent))) fallback.Add(tile);
             }
         foreach(var tile in fallback) { changed.Add(Region(tile)); release(tile); }
         var updates=Select(view,ready,versions,changed,samples);
         fallback.Clear();
         foreach(var tile in ready.Keys)
-            if(!Owners.Contains(tile) && (!view.Resident.Contains(tile) || needsSpace)) fallback.Add(tile);
+            if(needsSpace && !Owners.Contains(tile)) fallback.Add(tile);
         foreach(var tile in fallback) release(tile);
         return updates;
     }

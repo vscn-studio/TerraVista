@@ -70,9 +70,14 @@ internal static class ShapeFidelityChecks
         HorizonView View(int x,int z,int scale)=>new(x,z,32768,32,1,0,32768,32768,false,projectionScale:scale);
         foreach(var view in new[]{View(4112,4112,768),View(20000,20000,768),View(20000,20000,4096)})
         {
-            var survey=SurveyMesher.Build(store.Survey,tile,32768,32768,models,false,128,16,view);
-            Check(survey.ColumnCoverage is [2] && survey.SampleSteps is [1] && Snapshot(survey.Mesh).SetEquals(reference),
-                "survey retreat changed exact terrace, bridge, peak or authored tree/ice shape");
+            int resolution=view.SurveyResolution(tile);
+            var survey=SurveyMesher.Build(store.Survey,tile,32768,32768,models,false,128,resolution,view);
+            if(resolution==1)
+                Check(survey.ColumnCoverage is [2] && survey.SampleSteps is [1] && Snapshot(survey.Mesh).SetEquals(reference),
+                    "near survey LOD changed exact terrace, bridge, peak or authored tree/ice shape");
+            else
+                Check(survey.ColumnCoverage is [1] && survey.SampleSteps is [var sampled] && sampled==resolution && survey.SurfaceTriangles<reference.Count,
+                    $"subpixel survey LOD failed to reduce geometry while preserving terrain coverage: resolution={resolution}, coverage={survey.ColumnCoverage?[0]}, sample={survey.SampleSteps?[0]}, faces={survey.SurfaceTriangles}, fine={reference.Count}");
             var large=new HorizonTile(tile.X,tile.Z,512);
             var far=FarMesher.Build(store,large,32768,32768,view,models);
             Check(far.SampleSteps![0]==1 && Snapshot(far.Mesh).SetEquals(reference),
@@ -85,8 +90,8 @@ internal static class ShapeFidelityChecks
         var marked=new byte[WorldSurvey.Count/8]; WorldSurvey.Mark(marked,0);
         flatStore.Survey.Merge(new SurveyReply {X=0,Z=0,Step=1,Checked=marked,Voxels=SurveyVoxels.Encode(values,1)});
         var merged=SurveyMesher.Build(flatStore.Survey,new(0,0,32),32768,32768,models,false,128,16,View(20000,20000,768));
-        Check(merged.SurfaceTriangles==10 && merged.ColumnCoverage is [2] && merged.SampleSteps is [1],
-            "flat exact column failed to collapse to its five exposed rectangles");
+        Check(merged.SurfaceTriangles>0 && merged.SurfaceTriangles<=10 && merged.ColumnCoverage is [1] && merged.SampleSteps is [16],
+            $"flat subpixel column failed to collapse to its five exposed rectangles at coarse LOD: faces={merged.SurfaceTriangles}, coverage={merged.ColumnCoverage?[0]}, sample={merged.SampleSteps?[0]}");
     }
 
     private static HashSet<(float X,float Y,float Z,int Side,int Material)> Snapshot(MeshData mesh)

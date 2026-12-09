@@ -144,13 +144,48 @@ internal sealed class SurveyVoxels
 
         public void SelectProfiles(ReadOnlySpan<ushort> heights)
         {
+            Span<ushort> candidates=stackalloc ushort[1024];
             for (int z=0;z<32;z+=step)
             for (int x=0;x<32;x+=step)
-                offsets[(z/step)*(32/step)+x/step]=Highest(heights,32,x,z,step);
+            {
+                int center=(z+step/2)*32+x+step/2;
+                if(step==1 || heights.Length<1024)
+                {
+                    offsets[(z/step)*(32/step)+x/step]=step==1 ? Highest(heights,32,x,z,step) : center;
+                    continue;
+                }
+
+                int count=0;
+                for(int dz=0;dz<step;dz++)
+                for(int dx=0;dx<step;dx++)
+                {
+                    ushort height=heights[(z+dz)*32+x+dx];
+                    if(height>0) candidates[count++]=height;
+                }
+                if(count==0)
+                {
+                    offsets[(z/step)*(32/step)+x/step]=center;
+                    continue;
+                }
+
+                candidates[..count].Sort();
+                ushort representative=candidates[count/2];
+                int selected=center,bestDistance=int.MaxValue,centerX=step/2,centerZ=step/2;
+                for(int dz=0;dz<step;dz++)
+                for(int dx=0;dx<step;dx++)
+                {
+                    if(heights[(z+dz)*32+x+dx]!=representative) continue;
+                    int distance=(dx-centerX)*(dx-centerX)+(dz-centerZ)*(dz-centerZ);
+                    if(distance>=bestDistance) continue;
+                    selected=(z+dz)*32+x+dx;
+                    bestDistance=distance;
+                }
+                offsets[(z/step)*(32/step)+x/step]=selected;
+            }
         }
 
-        // The footprint grows horizontally. Sample an actual vertical profile
-        // through the high point, including its original lake level and caves.
+        // The footprint grows horizontally. Sample one actual representative
+        // profile, including its original lake level, caves and overhangs.
         public void Sample(int cy,System.Func<int,int,int> blockAt,ReadOnlySpan<byte> priority)
         {
             floor=cy*32;
@@ -245,24 +280,103 @@ internal sealed class SurveyVoxels
         return best;
     }
 
-    public SurveyVoxels Coarsen(int target)
+    private static int MaterialAt(ReadOnlySpan<Run> ray,int y)
+    {
+        int low=0,high=ray.Length-1;
+        while(low<=high)
+        {
+            int middle=low+(high-low)/2;
+            var run=ray[middle];
+            if(y<run.Bottom) high=middle-1;
+            else if(y>=run.Top) low=middle+1;
+            else return run.Material;
+        }
+        return 0;
+    }
+
+    public SurveyVoxels Coarsen(int target, ReadOnlySpan<byte> priorities = default)
     {
         if (target <= Step) return this;
+        if (target % Step != 0 || target is not (2 or 4 or 8 or 16 or 32))
+            throw new ArgumentOutOfRangeException(nameof(target));
         int n=32/Step, factor=target/Step;
-        Span<ushort> heights=stackalloc ushort[RayCount];
-        for (int i=0;i<RayCount;i++)
-        {
-            var ray=Ray(i);
-            heights[i]=ray.IsEmpty ? (ushort)0 : (ushort)ray[^1].Top;
-        }
+        Span<int> heights=stackalloc int[1024];
+        Span<int> materialIds=stackalloc int[1024];
         var buffer=Buffer();
         var ranges=new RayRange[WorldSurvey.Rays(target)];
         RayRange previous=default;
         for (int z=0;z<n;z+=factor)
         for (int x=0;x<n;x+=factor)
         {
-            var ray=Ray(Highest(heights,n,x,z,factor));
-            ray.CopyTo(buffer.GetSpan(ray.Length));
+            int heightCount=0;
+            for (int dz=0;dz<factor;dz++)
+            for (int dx=0;dx<factor;dx++)
+            {
+                var candidate=Ray((z+dz)*n+x+dx);
+                if (!candidate.IsEmpty) heights[heightCount++]=candidate[^1].Top;
+            }
+            if (heightCount==0) continue;
+
+            // A median occupied profile is a stable spatial representative.
+            // The former maximum-height choice let a single tree crown, spike,
+            // or snow cap dictate every material and air interval in a large
+            // footprint. Keeping the upper median preserves coherent ridges
+            // while preventing isolated high samples from expanding sideways.
+            heights[..heightCount].Sort();
+            int representativeHeight=heights[heightCount/2];
+            var ray=default(ReadOnlySpan<Run>);
+            int selected=-1, centerX=factor/2, centerZ=factor/2, bestDistance=int.MaxValue;
+            for (int dz=0;dz<factor;dz++)
+            for (int dx=0;dx<factor;dx++)
+            {
+                int index=(z+dz)*n+x+dx;
+                var candidate=Ray(index);
+                if (candidate.IsEmpty || candidate[^1].Top!=representativeHeight) continue;
+                int distance=(dx-centerX)*(dx-centerX)+(dz-centerZ)*(dz-centerZ);
+                if (distance>=bestDistance) continue;
+                selected=index;
+                bestDistance=distance;
+            }
+            if (selected<0) continue;
+            ray=Ray(selected);
+
+            var output=buffer.GetSpan(ray.Length);
+            for (int runIndex=0;runIndex<ray.Length;runIndex++)
+            {
+                var run=ray[runIndex];
+                int materialCount=0, chosenMaterial=run.Material, chosenWeight=0;
+                int chosenPriority=(uint)run.Material<priorities.Length ? priorities[run.Material] : 0;
+                int sampleY=run.Bottom+(run.Top-run.Bottom)/2;
+                for (int dz=0;dz<factor;dz++)
+                for (int dx=0;dx<factor;dx++)
+                {
+                    var source=Ray((z+dz)*n+x+dx);
+                    int material=MaterialAt(source,sampleY);
+                    if(material>0) materialIds[materialCount++]=material;
+                }
+                materialIds[..materialCount].Sort();
+                for (int first=0;first<materialCount;)
+                {
+                    int material=materialIds[first], next=first+1;
+                    while(next<materialCount && materialIds[next]==material) next++;
+                    int weight=next-first;
+                    int materialPriority=(uint)material<priorities.Length ? priorities[material] : 0;
+                    bool sourceTie=material==run.Material && chosenMaterial!=run.Material;
+                    bool chosenSourceTie=chosenMaterial==run.Material && material!=run.Material;
+                    if (weight>chosenWeight || weight==chosenWeight && (materialPriority>chosenPriority ||
+                        materialPriority==chosenPriority && (sourceTie || !chosenSourceTie && material<chosenMaterial)))
+                    {
+                        chosenMaterial=material;
+                        chosenWeight=weight;
+                        chosenPriority=materialPriority;
+                    }
+                    first=next;
+                }
+                // A material vote only chooses among occupied samples. If the
+                // interval is unique, retaining its source material prevents
+                // thin bridges, ice edges, and exposed cave roofs from vanishing.
+                output[runIndex]=new(run.Bottom,run.Top,materialCount==0 ? run.Material : chosenMaterial);
+            }
             ranges[(z/factor)*(32/target)+x/factor]=previous=Commit(buffer,ray.Length,previous);
         }
         return new(target,Floor,ranges,buffer,MeasuredHeights);
@@ -306,7 +420,7 @@ internal sealed class SurveyVoxels
             priority = fallback;
         }
         if (column.Volume==null && column.FarVoxels is {AllProfilesMeasured:true} measured)
-            return FromMeasured(measured,priority).Coarsen(step);
+            return FromMeasured(measured,priority).Coarsen(step,priority);
         int bottom = column.Volume?.Bottom ?? column.FarVoxels!.Floor;
         int top = column.Volume?.Top ?? Enumerable.Range(0, 1024)
             .Select(i => Math.Max(column.Sample(i & 31, i >> 5).Height, column.CoverAt(i & 31, i >> 5).Height))

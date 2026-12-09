@@ -9,44 +9,63 @@ namespace TerraVista;
 // share reusable vertex slots and one quad index buffer across all VAOs.
 internal sealed class HorizonBatch : IDisposable
 {
+    internal enum CullMode
+    {
+        Normal,
+        NoDepth,
+        NoNative,
+        NoOcclusion,
+        ForceVisible,
+        Shadow
+    }
+
+    internal readonly record struct VisibilityStats(int Clusters,int Drawn,int Backface,int Radius,int Frustum,int Depth,int Native)
+    {
+        public int Rejected=>Clusters-Drawn;
+    }
+
     private const int ClusterVertices=GpuGeometry.ClusterQuads*4, BoundsBytes=52, DrawBytes=20;
     internal const int GeometryUnit=16;
-    internal static long BudgetForAvailableVideoMemory(long availableBytes) => availableBytes<=0 ? 64L<<20 :
-        Math.Max(1L<<20,Math.Min(availableBytes/16,128L<<20));
     internal static long GeometryBudget()
     {
         int count=GL.GetInteger(GetPName.NumExtensions);
         for (int i=0;i<count;i++)
         {
             if (GL.GetString(StringNameIndexed.Extensions,i)!="GL_NVX_gpu_memory_info") continue;
-            // Leave most of currently free VRAM to the game's chunks,
-            // framebuffer attachments, shadows and the desktop compositor.
+            // Reserve up to one eighth of reported free VRAM for horizon meshes.
+            // Keep the cap bounded so chunks, framebuffers, shadows and the desktop
+            // retain room even on high-memory GPUs.
             long availableKiB=GL.GetInteger((GetPName)0x9049);
-            if (availableKiB>0) return BudgetForAvailableVideoMemory(availableKiB*1024);
+            if (availableKiB>0) return HorizonGeometryBudget.ForAvailableVideoMemory(availableKiB*1024);
         }
         // Integrated GPUs and drivers without NVX reporting share the system
         // memory pool. Keep their horizon allocation deliberately small.
-        return BudgetForAvailableVideoMemory(0);
+        return HorizonGeometryBudget.ForAvailableVideoMemory(0);
     }
     private readonly long budget;
     public long ReservedBytes=>pages.Sum(p=>(long)p.Capacity*GeometryTexel.Bytes);
+    public long FailedReservations { get; private set; }
     private readonly int pageLimit=GL.GetInteger(GetPName.MaxTextureBufferSize);
     private readonly List<Page> pages = [];
+    public long UsedBytes=>pages.Sum(p=>(long)p.Used*GeometryUnit);
     private readonly HorizonSelection selection = new();
     private readonly List<HorizonSelection.PageInput> selectionPages = [];
     private readonly List<Item> selectionInput = [];
     private Item[] selectionSnapshot = [];
     private int selectionSnapshotCount;
     private bool selectionGpuDirty;
-    private readonly int program, metadata, commands, quadIndices;
+    private readonly int program, metadata, commands, cullReasons, quadIndices;
     private readonly int depthProgram,occlusionProgram,depthTiles,viewport,nativeProjection,horizonOcclusion;
     private readonly int sourceSize,sourceOffset,targetOffset;
     private int depthCells;
-    private readonly int tileCount, viewProjection, cameraBlock, cameraOffset, eyeOffset, radius, nativeOrigin;
+    private readonly int tileCount, viewProjection, cameraBlock, cameraOffset, eyeOffset, radius, nativeOrigin, cullModeUniform, recordReasonsUniform;
     private GpuCluster[] bounds = [];
     private HorizonTile[] tiles = [];
     private uint[] diagnostics = [];
+    private uint[] reasons = [];
     private int count;
+    private int cullReasonCapacity;
+    public CullMode DiagnosticCullMode { get; private set; }
     public long SelectionCalls { get; private set; }
     public long SelectionUploads { get; private set; }
     public long SelectionUploadBytes { get; private set; }
@@ -207,7 +226,7 @@ internal sealed class HorizonBatch : IDisposable
         nativeProjection=GL.GetUniformLocation(program,"nativeProjection");
         horizonOcclusion=GL.GetUniformLocation(program,"horizonOcclusion");
         this.budget=budget;
-        metadata = GL.GenBuffer(); commands = GL.GenBuffer(); quadIndices = GL.GenBuffer();
+        metadata = GL.GenBuffer(); commands = GL.GenBuffer(); cullReasons=GL.GenBuffer(); quadIndices = GL.GenBuffer();
         var indices=new int[ClusterVertices/4*6];
         for (int i=0,j=0;i<ClusterVertices;i+=4,j+=6)
         {
@@ -218,7 +237,9 @@ internal sealed class HorizonBatch : IDisposable
         GL.BindBuffer(BufferTarget.ArrayBuffer,quadIndices);
         GL.BufferData(BufferTarget.ArrayBuffer,indices.Length*sizeof(int),indices,BufferUsageHint.StaticDraw);
         GL.BindBuffer(BufferTarget.ArrayBuffer,old);
-        tileCount = GL.GetUniformLocation(program, "tileCount"); viewProjection = GL.GetUniformLocation(program, "viewProjection");
+        tileCount = GL.GetUniformLocation(program, "tileCount"); cullModeUniform=GL.GetUniformLocation(program,"cullMode");
+        recordReasonsUniform=GL.GetUniformLocation(program,"recordReasons");
+        viewProjection = GL.GetUniformLocation(program, "viewProjection");
         cameraBlock = GL.GetUniformLocation(program, "cameraBlock"); cameraOffset = GL.GetUniformLocation(program, "cameraOffset");
         eyeOffset=GL.GetUniformLocation(program,"eyeOffset");
         radius = GL.GetUniformLocation(program, "radius"); nativeOrigin = GL.GetUniformLocation(program, "nativeOrigin");
@@ -240,7 +261,7 @@ internal sealed class HorizonBatch : IDisposable
         // indirect submission while the first uploads keep their small pages.
         int target=131072<<Math.Min(4,pages.Count);
         int size=Math.Min(Math.Min(pageLimit,available),Math.Max(target,capacity));
-        if (size<capacity) return null;
+        if (size<capacity) { FailedReservations++; return null; }
         var page=new Page(size,quadIndices,metadata);
         pages.Add(page);
         return page.Allocate(capacity);
@@ -320,6 +341,9 @@ internal sealed class HorizonBatch : IDisposable
         {
             GL.BindBuffer(BufferTarget.ArrayBuffer, commands);
             GL.BufferData(BufferTarget.ArrayBuffer, bounds.Length * DrawBytes, IntPtr.Zero, BufferUsageHint.DynamicCopy);
+            GL.BindBuffer(BufferTarget.ArrayBuffer,cullReasons);
+            GL.BufferData(BufferTarget.ArrayBuffer,bounds.Length*sizeof(uint),IntPtr.Zero,BufferUsageHint.DynamicCopy);
+            cullReasonCapacity=bounds.Length;
         }
         GL.BindBuffer(BufferTarget.ArrayBuffer, metadata);
         // The previous frame may still be culling from this buffer. Replace
@@ -368,6 +392,13 @@ internal sealed class HorizonBatch : IDisposable
         }
     }
 
+    public void SetDiagnosticCullMode(CullMode mode)
+    {
+        if (DiagnosticCullMode==mode) return;
+        DiagnosticCullMode=mode;
+        cullValid=false;
+    }
+
     public void Draw(int terrainProgram, int blockLocation, float[] matrix, Vec3d camera, float distance, NativeSections native,bool cull,bool transparent,
         FrameBufferRef primary,float[] projection,Vec3f eye,int horizonDepth=0,int modelGroup=-1)
     {
@@ -376,9 +407,10 @@ internal sealed class HorizonBatch : IDisposable
         var key=(camera.X,camera.Y,camera.Z,distance,native.Revision);
         // Re-evaluate current native depth even for a stationary camera. A newly
         // opened doorway or unloaded chunk must immediately reveal the horizon.
-        bool horizon=horizonDepth>0 && count>=256;
-        bool occlusion=horizon || count>=256 && native.Count>0 && primary.DepthTextureId>0;
-        cull=cull && (occlusion || !cullValid || key!=lastCull || !matrix.AsSpan().SequenceEqual(lastMatrix));
+        bool depthCulling=DiagnosticCullMode is CullMode.Normal or CullMode.NoNative;
+        bool horizon=depthCulling && horizonDepth>0 && count>=256;
+        bool occlusion=depthCulling && (horizon || count>=256 && native.Count>0 && primary.DepthTextureId>0);
+        cull=cull && (DiagnosticCullMode!=CullMode.Normal || occlusion || !cullValid || key!=lastCull || !matrix.AsSpan().SequenceEqual(lastMatrix));
         int oldVao = GL.GetInteger(GetPName.VertexArrayBinding);
         int oldIndirect = GL.GetInteger(GetPName.DrawIndirectBufferBinding);
         int oldStorage = cull ? GL.GetInteger(GetPName.ShaderStorageBufferBinding) : 0;
@@ -386,6 +418,7 @@ internal sealed class HorizonBatch : IDisposable
         GL.ActiveTexture(TextureUnit.Texture0+GeometryUnit);
         int previousTexture=GL.GetInteger(GetPName.TextureBindingBuffer);
         var binding6 = cull ? Binding.Get(6) : default; var binding7 = cull ? Binding.Get(7) : default;
+        var binding8 = cull ? Binding.Get(8) : default;
         var binding5 = cull && occlusion ? Binding.Get(5) : default;
         int x = (int)Math.Floor(camera.X), z = (int)Math.Floor(camera.Z);
         try
@@ -435,11 +468,20 @@ internal sealed class HorizonBatch : IDisposable
                 GL.Uniform2(nativeProjection,projection[10],projection[14]);
                 GL.Uniform1(horizonOcclusion,horizon ? 1 : 0);
                 GL.Uniform1(tileCount,count); GL.UniformMatrix4(viewProjection,1,false,matrix);
+                GL.Uniform1(cullModeUniform,(int)DiagnosticCullMode);
+                GL.Uniform1(recordReasonsUniform,DiagnosticCullMode is CullMode.Normal or CullMode.Shadow ? 0 : 1);
                 GL.Uniform2(cameraBlock,x,z); GL.Uniform3(cameraOffset,(float)(camera.X-x),(float)camera.Y,(float)(camera.Z-z));
                 GL.Uniform3(eyeOffset,eye.X,eye.Y,eye.Z);
                 GL.Uniform1(radius,distance); GL.Uniform2(nativeOrigin,native.X,native.Z);
                 GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer,6,metadata);
                 GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer,7,commands);
+                if(cullReasonCapacity<count)
+                {
+                    GL.BindBuffer(BufferTarget.ShaderStorageBuffer,cullReasons);
+                    GL.BufferData(BufferTarget.ShaderStorageBuffer,count*sizeof(uint),IntPtr.Zero,BufferUsageHint.DynamicCopy);
+                    cullReasonCapacity=count;
+                }
+                GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer,8,cullReasons);
                 GL.DispatchCompute((count+63)/64,1,1);
                 GL.MemoryBarrier(MemoryBarrierFlags.CommandBarrierBit | MemoryBarrierFlags.BufferUpdateBarrierBit);
                 lastCull=key; matrix.CopyTo(lastMatrix,0); cullValid=!occlusion;
@@ -468,24 +510,46 @@ internal sealed class HorizonBatch : IDisposable
             if (cull)
             {
                 if (occlusion) binding5.Restore(5);
-                binding6.Restore(6); binding7.Restore(7);
+                binding6.Restore(6); binding7.Restore(7); binding8.Restore(8);
                 GL.BindBuffer(BufferTarget.ShaderStorageBuffer, oldStorage);
             }
         }
     }
 
     // Read back the actual nonempty GPU commands only when the player requests diagnostics.
-    public void Inspect(Action<HorizonTile> visible)
+    public VisibilityStats Inspect(Action<HorizonTile>? visible=null)
     {
-        if (count == 0) return;
+        if (count == 0) return default;
         if (diagnostics.Length < count * 5) diagnostics = new uint[bounds.Length * 5];
+        if(reasons.Length<count) reasons=new uint[bounds.Length];
         int old = GL.GetInteger(GetPName.ArrayBufferBinding);
         GL.BindBuffer(BufferTarget.ArrayBuffer, commands);
         GL.GetBufferSubData(BufferTarget.ArrayBuffer, IntPtr.Zero, count * DrawBytes, diagnostics);
+        if(DiagnosticCullMode!=CullMode.Normal)
+        {
+            GL.BindBuffer(BufferTarget.ArrayBuffer,cullReasons);
+            GL.GetBufferSubData(BufferTarget.ArrayBuffer,IntPtr.Zero,count*sizeof(uint),reasons);
+        }
         GL.BindBuffer(BufferTarget.ArrayBuffer, old);
         var seen=new HashSet<HorizonTile>();
+        int drawn=0,backface=0,radius=0,frustum=0,depth=0,native=0;
         for (int i=0;i<count;i++)
-            if (diagnostics[i*5]>0 && seen.Add(tiles[i])) visible(tiles[i]);
+        {
+            if(diagnostics[i*5]>0)
+            {
+                drawn++;
+                if(visible!=null && seen.Add(tiles[i])) visible(tiles[i]);
+            }
+            if(DiagnosticCullMode!=CullMode.Normal) switch(reasons[i])
+            {
+                case 1: backface++; break;
+                case 2: radius++; break;
+                case 3: frustum++; break;
+                case 4: depth++; break;
+                case 5: native++; break;
+            }
+        }
+        return new(count,drawn,backface,radius,frustum,depth,native);
     }
 
     public void Dispose()
@@ -493,6 +557,6 @@ internal sealed class HorizonBatch : IDisposable
         while(retired.TryDequeue(out var item)) GL.DeleteSync(item.Fence);
         foreach (var p in pages) p.Dispose();
         GL.DeleteBuffer(quadIndices); GL.DeleteBuffer(metadata); GL.DeleteBuffer(commands); GL.DeleteProgram(program);
-        GL.DeleteBuffer(depthTiles); GL.DeleteProgram(depthProgram); GL.DeleteProgram(occlusionProgram);
+        GL.DeleteBuffer(depthTiles); GL.DeleteBuffer(cullReasons); GL.DeleteProgram(depthProgram); GL.DeleteProgram(occlusionProgram);
     }
 }

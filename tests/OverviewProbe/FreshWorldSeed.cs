@@ -28,14 +28,14 @@ public sealed class FreshWorldSeed : ModSystem
             if(!int.TryParse(requested,NumberStyles.Integer,CultureInfo.InvariantCulture,out int seed))
                 throw new InvalidOperationException("Invalid benchmark generation seed.");
             server.Config.Seed=seed;
-            save.SeedWorldgen=seed;
+            save.Seed=seed;
         }
         // api.World.Seed is a separately randomized client seed in 1.23.
         // Persist both so comparisons can verify the actual generation input.
         File.WriteAllText(Path.Combine(output,"world-seed.txt"),
-            $"generation_seed={save.SeedWorldgen} client_seed={save.Seed} " +
+            $"generation_seed={save.Seed} client_seed={save.Seed} " +
             $"new_world={save.IsNewWorld} explicit_seed={requested is {Length:>0}} " +
             $"runtime={Environment.Version}{Environment.NewLine}");
-        api.Logger.Notification("[TerraVista test] Generation seed: {0}",save.SeedWorldgen);
+        api.Logger.Notification("[TerraVista test] Generation seed: {0}",save.Seed);
     }
 }

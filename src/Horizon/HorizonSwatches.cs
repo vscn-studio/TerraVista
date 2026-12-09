@@ -21,15 +21,39 @@ internal sealed class HorizonSwatches : IDisposable
         private long r, g, b, weight;
         public void Add(byte red, byte green, byte blue, byte alpha)
         {
-            r += red * alpha; g += green * alpha; b += blue * alpha; weight += alpha;
+            r += LinearChannel[red] * alpha;
+            g += LinearChannel[green] * alpha;
+            b += LinearChannel[blue] * alpha;
+            weight += alpha;
         }
         public readonly int Color(int fallback = 0) => weight == 0 ? fallback :
-            (int)((r + weight / 2) / weight) | (int)((g + weight / 2) / weight) << 8 | (int)((b + weight / 2) / weight) << 16;
+            Encode(r / (double)weight) | Encode(g / (double)weight) << 8 | Encode(b / (double)weight) << 16;
         public readonly float Opacity(int width,int height) => (float)(weight/(255.0*width*height));
         public static Mean operator +(Mean a, Mean b) => new()
         {
             r = a.r + b.r, g = a.g + b.g, b = a.b + b.b, weight = a.weight + b.weight
         };
+
+        private static readonly int[] LinearChannel = CreateLinearChannel();
+
+        private static int[] CreateLinearChannel()
+        {
+            var channels = new int[256];
+            for (int i=0;i<channels.Length;i++)
+            {
+                double encoded=i/255.0;
+                double linear=encoded<=0.04045 ? encoded/12.92 : Math.Pow((encoded+0.055)/1.055,2.4);
+                channels[i]=(int)Math.Round(linear*65535.0);
+            }
+            return channels;
+        }
+
+        private static int Encode(double linear)
+        {
+            linear=Math.Clamp(linear/65535.0,0.0,1.0);
+            double encoded=linear<=0.0031308 ? linear*12.92 : 1.055*Math.Pow(linear,1.0/2.4)-0.055;
+            return Math.Clamp((int)Math.Round(encoded*255.0),0,255);
+        }
     }
 
     private sealed class Job(int sub, int texture, int x, int y, int width, int height)

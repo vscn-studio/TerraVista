@@ -129,8 +129,8 @@ internal static class ObservedRetreatChecks
                 var parents=positions.Select(plan.SurveyTile).Distinct().ToArray();
                 Check(parents.All(t=>t.Size<=256) && plan.SurveyRendering,"local cached survey lacked bounded render tiles");
                 PumpUntil(()=>parents.All(display.Uploaded.ContainsKey),"worker did not generate the observed terrain's distant replacement");
-                Check(positions.All(display.Draws) && positions.All(p=>display.Fidelity(p)==1),
-                    "uploaded distant parent removed observed coverage or degraded source shape");
+                Check(positions.All(display.Draws) && positions.All(p=>display.Fidelity(p)>0),
+                    "uploaded distant parent removed observed coverage or published an invalid sampling level");
                 display.Select(plan,true);
                 Check(positions.All(display.Draws),"memory-pressure cleanup removed the distant observed owner");
 

@@ -16,6 +16,7 @@ internal static class GeometryChecks
         if(args is ["--horizon-selection"]) { HorizonSelectionChecks.Run(); return; }
         if(args is ["--far-encoding"]) { FarSurfaceEncodingChecks.Run(); FarSurfaceEncodingChecks.Measure(); return; }
         if(args is ["--native-capture"]) { NativeCaptureChecks.Run(); return; }
+        if(args is ["--spatial-reduction"]) { SpatialReductionChecks.Run(); return; }
         if(args is ["--voxel-packing"]) { VoxelPackingChecks.Run(); return; }
         if(args is ["--lighting-data"]) { LightingDataChecks.Run(); return; }
         if(args is ["--dynamic-models"]) { HorizonChecks.CheckDynamicShapeExclusion(); return; }
@@ -74,6 +75,8 @@ internal static class GeometryChecks
             Require((Decode(id)|(Decode(id>>8)<<8))==id,"Baked model sprite ID did not round-trip");
         }
         LightingDataChecks.Run();
+        NativeSectionMaskChecks.Run();
+        HorizonTextureFilterChecks.Run();
         CheckLightingGradient();
         CheckUnsupportedGeometry();
         HorizonChecks.Run();

@@ -1,4 +1,3 @@
-using HarmonyLib;
 using System.Linq.Expressions;
 using System.Reflection;
 using OpenTK.Graphics.OpenGL;
@@ -11,14 +10,11 @@ namespace TerraVista;
 // Two rows of bitsets per column band preserve that distinction during edge rebuilds.
 internal sealed class NativeSections : IDisposable
 {
-    private static readonly AccessTools.FieldRef<ClientChunk,ModelDataPoolLocation[]> Center =
-        AccessTools.FieldRefAccess<ClientChunk,ModelDataPoolLocation[]>("centerModelPoolLocations");
-    private static readonly AccessTools.FieldRef<ClientChunk,ModelDataPoolLocation[]> Edge =
-        AccessTools.FieldRefAccess<ClientChunk,ModelDataPoolLocation[]>("edgeModelPoolLocations");
-    private static readonly AccessTools.FieldRef<ClientWorldMap,Dictionary<long,ClientChunk>> Chunks =
-        AccessTools.FieldRefAccess<ClientWorldMap,Dictionary<long,ClientChunk>>("chunks");
-    private static readonly AccessTools.FieldRef<ClientWorldMap,object> ChunksLock =
-        AccessTools.FieldRefAccess<ClientWorldMap,object>("chunksLock");
+    private const BindingFlags InstanceMembers=BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic;
+    private static readonly FieldInfo? CenterField=typeof(ClientChunk).GetField("centerModelPoolLocations",InstanceMembers);
+    private static readonly FieldInfo? EdgeField=typeof(ClientChunk).GetField("edgeModelPoolLocations",InstanceMembers);
+    private static readonly FieldInfo? ChunksField=typeof(ClientWorldMap).GetField("chunks",InstanceMembers);
+    private static readonly FieldInfo? ChunksLockField=typeof(ClientWorldMap).GetField("chunksLock",InstanceMembers);
     private static readonly Func<ModelDataPoolLocation,bool>? ReadHidden = CreateMemberReader<bool>("Hide");
     private static readonly Func<ModelDataPoolLocation,bool>? ReadFrustumVisible = CreateMemberReader<bool>("FrustumVisible");
     private static readonly Func<ModelDataPoolLocation,bool>? ReadCullVisible = CreateCullVisibilityReader();
@@ -58,10 +54,20 @@ internal sealed class NativeSections : IDisposable
         active=this;
         // After an atlas reload some native pools already exist.
         var world=game.WorldMap;
-        lock (ChunksLock(world))
-            foreach (var (index,chunk) in Chunks(world))
+        var chunkLock=ReadField<object>(world,ChunksLockField);
+        var chunks=ReadField<Dictionary<long,ClientChunk>>(world,ChunksField);
+        if(chunkLock==null || chunks==null)
+        {
+            game.Logger.Warning("TerraVista native-section visibility is unavailable for this game build. Distant geometry will remain visible.");
+            return;
+        }
+        if(CenterField==null || EdgeField==null || TessXField==null || TessYField==null || TessZField==null)
+            game.Logger.Warning("TerraVista native-section tracking is incomplete for this game build. Distant geometry will remain visible where native ownership is uncertain.");
+        lock (chunkLock)
+            foreach (var (index,chunk) in chunks)
             {
-                if (Center(chunk)==null && Edge(chunk)==null) continue;
+                if (ReadField<ModelDataPoolLocation[]>(chunk,CenterField)==null &&
+                    ReadField<ModelDataPoolLocation[]>(chunk,EdgeField)==null) continue;
                 var p=world.ChunkPosFromChunkIndex3D(index);
                 if (p.Dimension==0) uploaded[(p.X,p.Y,p.Z)]=chunk;
             }
@@ -70,21 +76,21 @@ internal sealed class NativeSections : IDisposable
     public static void Uploaded(TesselatedChunk tesschunk,ClientChunk hostChunk)
     {
         if (active is not {} map) return;
-        int y=TessY(tesschunk);
+        if(!TryReadInt(tesschunk,TessYField,out int y) ||
+            !TryReadInt(tesschunk,TessXField,out int x) || !TryReadInt(tesschunk,TessZField,out int z)) return;
         if ((uint)y<map.game.BlockAccessor.MapSizeY)
         {
-            map.uploaded[(TessX(tesschunk)>>5,y>>5,TessZ(tesschunk)>>5)]=hostChunk;
-            map.uploadedColumn?.Invoke(new(TessX(tesschunk)>>5,TessZ(tesschunk)>>5));
+            map.uploaded[(x>>5,y>>5,z>>5)]=hostChunk;
+            map.uploadedColumn?.Invoke(new(x>>5,z>>5));
         }
     }
-    private static readonly AccessTools.FieldRef<TesselatedChunk,int> TessX=AccessTools.FieldRefAccess<TesselatedChunk,int>("positionX"),
-        TessY=AccessTools.FieldRefAccess<TesselatedChunk,int>("positionYAndDimension"),
-        TessZ=AccessTools.FieldRefAccess<TesselatedChunk,int>("positionZ");
+    private static readonly FieldInfo? TessXField=typeof(TesselatedChunk).GetField("positionX",InstanceMembers);
+    private static readonly FieldInfo? TessYField=typeof(TesselatedChunk).GetField("positionYAndDimension",InstanceMembers);
+    private static readonly FieldInfo? TessZField=typeof(TesselatedChunk).GetField("positionZ",InstanceMembers);
 
     private bool OwnsPart(ModelDataPoolLocation[]? parts)
     {
-        if (parts==null) return false;
-        if (parts.Length==0) return true;
+        if (parts is not {Length:>0}) return false;
         bool visible=false;
         foreach (var p in parts)
         {
@@ -98,29 +104,52 @@ internal sealed class NativeSections : IDisposable
         return visible;
     }
 
+    private static T? ReadField<T>(object owner,FieldInfo? field) where T:class
+    {
+        try { return field?.GetValue(owner) as T; }
+        catch { return null; }
+    }
+
+    private static bool TryReadInt(object owner,FieldInfo? field,out int value)
+    {
+        try
+        {
+            if(field?.GetValue(owner) is int result) { value=result; return true; }
+        }
+        catch { }
+        value=0;
+        return false;
+    }
+
     private static Func<ModelDataPoolLocation,T>? CreateMemberReader<T>(string name)
     {
-        const BindingFlags flags=BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic;
-        var parameter=Expression.Parameter(typeof(ModelDataPoolLocation),"location");
-        Expression? value=ReadMember(parameter,name,flags);
-        return value==null ? null : Expression.Lambda<Func<ModelDataPoolLocation,T>>(
-            Expression.Convert(value,typeof(T)),parameter).Compile();
+        try
+        {
+            var parameter=Expression.Parameter(typeof(ModelDataPoolLocation),"location");
+            Expression? value=ReadMember(parameter,name,InstanceMembers);
+            return value==null ? null : Expression.Lambda<Func<ModelDataPoolLocation,T>>(
+                Expression.Convert(value,typeof(T)),parameter).Compile();
+        }
+        catch { return null; }
     }
 
     private static Func<ModelDataPoolLocation,bool>? CreateCullVisibilityReader()
     {
-        const BindingFlags instanceFlags=BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic;
-        var parameter=Expression.Parameter(typeof(ModelDataPoolLocation),"location");
-        var cull=ReadMember(parameter,"CullVisible",instanceFlags);
-        var indexField=typeof(ModelDataPoolLocation).GetField("VisibleBufIndex",BindingFlags.Static|BindingFlags.Public|BindingFlags.NonPublic);
-        Expression? index=indexField?.FieldType==typeof(int) ? Expression.Field(null,indexField) : null;
-        if (cull==null || index==null) return null;
-        var item=cull.Type.GetProperty("Item",instanceFlags);
-        if (item==null || item.PropertyType!=typeof(bool) || item.GetIndexParameters().Length!=1) return null;
-        // The engine rotates this buffer. Capturing its initial value hides
-        // currently visible sections using a stale occlusion result.
-        var value=Expression.Property(cull,item,index);
-        return Expression.Lambda<Func<ModelDataPoolLocation,bool>>(value,parameter).Compile();
+        try
+        {
+            var parameter=Expression.Parameter(typeof(ModelDataPoolLocation),"location");
+            var cull=ReadMember(parameter,"CullVisible",InstanceMembers);
+            var indexField=typeof(ModelDataPoolLocation).GetField("VisibleBufIndex",BindingFlags.Static|BindingFlags.Public|BindingFlags.NonPublic);
+            Expression? index=indexField?.FieldType==typeof(int) ? Expression.Field(null,indexField) : null;
+            if (cull==null || index==null) return null;
+            var item=cull.Type.GetProperty("Item",InstanceMembers);
+            if (item==null || item.PropertyType!=typeof(bool) || item.GetIndexParameters().Length!=1) return null;
+            // The engine rotates this buffer. Capturing its initial value hides
+            // currently visible sections using a stale occlusion result.
+            var value=Expression.Property(cull,item,index);
+            return Expression.Lambda<Func<ModelDataPoolLocation,bool>>(value,parameter).Compile();
+        }
+        catch { return null; }
     }
 
     private static Expression? ReadMember(Expression instance,string name,BindingFlags flags)
@@ -147,8 +176,8 @@ internal sealed class NativeSections : IDisposable
         Count=0;
         foreach (var (key,chunk) in uploaded)
         {
-            var center=Center(chunk);
-            var edge=Edge(chunk);
+            var center=ReadField<ModelDataPoolLocation[]>(chunk,CenterField);
+            var edge=ReadField<ModelDataPoolLocation[]>(chunk,EdgeField);
             if (chunk.Disposed || center==null && edge==null) { uploaded.Remove(key); continue; }
             int cx=key.X-X,cz=key.Z-Z,cy=key.Y;
             if ((uint)cx>=span || (uint)cz>=span || (uint)cy>=32*bands || !chunk.LoadedFromServer) continue;

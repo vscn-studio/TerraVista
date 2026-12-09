@@ -1,4 +1,5 @@
 using Vintagestory.API.Client;
+using System.Buffers;
 using static TerraVista.FarSurface;
 
 namespace TerraVista;
@@ -12,6 +13,17 @@ internal static class FarMesher
         public SurfacePoint Ground=>Cell.Ground;
     }
     private readonly record struct Cap(int Material,int Color,float Y,int Relief);
+    private sealed class BuildScratch(int rayCapacity) : IDisposable
+    {
+        public readonly Ray[] Rays=ArrayPool<Ray>.Shared.Rent(rayCapacity);
+        public readonly Cap[] Caps=ArrayPool<Cap>.Shared.Rent(rayCapacity);
+
+        public void Dispose()
+        {
+            ArrayPool<Ray>.Shared.Return(Rays,clearArray:true);
+            ArrayPool<Cap>.Shared.Return(Caps,clearArray:true);
+        }
+    }
     private static int Color(int rgb)=>unchecked((int)0xff000000)|(rgb&255)<<16|(rgb&0xff00)|rgb>>16;
     internal static int Spacing(int tileStep,bool reduced=false)=>Math.Clamp(tileStep*(reduced?2:1)/2,Unit,32);
 
@@ -80,11 +92,14 @@ internal static class FarMesher
         bool fine=view.UsesDetailedMesh(tile);
         bool farModels=view.UsesFarModels(tile);
         int profileStride=view.ProfileStride(tile);
-        int unit=fine ? 1 : Unit;
-        int spacing=Spacing(tile.Step,lightweight);
+        int unit=fine ? 1 : view.FarSampleStep(tile);
+        int spacing=Math.Max(view.FarSampleStep(tile),Spacing(tile.Step,lightweight));
         int nx=(width+unit-1)/unit,nz=(depth+unit-1)/unit;
-        var rays=new Ray[nx*nz];
-        var caps=new Cap[rays.Length];
+        using var scratch=new BuildScratch(nx*nz);
+        var rays=scratch.Rays;
+        var caps=scratch.Caps;
+        Array.Clear(rays,0,nx*nz);
+        Array.Clear(caps,0,nx*nz);
         var borders=new Dictionary<(int X,int Z),Ray>();
         var air=new Dictionary<ColumnPos,ExteriorAir?>();
         bool VisibleAir(int x,int z,int bottom,int top)
@@ -132,7 +147,7 @@ internal static class FarMesher
                 if (fine && rays[z*nx+x].Known) continue;
                 bool edge=cx==0 || cz==0 || cx+32>=width || cz+32>=depth;
                 var ray=detail?.Volume is {} volume ? VolumeRay(detail,volume,wx,wz) :
-                    ReadRay(column,wx,wz,fine?Unit:edge?Spacing(tile.Step):spacing,models,profileStride);
+                    ReadRay(column,wx,wz,fine?Unit:edge?Math.Max(Spacing(tile.Step),view.FarSampleStep(tile)):spacing,models,profileStride);
                 if (!ray.Known) { Quality(x,z,0); continue; }
                 if (fine)
                 {
@@ -159,15 +174,16 @@ internal static class FarMesher
             int span=nominal*HorizonTile.Cells;
             // Groups touch tile boundaries at the ordinary level even when
             // memory pressure thins the interior, so independent tiles agree.
+            var neighbour=new HorizonTile(wx & -span,wz & -span,span);
             var next=view.DetailedAt(wx,wz,nominal) ? DetailedRay(store,wx,wz,models) :
-                ReadRay(store.GetFar(ColumnPos.At(wx,wz)),wx,wz,Spacing(nominal),models,
+                ReadRay(store.GetFar(ColumnPos.At(wx,wz)),wx,wz,Math.Max(Spacing(nominal),view.FarSampleStep(neighbour)),models,
                     view.ProfileStride(new(wx & -span,wz & -span,span)));
             borders[(x,z)]=next;
             return next;
         }
         bool fineModels=view.NeedsFineModels(tile);
         int modelBudget=lightweight?8192:32768;
-        var patchCaps=new Cap[Unit*Unit];
+        var patchCaps=new Cap[unit*unit];
         int patchSize=Math.Min(32,tile.Size);
         int patchesPerSide=tile.Size/patchSize,patchCount=patchesPerSide*patchesPerSide;
         int cellsPerSide=patchSize/unit,cellCount=cellsPerSide*cellsPerSide;
@@ -191,7 +207,7 @@ internal static class FarMesher
                         Emit(px,pz,sample);
                         px=(px & -sample.Size)+sample.Size;
                     }
-                    MergeCaps(patchCaps,Unit,Math.Min(unit,width-x),Math.Min(unit,depth-z),1,x,z);
+                    MergeCaps(patchCaps,unit,Math.Min(unit,width-x),Math.Min(unit,depth-z),1,x,z);
                 }
                 else Emit(x,z,ray);
             }
@@ -229,7 +245,7 @@ internal static class FarMesher
                         var cap=new Cap(run.Material,color,top,light);
                         if (ray.Size<unit)
                         {
-                            for (int row=z;row<ez;row++) Array.Fill(patchCaps,cap,(row&7)*Unit+(x&7),ex-x);
+                            for (int row=z;row<ez;row++) Array.Fill(patchCaps,cap,(row&(unit-1))*unit+(x&(unit-1)),ex-x);
                         }
                         else
                             for (int row=z/unit;row<(ez+unit-1)/unit;row++)

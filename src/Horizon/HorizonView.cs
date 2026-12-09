@@ -78,6 +78,23 @@ internal sealed class HorizonView
         double fx=dx-focusDistance*forwardX, fz=dz-focusDistance*forwardZ;
         return Math.Sqrt(fx*fx+fz*fz) + 0.12*distance;
     }
+    internal double TilePriority(HorizonTile tile)
+    {
+        int centerX=tile.X+tile.Size/2,centerZ=tile.Z+tile.Size/2;
+        double x=centerX-CenterX,z=centerZ-CenterZ;
+        double distance=Math.Sqrt(x*x+z*z+(double)Altitude*Altitude);
+        double forward=x*forwardX+z*forwardZ;
+        double lateral=Math.Abs(-x*forwardZ+z*forwardX);
+        double halfTile=tile.Size*0.5;
+        double depth=Math.Max(1,forward);
+        double halfWidth=ProjectionScale>0 ? 1.8 : 1.6;
+        double projectedRadius=halfTile/depth;
+        bool inViewport=forward+halfTile>0 && lateral/depth<=halfWidth+projectedRadius;
+        if (!inViewport || elevated) return Priority(centerX,centerZ);
+        double projectedWidth=ProjectionScale>0 ? ProjectionScale*tile.Size/Math.Max(tile.Size,distance) : tile.Size/Math.Max(1,distance)*128;
+        double visibleBonus=96+Math.Min(160,projectedWidth*0.2);
+        return Priority(centerX,centerZ)-visibleBonus;
+    }
     internal bool SamePriorityOrder(HorizonView other) => CenterX==other.CenterX && CenterZ==other.CenterZ &&
         Heading==other.Heading && Pitch==other.Pitch && horizontalWeight==other.horizontalWeight &&
         elevated==other.elevated && focusDistance==other.focusDistance;
@@ -106,6 +123,15 @@ internal sealed class HorizonView
     // Focal length is measured in framebuffer pixels, including FOV and zoom.
     // Keep the surrounding geometry at the same quality during camera rotation.
     internal double ProjectedPixels(double size,double distance)=>ProjectionScale*size/Math.Max(1,distance);
+
+    internal int FarSampleStep(HorizonTile tile)
+    {
+        if (ProjectionScale<=0) return FarSurface.Unit;
+        double distance=Math.Sqrt(tile.DistanceSquared(CenterX,CenterZ,CameraMargin)+(double)Altitude*Altitude);
+        int step=FarSurface.Unit;
+        while(step<32 && ProjectedPixels(step*2,distance)<=0.75) step*=2;
+        return step;
+    }
 
     internal double SurfaceDistance(int x,int z,int size,double minY,double maxY)
     {
@@ -279,8 +305,11 @@ internal sealed class HorizonView
             Tiles=previous.Tiles; Selected=previous.Selected; Resident=previous.Resident; Bounds=previous.Bounds;
             BuildOrder=previous.SamePriorityOrder(this) ? previous.BuildOrder :
                 Tiles.Where(t=>(overview || t.Size!=WorldSurvey.Size) && Refines(t))
-                    .OrderBy(t=>Priority(t.X+t.Size/2,t.Z+t.Size/2)).ToArray();
-            SurveyPages=previous.SurveyPages; SurveyTiles=previous.SurveyTiles;
+                    .OrderBy(TilePriority).ToArray();
+            SurveyPages=previous.SamePriorityOrder(this) ? previous.SurveyPages :
+                previous.SurveyPages.OrderBy(TilePriority).ToArray();
+            SurveyTiles=previous.SamePriorityOrder(this) ? previous.SurveyTiles :
+                previous.SurveyTiles.OrderBy(TilePriority).ToArray();
         }
         else
         {
@@ -308,7 +337,7 @@ internal sealed class HorizonView
                 while (p.Size<HorizonTile.MaxSize) { p=p.Parent; Resident.Add(p); }
             }
             SurveyPages=overview && !fullWorldLoad ? [] : Resident.Where(t=>t.Size==WorldSurvey.Size).ToArray();
-            Array.Sort(SurveyPages,(a,b)=>WorldSurvey.PageOrder(a,b,x,z));
+            Array.Sort(SurveyPages,(a,b)=>TilePriority(a).CompareTo(TilePriority(b)));
             var surveyTiles=new List<HorizonTile>();
             if (SurveyRendering)
                 foreach (var page in SurveyPages)
@@ -329,9 +358,9 @@ internal sealed class HorizonView
                         }
                     }
                 }
-            SurveyTiles=SurveyRendering ? surveyTiles.OrderBy(t=>t.DistanceSquared(x,z)).ToArray() : SurveyPages;
+            SurveyTiles=SurveyRendering ? surveyTiles.OrderBy(TilePriority).ToArray() : SurveyPages;
             BuildOrder=Tiles.Where(t=>(overview || t.Size!=WorldSurvey.Size) && Refines(t))
-                .OrderBy(t=>Priority(t.X+t.Size/2,t.Z+t.Size/2)).ToArray();
+                .OrderBy(TilePriority).ToArray();
         }
         SurveySelected=previous?.SurveyTiles==SurveyTiles ? previous.SurveySelected : [..SurveyTiles];
         DetailPages=!SurveyAssistance ? [] :

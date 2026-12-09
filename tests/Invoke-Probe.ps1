@@ -69,7 +69,11 @@ try {
     }
     if (!(Test-Path -LiteralPath $result)) { throw "Benchmark ended without a measurement. See $runDir" }
     $report = (Get-Content -LiteralPath $result -Raw).Trim()
-    if (!$report.StartsWith('PASS ')) { throw "$report (see $runDir)" }
+    if ($report -eq 'complete') {
+        foreach ($name in 'bench.txt','frames.csv','coverage.csv','surface.png') {
+            if (!(Test-Path -LiteralPath (Join-Path $runDir $name))) { throw "Incomplete rotation capture. Missing $name in $runDir" }
+        }
+    } elseif (!$report.StartsWith('PASS ')) { throw "$report (see $runDir)" }
     Write-Output $report
 } finally {
     if ($stdout) {

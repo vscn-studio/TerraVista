@@ -35,8 +35,7 @@ internal sealed class MeshRetry : IDisposable
                 if(!HorizonOwnership.CanPublish(view,candidate,previous.ColumnCoverage,previous.Revisions,previous.SampleSteps)) return;
             }
             else if(!coverage && fillsGap || coverage==fillsGap &&
-                view.Priority(candidate.Tile.X+candidate.Tile.Size/2,candidate.Tile.Z+candidate.Tile.Size/2)>=
-                view.Priority(previous.Tile.X+previous.Tile.Size/2,previous.Tile.Z+previous.Tile.Size/2)) return;
+                view.TilePriority(candidate.Tile)>=view.TilePriority(previous.Tile)) return;
             previous.Packed?.Dispose();
         }
         Mesh=candidate; fillsGap=coverage; retryAt=now+50;
@@ -55,7 +54,7 @@ internal sealed class SpaceRetryQueue
     public void Reclaimed(HorizonView view,IEnumerable<HorizonTile> waiting)
     {
         queued.Clear();
-        foreach(var tile in waiting.OrderBy(t=>view.Priority(t.X+t.Size/2,t.Z+t.Size/2))) queued.Enqueue(tile);
+        foreach(var tile in waiting.OrderBy(view.TilePriority)) queued.Enqueue(tile);
     }
     public bool TryTake(HorizonView view,HashSet<HorizonTile> waiting,HorizonTile? deferred,HorizonTile? active,out HorizonTile tile)
     {

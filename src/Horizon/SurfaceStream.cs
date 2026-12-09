@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 
@@ -8,6 +9,12 @@ internal readonly record struct ViewRequest(int X, int Z, int Radius, int Native
     float FineModelDistance,int Altitude,bool Overview,int Pitch,int HeightAboveGround,int Preload,float FarModelDistance,int ProjectionScale,bool SurveyAssistance,int CameraHeight,bool FullWorldLoad);
 
 internal readonly record struct SurveyMeshQuality(double Scale,int MinY,int MaxY,bool Exact,bool ModelDetail,bool MixedModelDetail=false);
+
+internal static class HorizonUploadBudget
+{
+    internal static int Bytes(double frameMilliseconds) =>
+        frameMilliseconds <= 16.67 ? 2 << 20 : frameMilliseconds <= 33.34 ? 1 << 20 : 512 << 10;
+}
 
 internal sealed class SurfaceStream : IDisposable
 {
@@ -75,9 +82,20 @@ internal sealed class SurfaceStream : IDisposable
     internal SurfaceMap Map { get; }
     private HorizonView? view;
     private int restored, writes;
+    private long meshBuilds,meshBuildMicroseconds;
     public HorizonView? View => Volatile.Read(ref view);
     public int Restored => Volatile.Read(ref restored);
     public int Writes => Volatile.Read(ref writes);
+    public long MeshBuilds=>Interlocked.Read(ref meshBuilds);
+    public long MeshBuildMicroseconds=>Interlocked.Read(ref meshBuildMicroseconds);
+    public int PendingMeshes=>meshes.Count;
+    public int PendingRequests=>requests.Count+groundRequests.Count+gapRequests.Count+aheadRequests.Count+surveys.Count+replies.Count+archives.Count;
+    public int PendingColumns { get { lock(gate) return pending.Count; } }
+    private void RecordMeshBuild(long started)
+    {
+        Interlocked.Increment(ref meshBuilds);
+        Interlocked.Add(ref meshBuildMicroseconds,(long)(Stopwatch.GetElapsedTime(started).TotalMilliseconds*1000));
+    }
     public bool TryGetMesh(out TileGeometry mesh)
     {
         if (!meshes.TryDequeue(out mesh!)) return false;
@@ -188,7 +206,7 @@ internal sealed class SurfaceStream : IDisposable
             // consume a later invalidation when it reaches the queue head.
             long ticket=++surveyTicket;
             surveyDirty[t]=(ticket,coverage);
-            (coverage ? surveyQueue : surveyUpdates).Enqueue((t,ticket),view.Priority(t.X+t.Size/2,t.Z+t.Size/2));
+            (coverage ? surveyQueue : surveyUpdates).Enqueue((t,ticket),view.TilePriority(t));
         }
         var built = new HashSet<HorizonTile>();
         var reduced=new HashSet<HorizonTile>();
@@ -206,7 +224,7 @@ internal sealed class SurfaceStream : IDisposable
         void QueueUpdate(HorizonTile tile)
         {
             if (view!=null && queued.Add(tile))
-                updates.Enqueue(tile,view.Priority(tile.X+tile.Size/2,tile.Z+tile.Size/2));
+                updates.Enqueue(tile,view.TilePriority(tile));
         }
         var climates=new Dictionary<ColumnPos,byte[]>();
         foreach (var item in store.ReadClimates())
@@ -286,7 +304,7 @@ internal sealed class SurfaceStream : IDisposable
             if (detailed ? store.Get(p)?.Volume!=null : store.HasSurface(p)) return false;
             // An upgrade to an already drawn surface can wait behind an empty
             // column in the same part of the view.
-            double priority=detailed ? view.Priority(p.X*32+16,p.Z*32+16) : view.RequestPriority(p);
+            double priority=detailed ? view.TilePriority(new(p.X*32,p.Z*32,32)) : view.RequestPriority(p);
             scheduled[p]=now;
             (view.IsAhead(p)?aheadRequests:gap?gapRequests:detailed?requests:groundRequests).Enqueue(new(p,priority));
             return true;
@@ -342,7 +360,7 @@ internal sealed class SurfaceStream : IDisposable
                     surveyUpdates.Clear();
                     foreach (var (tile,pending) in surveyDirty)
                         (pending.Coverage ? surveyQueue : surveyUpdates)
-                            .Enqueue((tile,pending.Ticket),plan.Priority(tile.X+tile.Size/2,tile.Z+tile.Size/2));
+                            .Enqueue((tile,pending.Ticket),plan.TilePriority(tile));
                 }
                 if (!sameLayout || previous!.ProjectionScale!=plan.ProjectionScale || previous.CameraHeight!=plan.CameraHeight ||
                     previous.CenterX!=plan.CenterX || previous.CenterZ!=plan.CenterZ)
@@ -571,7 +589,9 @@ internal sealed class SurfaceStream : IDisposable
                 if (!pending.Coverage) nextRefinement=now+50;
                 bool pack=PackGpuMeshes;
                 var buffer=pack ? buildBuffer??=new MeshData(128,192,withUv:true,withRgba:true,withFlags:true) : null;
+                long meshStart=Stopwatch.GetTimestamp();
                 var mesh=SurveyMesher.Build(store.Survey,pageTile,mapX,mapZ,models,pack,view.SurveyStride(pageTile),view.SurveyResolution(pageTile),view,buffer);
+                RecordMeshBuild(meshStart);
                 if (buffer?.SizeInBytes()>(64<<20)) buildBuffer=null;
                 if (mesh.SurfaceTriangles>0)
                 {
@@ -618,8 +638,10 @@ internal sealed class SurfaceStream : IDisposable
                     // source arrays until the render thread has uploaded them.
                     bool pack=PackGpuMeshes;
                     var buffer=pack ? buildBuffer??=new MeshData(128,192,withUv:true,withRgba:true,withFlags:true) : null;
+                    long meshStart=Stopwatch.GetTimestamp();
                     var mesh = reduced.Contains(selected) ? FarMesher.Build(store,selected,mapX,mapZ,view,models,true,buffer,pack) :
                         SurfaceMesher.Build(store,selected,mapX,mapZ,view,models,buffer,pack);
+                    RecordMeshBuild(meshStart);
                     if (pack)
                     {
                         mesh=mesh with { Packed=mesh.Packed??(mesh.SurfaceTriangles>0 ? GpuGeometry.Pack(mesh,models) : null), SourceMesh=null };

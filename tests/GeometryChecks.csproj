@@ -10,6 +10,7 @@
   <ItemGroup>
     <Compile Remove="OverviewProbe/**/*.cs" />
     <Compile Include="../src/Horizon/HorizonOwnership.cs;../src/Horizon/PreloadArea.cs" />
+    <Compile Include="../src/Horizon/HorizonGeometryBudget.cs" />
     <Compile Include="../src/Horizon/GpuQuad.cs" />
     <Compile Include="../src/Horizon/HorizonSelection.cs" />
     <Compile Include="../src/Horizon/MeshRetry.cs" />
@@ -24,6 +25,7 @@
     <Compile Include="../src/Horizon/NativeCaptureAccess.cs" />
     <Compile Include="../src/Horizon/SurfaceStream.cs;../src/Horizon/SurfaceMessages.cs" />
     <Compile Include="../src/Horizon/ModelSpriteIndex.cs" />
+    <Compile Include="../src/Horizon/HorizonSwatches.cs" />
     <Compile Include="../src/Horizon/SurfaceMap.cs" />
     <Compile Include="../src/Horizon/IncompleteColumns.cs" />
     <Compile Include="../src/TerraVistaSettings.cs" />
@@ -32,6 +34,7 @@
     <Compile Include="../src/TerrainBuffers.cs;../src/TerrainFace.cs;../src/TerrainMesher.cs" />
     <Compile Include="../src/Horizon/SurfaceColumn.cs;../src/Horizon/SurfaceStore.cs;../src/Horizon/HorizonView.cs;../src/Horizon/SurfaceMesher.cs" />
     <Reference Include="VintagestoryAPI" HintPath="$(GamePath)/VintagestoryAPI.dll" />
+    <Reference Include="OpenTK.Graphics" HintPath="$(GamePath)/Lib/OpenTK.Graphics.dll" />
     <Reference Include="protobuf-net" HintPath="$(GamePath)/Lib/protobuf-net.dll" />
     <Reference Include="Newtonsoft.Json" HintPath="$(GamePath)/Lib/Newtonsoft.Json.dll" />
     <None Include="$(GamePath)/Lib/libzstd.dll" Link="libzstd.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(GamePath)/Lib/libzstd.dll')" />

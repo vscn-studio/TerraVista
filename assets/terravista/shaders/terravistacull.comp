@@ -10,7 +10,10 @@ struct Cluster {
 struct Draw { uint count, instances, firstIndex; int baseVertex; uint baseInstance; };
 layout(std430, binding = 6) readonly buffer Clusters { Cluster clusters[]; };
 layout(std430, binding = 7) writeonly buffer Commands { Draw draws[]; };
+layout(std430, binding = 8) writeonly buffer CullReasons { uint reasons[]; };
 uniform int tileCount;
+uniform int cullMode;
+uniform int recordReasons;
 uniform mat4 viewProjection;
 uniform ivec2 cameraBlock;
 uniform vec3 cameraOffset;
@@ -56,9 +59,12 @@ bool hiddenByTerrain(vec3 lo,vec3 hi) {
     return true;
 }
 
-bool visible(vec3 lo, vec3 hi) {
+bool withinRadius(vec3 lo, vec3 hi) {
     vec2 nearEdge = max(max(lo.xz, -hi.xz), vec2(0.0));
-    if (dot(nearEdge, nearEdge) >= radius * radius) return false;
+    return dot(nearEdge, nearEdge) < radius * radius;
+}
+
+bool inFrustum(vec3 lo, vec3 hi) {
     mat4 rows = transpose(viewProjection);
     for (int axis = 0; axis < 3; axis++) {
         for (int side = -1; side <= 1; side += 2) {
@@ -81,24 +87,47 @@ void main() {
     bool back=t.direction==0 && lo.y>eyeOffset.y || t.direction==5 && hi.y<eyeOffset.y ||
         t.direction==1 && hi.x<eyeOffset.x || t.direction==2 && lo.x>eyeOffset.x ||
         t.direction==3 && hi.z<eyeOffset.z || t.direction==4 && lo.z>eyeOffset.z;
-    bool draw=!back && visible(lo,hi);
-    if (draw && viewport.x>0 && hiddenByTerrain(lo,hi)) draw=false;
+    uint reason=0u;
+    bool diagnosticForce=cullMode==4;
+    bool shadowCull=cullMode==5;
+    bool draw=diagnosticForce;
+    if(shadowCull)
+    {
+        if(!inFrustum(lo,hi)) reason=3u;
+        else draw=true;
+    }
+    else if(!diagnosticForce)
+    {
+        if(back) reason=1u;
+        else if(!withinRadius(lo,hi)) reason=2u;
+        else if(!inFrustum(lo,hi)) reason=3u;
+        else if(cullMode!=1 && cullMode!=3 && viewport.x>0 && hiddenByTerrain(lo,hi)) reason=4u;
+        else draw=true;
+    }
     int width=t.size>>5;
     ivec2 first=(ivec2(t.x,t.z)>>5)-nativeOrigin;
     ivec2 extent=textureSize(nativeSections,0);
     int firstY=t.nativeY&65535, lastY=t.nativeY>>16;
-    if (draw && width<=8 && t.nativeY>=0 && (lastY>>5)<extent.y/(2*extent.x) &&
-        all(greaterThanEqual(first,ivec2(0))) && all(lessThanEqual(first+width,ivec2(extent.x)))) {
-        draw=false;
-        for (int y=firstY;y<=lastY && !draw;y++)
-        for (int z=0;z<width && !draw;z++)
-        for (int x=0;x<width;x++) {
-            ivec2 at=first+ivec2(x,z+(y>>5)*2*extent.x);
-            int c=(y>>3)&3;
-            int interior=int(round(255.0*texelFetch(nativeSections,at,0)[c]));
-            int shell=int(round(255.0*texelFetch(nativeSections,at+ivec2(0,extent.x),0)[c]));
-            if ((interior & shell & (1<<(y&7)))==0) { draw=true; break; }
+    bool nativeCandidate=width<=8 && t.nativeY>=0 && (lastY>>5)<extent.y/(2*extent.x) &&
+        all(greaterThanEqual(first,ivec2(0))) && all(lessThanEqual(first+width,ivec2(extent.x)));
+    if (draw && !diagnosticForce && !shadowCull && cullMode!=2 && cullMode!=3 && nativeCandidate) {
+        bool fullyOwned=true;
+        for (int section=firstY;section<=lastY && fullyOwned;) {
+            int groupEnd=min(lastY,(section&~7)+7);
+            int mask=((1<<(groupEnd-section+1))-1)<<(section&7);
+            int channel=(section>>3)&3;
+            int band=(section>>5)*2*extent.x;
+            for (int z=0;z<width && fullyOwned;z++)
+            for (int x=0;x<width;x++) {
+                ivec2 at=first+ivec2(x,z+band);
+                int interior=int(round(255.0*texelFetch(nativeSections,at,0)[channel]));
+                int shell=int(round(255.0*texelFetch(nativeSections,at+ivec2(0,extent.x),0)[channel]));
+                if ((interior & shell & mask)!=mask) { fullyOwned=false; break; }
+            }
+            section=groupEnd+1;
         }
+        if(fullyOwned) { draw=false; reason=5u; }
     }
     draws[i] = Draw(draw ? uint(t.count) : 0u, 1u, 0u, 0, i);
+    if(recordReasons!=0) reasons[i]=reason;
 }

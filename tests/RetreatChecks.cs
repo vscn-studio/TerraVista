@@ -45,7 +45,8 @@ internal static class RetreatChecks
             owner.Select(far,ready,[]);
             Check(owner.Covers(pos) && owner.Owners.Contains(child),"fine fallback vanished before the parent was ready");
             ready[parent]=broad.ColumnCoverage;
-            Check(HorizonOwnership.CanHandOff(child,fine.ColumnCoverage,null,broad.ColumnCoverage!,null),"ready cached parent could not replace fine fallback");
+            Check(HorizonOwnership.CanHandOff(child,fine.ColumnCoverage,null,broad.ColumnCoverage!,null,
+                allowCoarser:true),"ready cached parent could not replace fine fallback with covered coarse terrain");
             ready.Remove(child); owner.Select(far,ready,[]);
             Check(owner.Covers(pos) && owner.Owners.Contains(parent),"retreat handoff left a coverage hole");
         }

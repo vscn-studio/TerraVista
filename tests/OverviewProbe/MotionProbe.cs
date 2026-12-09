@@ -265,7 +265,7 @@ public sealed class MotionProbe : ModSystem
                 if (now>=nextFlightMode)
                 {
                     api.ChatCommands.ExecuteUnparsed(".lockfly 2",new TextCommandCallingArgs {
-                        Caller=Caller.FromPlayer(api.World.Player,privileges:["*"]) });
+                        Caller=new Caller { Player=api.World.Player,CallerPrivileges=["*"] } });
                     nextFlightMode=now+2;
                 }
                 return;

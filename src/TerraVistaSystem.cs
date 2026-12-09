@@ -11,6 +11,7 @@ public sealed class TerraVistaSystem : ModSystem
 {
     private HorizonClient? horizon;
     private TerraVistaSettingsDialog? settingsDialog;
+    private static HorizonDiagnosticsDialog? diagnosticsDialog;
     private Harmony? harmony;
     internal static float RainIntensity { get; private set; }
     private static void RainChanged(float value)=>RainIntensity=value;
@@ -32,7 +33,11 @@ public sealed class TerraVistaSystem : ModSystem
             GlKeys.V,HotkeyType.GUIOrOtherControls);
         settingsDialog=new(api,horizon);
         api.Gui.RegisterDialog(settingsDialog);
+        diagnosticsDialog=new(api,horizon);
+        api.Gui.RegisterDialog(diagnosticsDialog);
         harmony = new Harmony("terravista.native-fade");
+        harmony.Patch(AccessTools.Method(typeof(HudDebugScreen), "OnKeyDebugScreenAndGraph"),
+            postfix: new HarmonyMethod(typeof(TerraVistaSystem), nameof(UpdateDebugOverlay)));
         HorizonClouds.Install(harmony);
         harmony.Patch(AccessTools.PropertySetter(typeof(ShaderProgramChunkliquid),nameof(ShaderProgramChunkliquid.DropletIntensity)),
             postfix:new HarmonyMethod(typeof(TerraVistaSystem),nameof(RainChanged)));
@@ -52,6 +57,17 @@ public sealed class TerraVistaSystem : ModSystem
         command.BeginSubCommand("overview").WithDescription("Show the cached square around the camera without terrain fog.")
             .WithArgs(api.ChatCommands.Parsers.WordRange("mode","on","off"))
             .HandleWith(args=>TextCommandResult.Success(horizon.SetOverview((string)args[0]=="on"))).EndSubCommand();
+        command.BeginSubCommand("culling").WithDescription("Diagnose horizon visibility culling for the current session.")
+            .WithArgs(api.ChatCommands.Parsers.WordRange("mode","normal","no-depth","no-native","no-occlusion","force-visible"))
+            .HandleWith(args=>horizon.SetCullDiagnosticMode((string)args[0])
+                ? TextCommandResult.Success($"TerraVista culling mode = {args[0]}. Run /terravista to inspect visibility counts.")
+                : TextCommandResult.Error("GPU culling diagnostics are unavailable in tile-draw mode."))
+            .EndSubCommand();
+    }
+
+    private static void UpdateDebugOverlay(HudDebugScreen __instance)
+    {
+        diagnosticsDialog?.FollowDebugScreen(__instance);
     }
 
     // The engine mixes sky into leaves at ~0.8 times the vanilla distance
@@ -78,6 +94,8 @@ public sealed class TerraVistaSystem : ModSystem
     {
         settingsDialog?.TryClose();
         settingsDialog?.Dispose();
+        diagnosticsDialog?.TryClose();
+        diagnosticsDialog=null;
         horizon?.Dispose();
         RainIntensity=0;
         harmony?.UnpatchAll(harmony.Id);

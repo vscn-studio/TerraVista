@@ -21,6 +21,14 @@ public sealed class RotationProbe : ModSystem
         var game=(ClientMain)api.World;
         var system=api.ModLoader.Systems.FirstOrDefault(s=>s.GetType().FullName=="TerraVista.TerraVistaSystem");
         bool ground=Environment.GetEnvironmentVariable("TERRAVISTA_ROTATION_ROUTE")=="ground";
+        bool centerView=Environment.GetEnvironmentVariable("TERRAVISTA_ROTATION_CENTER_VIEW")=="1";
+        int altitude=int.TryParse(Environment.GetEnvironmentVariable("TERRAVISTA_ROTATION_ALTITUDE"),out int requestedAltitude)
+            ? requestedAltitude : centerView ? 1500 : ground ? 252 : 1540;
+        float pitchOffset=float.TryParse(Environment.GetEnvironmentVariable("TERRAVISTA_ROTATION_PITCH_DEGREES"),
+            System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out float requestedPitch)
+            ? requestedPitch*MathF.PI/180 : centerView ? MathF.PI/4 : ground ? 0.015f : 0.119f;
+        int targetX=centerView ? api.World.BlockAccessor.MapSizeX/64+(int)(altitude/32*0.9)-24 : 400;
+        int targetZ=centerView ? api.World.BlockAccessor.MapSizeZ/64-16 : 384;
         const int seconds=60;
         var frames=new List<(double End,double Ms,double GcMs)>(100000);
         var coverage=new List<(double Time,int Owned,int World)>(64);
@@ -55,7 +63,9 @@ public sealed class RotationProbe : ModSystem
                 game.ShouldRender2DOverlays=false;
                 api.SendChatMessage("/gamemode 3"); api.SendChatMessage("/time set 8"); api.SendChatMessage("/time speed 0");
                 api.SendChatMessage("/weather set clearsky"); api.SendChatMessage("/weather setprecip -1");
-                api.SendChatMessage(ground ? "/tp =12800 =252 =12800" : "/tp =13568 =1540 =23600");
+                int centerX=centerView ? api.World.BlockAccessor.MapSizeX/2 : 13568;
+                int centerZ=centerView ? api.World.BlockAccessor.MapSizeZ/2 : 23600;
+                api.SendChatMessage($"/tp ={centerX} ={altitude} ={centerZ}");
                 clock.Start(); allocated=GC.GetTotalAllocatedBytes(); pause=GC.GetTotalPauseDuration().Ticks;
                 previousPause=pause;
                 stage=1;
@@ -68,7 +78,7 @@ public sealed class RotationProbe : ModSystem
             last=now;
             // One full turn in sixty seconds, ending facing the known ridge.
             api.Input.MouseYaw=entity.Pos.Yaw=MathF.PI+(float)(Math.Tau*Math.Min(t,seconds)/seconds);
-            api.Input.MousePitch=entity.Pos.Pitch=MathF.PI+(ground?0.015f:0.119f);
+            api.Input.MousePitch=entity.Pos.Pitch=MathF.PI+pitchOffset;
             if (t>=next)
             {
                 next=Math.Floor(t)+1;
@@ -78,7 +88,7 @@ public sealed class RotationProbe : ModSystem
                     int N(string key)=>(int)map.GetType().GetProperty(key)!.GetValue(map)!;
                     int ox=N("X")/32,oz=N("Z")/32,w=N("Width"),h=N("Height");
                     world=mask.Length-mask.AsSpan().Count((byte)0);
-                    for(int z=384;z<416;z++) for(int x=400;x<448;x++)
+                    for(int z=targetZ;z<targetZ+32;z++) for(int x=targetX;x<targetX+48;x++)
                         if ((uint)(z-oz)<h && (uint)(x-ox)<w && mask[(z-oz)*w+x-ox]!=0) owned++;
                 }
                 coverage.Add((t,owned,world));
@@ -106,13 +116,13 @@ public sealed class RotationProbe : ModSystem
             }
             using (var f=File.CreateText(Path.Combine(output,"coverage.csv")))
             {
-                f.WriteLine("seconds,ridge_columns_of_1536,world_columns");
+                f.WriteLine("seconds,target_columns_of_1536,world_columns");
                 foreach (var row in coverage) f.WriteLine(FormattableString.Invariant($"{row.Time:F3},{row.Owned},{row.World}"));
             }
             File.WriteAllLines(Path.Combine(output,"blocks.tsv"),api.World.Blocks.Select(b=>
                 string.Join('\t',b.Id,b.Code,!b.IsMissing,b.BlockMaterial,b.DrawType,b.SideOpaque.All)));
             var client=Field(system,"horizon");
-            File.WriteAllText(Path.Combine(output,"bench.txt"),$"camera={api.World.Player.Entity.CameraPos} depthPixels10000={pixels} allocatedGiB={allocated/(double)(1L<<30):F2} GCms={pause/10000d:F0} backgroundColumns={Field(client,"extended")}\n{renderer?.GetType().GetMethod("Statistics")?.Invoke(renderer,null)}");
+            File.WriteAllText(Path.Combine(output,"bench.txt"),$"camera={api.World.Player.Entity.CameraPos} pitchDegrees={pitchOffset*180/Math.PI:F1} depthPixels10000={pixels} allocatedGiB={allocated/(double)(1L<<30):F2} GCms={pause/10000d:F0} backgroundColumns={Field(client,"extended")}\n{renderer?.GetType().GetMethod("Statistics")?.Invoke(renderer,null)}");
             if (Field(renderer,"ownership") is {} ownership && ownership.GetType().GetProperty("Steps")!.GetValue(ownership) is byte[] mask)
                 File.WriteAllBytes(Path.Combine(output,"ownership.bin"),mask);
             var platform=ScreenManager.Platform;

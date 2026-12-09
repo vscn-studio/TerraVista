@@ -8,6 +8,11 @@ using Vintagestory.Server;
 
 internal static class HorizonChecks
 {
+    private class BehaviorMeshFixture
+    {
+        protected MeshData mesh=new(4);
+    }
+
     private static void Require(bool condition, string message)
     {
         if (!condition) throw new Exception(message);
@@ -47,10 +52,12 @@ internal static class HorizonChecks
 
     public static void Run()
     {
+        CheckUploadBudget();
         CheckPreloadArea();
         CheckDynamicShapeExclusion();
         CheckCoverageBufferBounds();
         CheckSparseCoverage();
+        CheckRetreatMeshRetention();
         CheckCacheMigration();
         CheckProgressiveWaterMesh();
         CheckVisibleTops();
@@ -252,6 +259,44 @@ internal static class HorizonChecks
         }
         finally { root.Delete(true); }
         Console.WriteLine("Horizon coverage, voxel models, grass faces, map updates, mixed-resolution seams and persistent cache checks passed.");
+    }
+
+    private static void CheckUploadBudget()
+    {
+        Require(HorizonUploadBudget.Bytes(16.67)==2<<20 &&
+            HorizonUploadBudget.Bytes(30)==1<<20 &&
+            HorizonUploadBudget.Bytes(45)==512<<10,
+            "terrain upload throughput must remain useful under frame pressure while staying bounded");
+        Require(HorizonGeometryBudget.ForAvailableVideoMemory(0)==64L<<20 &&
+            HorizonGeometryBudget.ForAvailableVideoMemory(4L<<30)==512L<<20 &&
+            HorizonGeometryBudget.ForAvailableVideoMemory(8L<<30)==512L<<20 &&
+            HorizonGeometryBudget.ForAvailableVideoMemory(2L<<20)==1L<<20,
+            "GPU geometry budget must scale with free VRAM and remain capped");
+    }
+
+    private static void CheckRetreatMeshRetention()
+    {
+        var near=new HorizonView(2048,2048,512,128,0,1,8192,8192,false);
+        var tile=near.Tiles.First(t=>t.Distance(near.CenterX,near.CenterZ)<200);
+        var ready=new Dictionary<HorizonTile,byte[]?> { [tile]=null };
+        var released=new List<HorizonTile>();
+        var owners=new HorizonOwnership();
+        void Release(HorizonTile t) { released.Add(t); ready.Remove(t); }
+        owners.SelectRenderable(near,ready,[],[],_=>true,[],true,false,Release);
+
+        var retreated=new HorizonView(4096,2048,512,128,0,1,8192,8192,false);
+        Require(!retreated.Resident.Contains(tile),"retreat fixture did not leave the old resident region");
+        owners.SelectRenderable(retreated,ready,[],[],_=>true,[],true,false,Release);
+        Require(ready.ContainsKey(tile) && released.Count==0,
+            "moving away evicted an uploaded mesh before GPU budget pressure");
+
+        owners.SelectRenderable(near,ready,[],[],_=>true,[],true,false,Release);
+        Require(owners.Owners.Contains(tile) && released.Count==0,
+            "returning to a cached region did not restore its uploaded mesh as the owner");
+
+        owners.SelectRenderable(retreated,ready,[],[],_=>true,[],true,true,Release);
+        Require(!ready.ContainsKey(tile) && released.Contains(tile),
+            "GPU pressure failed to evict an unused retained mesh");
     }
 
     private static void CheckCoverageBufferBounds()
@@ -592,10 +637,16 @@ internal static class HorizonChecks
     {
         var view=new HorizonView(16,16,36864,128,0,1,25000,25000,true,36864,surveyAssistance:true);
         var turn=new HorizonView(16,16,36864,128,1,0,25000,25000,true,36864,previous:view,surveyAssistance:true);
-        Require(view.SurveyPages==turn.SurveyPages && view.Selected==turn.Selected && view.BuildOrder!=turn.BuildOrder &&
+        var projected=new HorizonView(1000,1000,48000,128,0,1,50000,50000,true,48000,projectionScale:960);
+        Require(projected.FarSampleStep(new(1024,1024,2048))==FarSurface.Unit &&
+            projected.FarSampleStep(new(45056,45056,2048))==32,
+            "far terrain sampling did not reduce according to projected pixel footprint");
+        Require(view.SurveyPages!=turn.SurveyPages && view.SurveyPages.ToHashSet().SetEquals(turn.SurveyPages) &&
+            !view.SurveyPages.SequenceEqual(turn.SurveyPages) && view.SurveyTiles!=turn.SurveyTiles &&
+            view.Selected==turn.Selected && view.BuildOrder!=turn.BuildOrder &&
             view.SurveyPages.Length==625 && view.SurveyPages.Contains(WorldSurvey.Tile(new(780,780))) &&
             view.BuildOrder.All(view.Refines) && turn.BuildOrder.All(turn.Refines),
-            "rotation dropped an edge page or failed to reprioritize whole-world refinement");
+            "rotation dropped an edge page or failed to reprioritize visible survey and refinement work");
         Require(new HorizonView(16,16,256,128,0,1,25000,25000,true,256,surveyAssistance:true).SurveyPages.Length==1 &&
             !WorldSurvey.InRange(20,0,16,16,256),"explicit range did not bound the survey");
 
@@ -685,9 +736,14 @@ internal static class HorizonChecks
             !VoxelModels.HiddenFromLod(19,EnumDrawType.JSON,"BlockEntity","Chest") &&
             !VoxelModels.HiddenFromLod(20,EnumDrawType.JSON,"BlockStone",null) &&
             !WorldSurvey.IncludeInSurvey(17,false,EnumDrawType.JSON,EnumBlockMaterial.Stone,true,"BlockChisel","Chisel") &&
+            WorldSurvey.HasDynamicShape("BlockClutter",null) &&
+            WorldSurvey.HasDynamicShape("BlockBarrel","Barrel") &&
+            !WorldSurvey.IncludeInSurvey(21,false,EnumDrawType.JSON,EnumBlockMaterial.Wood,true,"BlockClutter",null) &&
             WorldSurvey.IncludeInSurvey(20,false,EnumDrawType.Cube,EnumBlockMaterial.Stone,true,"BlockStone",null),
-            "block-entity-authored chisel geometry must stay native instead of becoming placeholder LOD cubes");
+            "block-entity-authored chisel and clutter geometry must use their per-instance meshes instead of placeholder LOD cubes");
         Require(WorldSurvey.VisibleBlocks([null!]) is [false],"an unassigned block-registry slot crashed survey material filtering");
+        Require(VoxelModels.FindMeshField(typeof(BehaviorMeshFixture))?.Name=="mesh",
+            "protected block-entity behavior meshes were not discoverable for dynamic clutter capture");
         var nativeFace=new VoxelModels.Face([
             new(new(0,0.25f,0),new(0.15f,0.15f)),new(new(0,0.25f,1),new(0.15f,0.25f)),
             new(new(0.5f,0.25f,1),new(0.25f,0.25f)),new(new(0.5f,0.25f,0),new(0.25f,0.15f))],
@@ -1074,15 +1130,18 @@ internal static class HorizonChecks
                     "merging a persisted reply decoded both the old and incoming column");
             }
             using var restored=new SurfaceStore(path,voxelPriorities:priority);
+            var farView=Camera(28000,28000,1536);
+            int farStep=farView.SurveyResolution(new(0,0,32));
             var far=SurveyMesher.Build(restored.Survey,new(0,0,32),32,32,models,false,
-                view:Camera(28000,28000,1536));
-            Require(far.SurfaceTriangles>0 && far.SampleSteps is [1] &&
+                sampleStep:farStep,view:farView);
+            Require(far.SurfaceTriangles>0 && far.SampleSteps is [16] && farStep==16 &&
                 native.SameAs(restored.Survey.ReadVoxel(new(0,0),1)),
-                "retreat selected the coarse cache over exact measured contours");
+                "distant meshing ignored the screen-space profile level or changed the exact cache");
             var close=SurveyMesher.Build(restored.Survey,new(0,0,32),32,32,models,false,
-                view:Camera(16,16,1536,16));
-            Require(close.SurfaceTriangles==far.SurfaceTriangles && native.SameAs(restored.Survey.ReadVoxel(new(0,0),1)),
-                "moving closer changed the occupied shape of exact saved voxels");
+                sampleStep:1,view:Camera(16,16,1536,16));
+            Require(close.SurfaceTriangles>far.SurfaceTriangles && close.SampleSteps is [1] &&
+                native.SameAs(restored.Survey.ReadVoxel(new(0,0),1)),
+                "close refinement failed to restore exact geometry from the unchanged cache");
         }
         finally { File.Delete(path); }
 
@@ -1451,6 +1510,16 @@ internal static class HorizonChecks
         var empty=FarMesher.Build(store,tile with { X=tile.X+512 },65536,65536,View(960),models,buffer:buffer);
         Require(ReferenceEquals(first.Mesh,empty.Mesh) && empty.Mesh.IndicesCount==0 && packed.Records>0 &&
             packed.Clusters.Sum(c=>c.Count)==3*first.SurfaceTriangles,"reusing a build buffer changed already packed geometry or carried faces forward");
+
+        using var distantStore=new SurfaceStore(null);
+        var distantColumn=Flat(SurfaceSource.Saved,80,1);
+        distantColumn.FarVoxels=FarSurface.From(distantColumn);
+        var distantTile=new HorizonTile(45056,45056,256);
+        distantStore.Put(ColumnPos.At(distantTile.X,distantTile.Z),distantColumn);
+        var distantView=new HorizonView(1000,1000,64000,128,0,1,50000,50000,false,projectionScale:960);
+        var coarseFar=FarMesher.Build(distantStore,distantTile,50000,50000,distantView,models);
+        Require(distantView.FarSampleStep(distantTile)==32 && coarseFar.SurfaceTriangles>0,
+            "subpixel far-surface sampling failed to build drawable outer-contour geometry");
 
         static Dictionary<(int,GeometryTexel,GeometryTexel),int> Unpack(GpuGeometry data)
         {
@@ -2253,12 +2322,17 @@ internal static class HorizonChecks
         var back=ColumnPos.At(center-640,center);
         var ahead=ColumnPos.At(center+1280,center);
         var edge=ColumnPos.At(center-1024,center+128);
+        var visibleTile=new HorizonTile(center+256,center-128,256);
+        var outsideTile=new HorizonTile(center,center+256,256);
         var noPreload=Look(1,preload:0);
         Require(noPreload.CanRequest(edge) && !noPreload.IsAhead(edge) &&
             noPreload.Patches.Contains(new(edge.X & -8,edge.Z & -8)),
             "a visible part of a boundary column was treated as optional preload");
         Require(east.Selected==west.Selected && east.RequestPriority(forward)<east.RequestPriority(back) &&
             west.RequestPriority(back)<west.RequestPriority(forward),"turning must reorder work without rebuilding resident coverage");
+        Require(east.TilePriority(visibleTile)<east.TilePriority(outsideTile) &&
+            west.TilePriority(visibleTile)>west.TilePriority(outsideTile),
+            "view-facing tile work did not reprioritize with the screen footprint when turning");
         Require(downEast.RequestPriority(forward)<downEast.RequestPriority(centerCol) &&
             overhead.RequestPriority(centerCol)<overhead.RequestPriority(forward) &&
             Math.Abs(overhead.RequestPriority(forward)-overhead.RequestPriority(back))<0.001,"high-altitude gaze and nadir");
@@ -2283,6 +2357,8 @@ internal static class HorizonChecks
             !HorizonOwnership.CanReplace(null,[5],[0],[5],false) &&
             HorizonOwnership.CanReplace(null,[5],[0],[-6],false) &&
             HorizonOwnership.CanReplace(null,[5],null,[6],false),"unready remesh, withdrawn survey, or confirmed air was misclassified");
+        Require(!HorizonOwnership.CanReplace([2],[7],[2],[7],false),
+            "a zero-face partial rebuild was allowed to replace a visible tile before its mesh was ready");
         Require(!HorizonOwnership.CanReplace(null,[4,4],[2,0],[5,4],true) &&
             !HorizonOwnership.CanReplace(null,null,[2,1],null,true) &&
             HorizonOwnership.CanReplace(null,[4,4],[2,0],[5,-5],true) &&

@@ -10,6 +10,7 @@ in vec3 eyeNormal;
 uniform sampler2D materialTable;
 uniform sampler2D horizonDepth;
 uniform int depthPass;
+uniform int shadowRender;
 uniform sampler2D colorAtlas;
 uniform sampler2D atlas0;
 uniform sampler2D atlas1;
@@ -299,8 +300,11 @@ float faceGradients(vec2 dx,vec2 dy,out vec2 gx,out vec2 gy,out vec2 axis,out fl
     float scale=min(0.8*footprint,0.16)/major;
     gx=dx*scale; gy=dy*scale; axis=vec2(0.0);
     if (oblique) {
-        axis=aa>=cc ? dx : dy;
-        axis*=min(1.0,1.0/max(length(axis),0.0001));
+        // Four area samples must span the screen pixel's major-axis
+        // footprint. A unit vector samples only a fraction of a block at any
+        // distance, so distant repeating textures alias into visible noise.
+        float angle=0.5*atan(2.0*bb,aa-cc);
+        axis=vec2(cos(angle),sin(angle))*(major*1.3333333);
     }
     return footprint;
 }
@@ -515,37 +519,40 @@ void main() {
     float eyeDepth=-eyePos.z;
     float invZ=1.0/max(0.01,eyeDepth);
     vec2 depthGradient=vec2(dFdx(invZ),dFdy(invZ));
-    if (depthPass==1 && eyeDepth<256.0 && cameraUnderwater>=0.7) discard;
-    if (depthPass!=1 && eyeDepth>=256.0 &&
+    if (shadowRender==0 && depthPass==1 && eyeDepth<256.0 && cameraUnderwater>=0.7) discard;
+    if (shadowRender==0 && depthPass!=1 && eyeDepth>=256.0 &&
         eyeDepth>texelFetch(horizonDepth,ivec2(gl_FragCoord.xy),0).r+max(0.001,eyeDepth*0.000001)) discard;
     vec2 owner=model ? modelOwner : relativePos.xz-faceNormal.xz*0.003;
-    if (any(lessThan(owner,worldBounds.xy)) || any(greaterThanEqual(owner,worldBounds.zw))) discard;
-    ivec2 cell=ivec2(floor((owner+coverageCamera)/32.0));
-    if (any(lessThan(cell,ivec2(0))) || any(greaterThanEqual(cell,textureSize(coverageMap,0)))) discard;
-    int ownerStep=int(round(texelFetch(coverageMap,cell,0).r*255.0));
-    if (ownerStep!=lodStep) discard;
-    bool waterTop=!model && (modelFlags&(1<<17))!=0 && faceNormal.y>0.5 && cameraUnderwater<0.7;
-    // Opaque chunk pools may be ready while the water pool is still missing.
-    // Only the actual liquid prepass may take ownership of these pixels.
-    if (!waterTop && nativeOwns(owner,model ? modelOwnerY : localPos.y-faceNormal.y*0.003,model)) discard;
     bool nativeWaterRange=length(relativePos.xz)<2.0*nativeRadius+64.0;
-    if (waterTop && nativeWaterRange) {
-        vec2 scale=frameSize/vec2(textureSize(liquidDepth,0));
-        ivec2 p=ivec2(gl_FragCoord.xy/scale);
-        float depth=texelFetch(liquidDepth,p,0).r;
-        float nativeZ=depthProjection.y/(depth*2.0-1.0+depthProjection.x);
-        // Compare both surfaces on the ray through the native depth texel.
-        // At a grazing angle the next quarter-resolution texel can be on shore.
-        vec2 offset=(vec2(p)+0.5)*scale-gl_FragCoord.xy;
-        float ratio=nativeZ*(invZ+dot(depthGradient,offset));
-        if (depth<1.0 && abs(ratio-1.0)<0.10 && abs((ratio-1.0)*relativePos.y)<0.6) discard;
+    if(shadowRender==0)
+    {
+        if (any(lessThan(owner,worldBounds.xy)) || any(greaterThanEqual(owner,worldBounds.zw))) discard;
+        ivec2 cell=ivec2(floor((owner+coverageCamera)/32.0));
+        if (any(lessThan(cell,ivec2(0))) || any(greaterThanEqual(cell,textureSize(coverageMap,0)))) discard;
+        int ownerStep=int(round(texelFetch(coverageMap,cell,0).r*255.0));
+        if (ownerStep!=lodStep) discard;
+        bool waterTop=!model && (modelFlags&(1<<17))!=0 && faceNormal.y>0.5 && cameraUnderwater<0.7;
+        // Opaque chunk pools may be ready while the water pool is still missing.
+        // Only the actual liquid prepass may take ownership of these pixels.
+        if (!waterTop && nativeOwns(owner,model ? modelOwnerY : localPos.y-faceNormal.y*0.003,model)) discard;
+        if (waterTop && nativeWaterRange) {
+            vec2 scale=frameSize/vec2(textureSize(liquidDepth,0));
+            ivec2 p=ivec2(gl_FragCoord.xy/scale);
+            float depth=texelFetch(liquidDepth,p,0).r;
+            float nativeZ=depthProjection.y/(depth*2.0-1.0+depthProjection.x);
+            // Compare both surfaces on the ray through the native depth texel.
+            // At a grazing angle the next quarter-resolution texel can be on shore.
+            vec2 offset=(vec2(p)+0.5)*scale-gl_FragCoord.xy;
+            float ratio=nativeZ*(invZ+dot(depthGradient,offset));
+            if (depth<1.0 && abs(ratio-1.0)<0.10 && abs((ratio-1.0)*relativePos.y)<0.6) discard;
+        }
     }
     float d = length(relativePos.xz);
     float edge=overview!=0 ? max(abs(relativePos.x),abs(relativePos.z)) : d;
     if (edge > radius) discard;
-    float coverage = overview!=0 ? 1.0 : 1.0 - smoothstep(0.97 * radius, radius, d);
+    float coverage = shadowRender!=0 || overview!=0 ? 1.0 : 1.0 - smoothstep(0.97 * radius, radius, d);
     float noise = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
-    if (coverage < noise) discard;
+    if (shadowRender==0 && coverage < noise) discard;
     vec3 surface;
     bool isWater=false;
     float opacity=1.0;
@@ -587,12 +594,10 @@ void main() {
     calcShadowMapCoords(mat4(1.0),vec4(shadowWorldPos,1.0));
 #if SHADOWQUALITY > 0
     shadowCoordsFar=pixelShadowFar;
-    if (shadowCoordsFar.z<=0.0) shadowCoordsFar.w=0.0;
     blockBrightness=nativeBlockBrightness;
 #endif
 #if SHADOWQUALITY > 1
     shadowCoordsNear=pixelShadowNear;
-    if (shadowCoordsNear.z<=0.0) shadowCoordsNear.w=0.0;
 #endif
     float shadow=length(relativePos.xz)<=nativeRadius ? getBrightnessFromShadowMap() : distantShadowBrightness();
     if (model) {

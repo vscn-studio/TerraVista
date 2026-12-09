@@ -53,8 +53,14 @@ internal static class WorldSurvey
     internal static bool HasDynamicShape(string? blockClass,string? entityClass) =>
         string.Equals(blockClass,"BlockChisel",StringComparison.OrdinalIgnoreCase) ||
         string.Equals(blockClass,"BlockMicroBlock",StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(blockClass,"BlockClutter",StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(blockClass,"BlockClutterBookshelf",StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(blockClass,"BlockClutterBookshelfWithLore",StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(blockClass,"BlockBarrel",StringComparison.OrdinalIgnoreCase) ||
         string.Equals(entityClass,"Chisel",StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(entityClass,"MicroBlock",StringComparison.OrdinalIgnoreCase);
+        string.Equals(entityClass,"MicroBlock",StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(entityClass,"Clutter",StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(entityClass,"Barrel",StringComparison.OrdinalIgnoreCase);
 
     internal static bool IncludeInSurvey(int id,bool missing,EnumDrawType drawType,EnumBlockMaterial material,
         bool sideOpaque,string? blockClass,string? entityClass) =>
@@ -358,7 +364,7 @@ internal sealed class SurveyCache(SqliteConnection db,SurfaceStore store,bool[]?
         if(step<=source.Step) return source;
         var key=(source,step);
         if(reduced.TryGetValue(key,out var result)) return result;
-        result=source.Coarsen(step);
+        result=source.Coarsen(step,priorities);
         long bytes=source.ResidentBytes+result.ResidentBytes+128;
         while(reducedOrder.Count>0 && (reducedOrder.Count>=1024 || reducedBytes+bytes>(8L<<20)))
         {
@@ -437,7 +443,7 @@ internal sealed class SurveyCache(SqliteConnection db,SurfaceStore store,bool[]?
                 changed=!value.SequenceEqual(old);
                 if (changed) value.CopyTo(old);
             }
-            voxel=voxel?.Coarsen(step);
+            voxel=voxel?.Coarsen(step,priorities);
             int at=WorldSurvey.Index(p);
             if (voxel!=null ? !voxel.SameAs(page.Voxels?[at]) : page.Voxels?[at]!=null)
             {
