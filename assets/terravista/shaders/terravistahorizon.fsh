@@ -111,6 +111,36 @@ uniform float modelProjectionScale;
 // first four native OIT outputs occupy the same locations as the G-buffer.
 #include oit.fsh
 
+// Distant pixels cover a much larger world-space footprint than native chunks.
+// Reuse the game's shadow maps, cascade weights and intensity, but use four
+// bilinear taps outside the native view instead of the native 3x3 PCF kernel.
+// Keep the native kernel intact through the hand-off distance.
+float distantShadowBrightness() {
+    float brightness=1.0;
+#if SHADOWQUALITY > 0
+    float totalFar=0.0;
+    if (shadowCoordsFar.w>0.0) {
+        for (int x=0;x<2;x++) for (int y=0;y<2;y++) {
+            vec2 offset=(vec2(x,y)-0.5)*vec2(shadowMapWidthInv,shadowMapHeightInv);
+            totalFar+=texture(shadowMapFar,vec3(shadowCoordsFar.xy+offset,shadowCoordsFar.z-0.0009));
+        }
+        brightness-=shadowIntensity*(1.0-totalFar*0.25)*shadowCoordsFar.w*0.5;
+    }
+#if SHADOWQUALITY > 1
+    float totalNear=0.0;
+    if (shadowCoordsNear.w>0.0) {
+        for (int x=0;x<2;x++) for (int y=0;y<2;y++) {
+            vec2 offset=(vec2(x,y)-0.5)*vec2(shadowMapWidthInv,shadowMapHeightInv);
+            totalNear+=texture(shadowMapNear,vec3(shadowCoordsNear.xy+offset,shadowCoordsNear.z-0.0005));
+        }
+        brightness-=shadowIntensity*(1.0-totalNear*0.25)*shadowCoordsNear.w*0.5;
+    }
+#endif
+    brightness=clamp(brightness+blockBrightness,0.0,1.0);
+#endif
+    return brightness;
+}
+
 void setFaceClimate(bool model) {
     if (model) {
         surfaceClimateUv=climateColorMapUv; surfaceSeasonUv=seasonColorMapUv;
@@ -564,7 +594,7 @@ void main() {
     shadowCoordsNear=pixelShadowNear;
     if (shadowCoordsNear.z<=0.0) shadowCoordsNear.w=0.0;
 #endif
-    float shadow=getBrightnessFromShadowMap();
+    float shadow=length(relativePos.xz)<=nativeRadius ? getBrightnessFromShadowMap() : distantShadowBrightness();
     if (model) {
         float nativeWeight=nativeTextureWeight(length(relativePos.xz));
         if (knownSprite && nativeWeight<1.0) {

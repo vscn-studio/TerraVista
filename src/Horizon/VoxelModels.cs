@@ -523,14 +523,18 @@ internal sealed class VoxelModels
     {
         var atlas=api!.BlockTextureAtlas;
         if (mesh?.Uv==null || mesh.IndicesCount==0) yield break;
+        bool dynamic=Info(b.Id).Dynamic;
         foreach (var primitive in IndexedFaces(mesh))
         {
             int face=primitive.Face;
-            int page=0;
+            // A dynamic block-entity mesh must identify its own atlas page.
+            // Guessing page 0 turns missing/malformed sculpture material data
+            // into visible grey or white faces on unrelated atlas pages.
+            int page=dynamic ? -1 : 0;
             if (mesh.TextureIndicesCount>face && mesh.TextureIds is { Length: >0 })
             {
                 int idx=mesh.TextureIndices[face];
-                if (idx<mesh.TextureIds.Length)
+                if ((uint)idx<(uint)mesh.TextureIds.Length)
                 {
                     page=0;
                     while (page<atlas.AtlasTextures.Count && atlas.AtlasTextures[page].TextureId!=mesh.TextureIds[idx]) page++;
@@ -557,7 +561,7 @@ internal sealed class VoxelModels
             if (missing) MissingFaces++;
             // Unknown dynamic material data is not permission to invent a
             // grey replacement face over the native sculpture.
-            if(missing && Info(b.Id).Dynamic) continue;
+            if(missing && dynamic) continue;
             int flags=ModelFlag | (missing?0:page)<<PageShift | PackNormal(normal);
             if (!missing)
             {
