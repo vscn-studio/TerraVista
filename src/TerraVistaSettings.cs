@@ -12,6 +12,7 @@ public sealed record TerraVistaConfig
     public bool FullWorldLoad { get; set; }
     public bool UseServerAssistance { get; set; } = true;
     public int PreloadDistanceBlocks { get; set; } = 512;
+    public bool DistantCloudsWeather { get; set; } = true;
     public TextureOptimizationSettings TextureOptimization { get; set; } = new();
 
     internal TerraVistaConfig Normalized() => this with

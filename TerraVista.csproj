@@ -27,6 +27,14 @@
     <Error Text="Set VINTAGE_STORY to the Vintage Story 1.23.0-pre.3 installation directory, or pass -p:GamePath=..." />
   </Target>
 
+  <Target Name="CheckGameApiVersion" BeforeTargets="ResolveAssemblyReferences" Condition="Exists('$(GamePath)/VintagestoryAPI.dll')">
+    <GetAssemblyIdentity AssemblyFiles="$(GamePath)/VintagestoryAPI.dll">
+      <Output TaskParameter="Assemblies" ItemName="_TerraVistaGameApi" />
+    </GetAssemblyIdentity>
+    <Error Condition="'@(_TerraVistaGameApi->'%(Version)')' != '1.23.0.0'"
+      Text="TerraVista targets Vintage Story 1.23.0-pre.3 API (1.23.0.0). The selected GamePath API is @(_TerraVistaGameApi->'%(Version)'). Pass -p:GamePath=... to the 1.23.0-pre.3 installation." />
+  </Target>
+
   <Target Name="PackageMod" AfterTargets="Build" Condition="'$(Configuration)' == 'Release'">
     <PropertyGroup>
       <ModStage>$(IntermediateOutputPath)mod/</ModStage>

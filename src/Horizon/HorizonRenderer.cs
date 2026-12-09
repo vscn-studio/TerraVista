@@ -8,6 +8,143 @@ namespace TerraVista;
 
 internal sealed class HorizonRenderer : IRenderer
 {
+    private enum GpuPass { Opaque, Transparent, Shadow }
+
+    private sealed class GpuTimerQueries : IDisposable
+    {
+        private const int PassCount=3, RingSize=4;
+        private readonly int[] starts=new int[PassCount*RingSize];
+        private readonly int[] ends=new int[PassCount*RingSize];
+        private readonly int[] activeSlots=new int[PassCount];
+        private readonly bool[] pending=new bool[PassCount*RingSize];
+        private readonly bool[] hasSample=new bool[PassCount];
+        private readonly double[] lastMilliseconds=new double[PassCount];
+        private readonly int[] nextSlot=new int[PassCount];
+        private readonly long[] sampleSequence=new long[PassCount*RingSize];
+        private readonly long[] lastCompletedSequence=new long[PassCount];
+        private long nextSequence;
+        private bool supported;
+        public long SkippedSamples { get; private set; }
+        public bool Supported=>supported;
+
+        public GpuTimerQueries()
+        {
+            Array.Fill(activeSlots,-1);
+            try
+            {
+                for(int i=0;i<starts.Length;i++)
+                {
+                    starts[i]=OpenTK.Graphics.OpenGL.GL.GenQuery();
+                    ends[i]=OpenTK.Graphics.OpenGL.GL.GenQuery();
+                    if(starts[i]==0 || ends[i]==0) throw new InvalidOperationException("OpenGL timestamp queries are unavailable.");
+                }
+                supported=true;
+            }
+            catch
+            {
+                ReleaseQueries();
+            }
+        }
+
+        public bool Begin(GpuPass pass)
+        {
+            if(!supported) return false;
+            Poll();
+            int stage=(int)pass;
+            if(activeSlots[stage]>=0) { SkippedSamples++; return false; }
+            for(int offset=0;offset<RingSize;offset++)
+            {
+                int slot=(nextSlot[stage]+offset)%RingSize,index=stage*RingSize+slot;
+                if(pending[index]) continue;
+                try
+                {
+                    OpenTK.Graphics.OpenGL.GL.QueryCounter(starts[index],OpenTK.Graphics.OpenGL.QueryCounterTarget.Timestamp);
+                    activeSlots[stage]=index;
+                    nextSlot[stage]=(slot+1)%RingSize;
+                    sampleSequence[index]=++nextSequence;
+                    return true;
+                }
+                catch
+                {
+                    Disable();
+                    return false;
+                }
+            }
+            SkippedSamples++;
+            return false;
+        }
+
+        public void End(GpuPass pass,bool sampled)
+        {
+            if(!sampled || !supported) return;
+            int stage=(int)pass,index=activeSlots[stage];
+            if(index<0) return;
+            try
+            {
+                OpenTK.Graphics.OpenGL.GL.QueryCounter(ends[index],OpenTK.Graphics.OpenGL.QueryCounterTarget.Timestamp);
+                pending[index]=true;
+                activeSlots[stage]=-1;
+            }
+            catch { Disable(); }
+        }
+
+        private void Poll()
+        {
+            for(int index=0;index<pending.Length;index++)
+            {
+                if(!pending[index]) continue;
+                try
+                {
+                    OpenTK.Graphics.OpenGL.GL.GetQueryObject(ends[index],OpenTK.Graphics.OpenGL.GetQueryObjectParam.QueryResultAvailable,out int endAvailable);
+                    if(endAvailable==0) continue;
+                    OpenTK.Graphics.OpenGL.GL.GetQueryObject(starts[index],OpenTK.Graphics.OpenGL.GetQueryObjectParam.QueryResultAvailable,out int startAvailable);
+                    if(startAvailable==0) continue;
+                    OpenTK.Graphics.OpenGL.GL.GetQueryObject(starts[index],OpenTK.Graphics.OpenGL.GetQueryObjectParam.QueryResult,out long start);
+                    OpenTK.Graphics.OpenGL.GL.GetQueryObject(ends[index],OpenTK.Graphics.OpenGL.GetQueryObjectParam.QueryResult,out long end);
+                    int stage=index/RingSize;
+                    if(sampleSequence[index]>lastCompletedSequence[stage])
+                    {
+                        lastMilliseconds[stage]=Math.Max(0,end-start)/1_000_000.0;
+                        lastCompletedSequence[stage]=sampleSequence[index];
+                        hasSample[stage]=true;
+                    }
+                    pending[index]=false;
+                }
+                catch
+                {
+                    Disable();
+                    return;
+                }
+            }
+        }
+
+        public string LastMilliseconds(GpuPass pass)
+        {
+            int stage=(int)pass;
+            return hasSample[stage] ? lastMilliseconds[stage].ToString("F2") : "n/a";
+        }
+
+        private void Disable()
+        {
+            supported=false;
+            ReleaseQueries();
+            Array.Clear(pending);
+            Array.Fill(activeSlots,-1);
+        }
+
+        private void ReleaseQueries()
+        {
+            for(int i=0;i<starts.Length;i++)
+            {
+                try { if(starts[i]!=0) OpenTK.Graphics.OpenGL.GL.DeleteQuery(starts[i]); } catch { }
+                try { if(ends[i]!=0) OpenTK.Graphics.OpenGL.GL.DeleteQuery(ends[i]); } catch { }
+                starts[i]=ends[i]=0;
+            }
+        }
+
+        public void Dispose() => Disable();
+    }
+
     private sealed record GpuTile(MeshRef? Ref, HorizonBatch.Slot? Slot, int MinY, int MaxY, ColumnPos Witness, int Y, bool Volume,int Bytes,bool Lightweight,bool Water,bool Transparent,int OpaqueIndices,int TransparentIndices,byte[]? SampleSteps);
     private sealed record MeshUpload(TileGeometry Mesh,HorizonBatch.Slot Slot,int Written,bool Retried=false);
     private MeshUpload? pendingUpload;
@@ -35,7 +172,9 @@ internal sealed class HorizonRenderer : IRenderer
     private readonly HorizonBatch? batch;
     private readonly long geometryBudget;
     private readonly HorizonMaterials materials;
+    private readonly GpuTimerQueries gpuTimers;
     private readonly IRenderer projectionPass;
+    private bool distantCloudsWeather;
     private int submissions;
     private bool rendered;
     private bool compiled, disposed;
@@ -66,9 +205,10 @@ internal sealed class HorizonRenderer : IRenderer
     private ColumnPos? witness;
     private int witnessY;
 
-    public HorizonRenderer(ICoreClientAPI api, SurfaceStream stream, int distance,VoxelModels models,TextureOptimizationSettings textures)
+    public HorizonRenderer(ICoreClientAPI api, SurfaceStream stream, int distance,VoxelModels models,TextureOptimizationSettings textures,bool distantCloudsWeather)
     {
         this.api = api; this.stream = stream; Distance = distance; this.models=models;
+        this.distantCloudsWeather=distantCloudsWeather;
         coverage=new();
         api.Event.ReloadShader += LoadShader;
         LoadShader();
@@ -77,6 +217,7 @@ internal sealed class HorizonRenderer : IRenderer
         nativeSections=new((ClientMain)api.World,models.RefreshInstances);
         geometryBudget=HorizonBatch.GeometryBudget();
         batch = HorizonBatch.TryCreate(api,geometryBudget);
+        gpuTimers=new();
         stream.PackGpuMeshes=batch!=null;
         projectionPass = new DummyRenderer { RenderOrder = 0.98, RenderRange = RenderRange, action = _ => PrepareProjection() };
         api.Event.RegisterRenderer(projectionPass, EnumRenderStage.Before, "terravista-projection");
@@ -157,9 +298,26 @@ internal sealed class HorizonRenderer : IRenderer
         NativeFadeDistance = 0;
         WaterRadius = 0;
         CloudReach=0;
-        if (disposed || !compiled || api.World.Player?.Entity?.Pos.Dimension != 0 || stream.View == null) return;
+        var view=stream.View;
+        if (disposed || !compiled || api.World.Player is not {} player ||
+            player.Entity is not {} entity || entity.Pos.Dimension != 0 || view == null) return;
+        if (distantCloudsWeather)
+        {
+            // Native clouds are rendered before TerraVista's opaque pass. Publish
+            // the horizon range in the Before stage so their shader sees it in
+            // this frame, instead of only after the distant terrain has rendered.
+            var projection=api.Render.CurrentProjectionMatrix;
+            float nearPlane=projection[14]/(projection[10]-1);
+            float nativeFar=projection[14]/(projection[10]+1);
+            CloudNear=nearPlane;
+            CloudFar=nativeFar;
+            CloudReach=Math.Max(nativeFar,view.CullRadius*1.6f+
+                Math.Abs((float)entity.CameraPos.Y)+512f);
+        }
         if (drawList.Count > 0 && Distance > Native) { NativeFadeDistance = Native * 2f + 64; WaterRadius=NativeFadeDistance; }
     }
+
+    public void SetDistantCloudsWeather(bool enabled) => distantCloudsWeather=enabled;
 
     public void OnRenderFrame(float dt, EnumRenderStage stage)
     {
@@ -365,8 +523,11 @@ internal sealed class HorizonRenderer : IRenderer
         shader.Use();
         bool oldDepthWrite=OpenTK.Graphics.OpenGL.GL.GetBoolean(OpenTK.Graphics.OpenGL.GetPName.DepthWritemask);
         bool oldCull=OpenTK.Graphics.OpenGL.GL.IsEnabled(OpenTK.Graphics.OpenGL.EnableCap.CullFace);
+        GpuPass gpuPass=shadow ? GpuPass.Shadow : transparent ? GpuPass.Transparent : GpuPass.Opaque;
+        bool gpuSampled=false;
         try
         {
+            gpuSampled=gpuTimers.Begin(gpuPass);
             r.GLEnableDepthTest(); r.GLDepthMask(!transparent); r.GlDisableCullFace();
             SetFrameUniforms(view,camera,shader,primary,!transparent&&!shadow,shadow);
             materials.Bind(shader);
@@ -463,6 +624,7 @@ internal sealed class HorizonRenderer : IRenderer
         }
         finally
         {
+            gpuTimers.End(gpuPass,gpuSampled);
             shader.Stop(); materials.Unbind(); r.GLDepthMask(oldDepthWrite);
             if (oldCull) r.GlEnableCullFace();
             active?.Use();
@@ -486,7 +648,7 @@ internal sealed class HorizonRenderer : IRenderer
         Array.Copy(projection,horizonProjection,16);
         if(!shadow)
         {
-            CloudNear=nearPlane; CloudFar=nativeFar; CloudReach=farPlane;
+            CloudNear=nearPlane; CloudFar=nativeFar; CloudReach=distantCloudsWeather?farPlane:0;
             horizonProjection[10]=-(farPlane+nearPlane)/(farPlane-nearPlane);
             horizonProjection[14]=-2*farPlane*nearPlane/(farPlane-nearPlane);
         }
@@ -521,7 +683,7 @@ internal sealed class HorizonRenderer : IRenderer
         int localClimate=((ClientMain)api.World).WorldMap.GetClimate((int)camera.X,(int)camera.Z);
         shader.Uniform("fallbackClimate",(float)((localClimate>>16)&255),(float)((localClimate>>8)&255));
         shader.Uniform("waterPhase",r.ShaderUniforms.WaterStillCounter,r.ShaderUniforms.WaterFlowCounter,r.ShaderUniforms.WaterWaveCounter);
-        shader.Uniform("rainIntensity",TerraVistaSystem.RainIntensity);
+        shader.Uniform("rainIntensity",distantCloudsWeather?TerraVistaSystem.RainIntensity:0f);
         shader.Uniform("waterWind",r.ShaderUniforms.WindWaveCounter,
             api.Settings.Bool["wavingStuff"] ? r.ShaderUniforms.WaterWaveIntensity : 0f);
         shader.Uniform("sunPosition",r.ShaderUniforms.SunPosition3D);
@@ -673,7 +835,10 @@ internal sealed class HorizonRenderer : IRenderer
                 case 16: step16++; break;
             }
         }
-        return $"Frame p95/max={p95:F1}/{(frameTimeCount==0?0:recent[frameTimeCount-1]):F1} ms | prepare/draw CPU={lastPrepareMilliseconds:F1}/{lastRenderMilliseconds:F1} ms | GPU time unavailable\n"+
+        string gpuTiming=gpuTimers.Supported
+            ? $"GPU ms opaque/OIT/shadow={gpuTimers.LastMilliseconds(GpuPass.Opaque)}/{gpuTimers.LastMilliseconds(GpuPass.Transparent)}/{gpuTimers.LastMilliseconds(GpuPass.Shadow)} | skipped samples={gpuTimers.SkippedSamples}"
+            : "GPU timer queries unavailable";
+        return $"Frame p95/max={p95:F1}/{(frameTimeCount==0?0:recent[frameTimeCount-1]):F1} ms | prepare/draw CPU={lastPrepareMilliseconds:F1}/{lastRenderMilliseconds:F1} ms | {gpuTiming}\n"+
             $"GPU geometry={batch?.UsedBytes>>20}/{ReservedBytes>>20}/{geometryBudget>>20} MiB used/reserved/budget | reserve failures={batch?.FailedReservations??0} | resident CPU mesh={tileBytes>>20} MiB\n"+
             $"Tiles={uploaded.Count} | visible owners={drawList.Count} | covered columns={ownership.OwnedColumns} | selection rebuild/reuse={selectionRebuilds}/{selectionReuses} | sampled profile cells 1/2/4/8/16={step1}/{step2}/{step4}/{step8}/{step16}\n"+
             $"Queues mesh/request/column/GPU-wait={stream.PendingMeshes}/{stream.PendingRequests}/{stream.PendingColumns}/{waitingForSpace.Count} | decoded={stream.CacheBytes>>20} MiB | mesh builds={stream.MeshBuilds}, total={stream.MeshBuildMicroseconds/1000} ms";
@@ -712,7 +877,7 @@ internal sealed class HorizonRenderer : IRenderer
         pendingUpload?.Mesh.Packed?.Dispose();
         pendingUpload=null;
         uploadRetry.Dispose();
-        uploaded.Clear(); batch?.Dispose(); nativeSections.Dispose(); coverage.Dispose(); depth.Dispose(); models.UseSprite=null; materials.Dispose(); shader?.Dispose();
+        uploaded.Clear(); gpuTimers.Dispose(); batch?.Dispose(); nativeSections.Dispose(); coverage.Dispose(); depth.Dispose(); models.UseSprite=null; materials.Dispose(); shader?.Dispose();
         depthShader?.Dispose(); transparentShader?.Dispose();
         modelDepthShader?.Dispose(); modelColorShader?.Dispose();
     }

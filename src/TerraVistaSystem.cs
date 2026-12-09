@@ -31,13 +31,19 @@ public sealed class TerraVistaSystem : ModSystem
         horizon = new HorizonClient(api, config);
         api.Input.RegisterHotKey(TerraVistaSettingsDialog.Hotkey,Lang.Get("terravista:settings-title"),
             GlKeys.V,HotkeyType.GUIOrOtherControls);
+        const string diagnosticsHotkey = "terravista-diagnostics";
+        api.Input.RegisterHotKey(diagnosticsHotkey, Lang.Get("terravista:diagnostics-title"),
+            GlKeys.V, HotkeyType.HelpAndOverlays, ctrlPressed: true);
         settingsDialog=new(api,horizon);
         api.Gui.RegisterDialog(settingsDialog);
         diagnosticsDialog=new(api,horizon);
         api.Gui.RegisterDialog(diagnosticsDialog);
+        api.Input.SetHotKeyHandler(diagnosticsHotkey, _ =>
+        {
+            diagnosticsDialog.ToggleOverlay();
+            return true;
+        });
         harmony = new Harmony("terravista.native-fade");
-        harmony.Patch(AccessTools.Method(typeof(HudDebugScreen), "OnKeyDebugScreenAndGraph"),
-            postfix: new HarmonyMethod(typeof(TerraVistaSystem), nameof(UpdateDebugOverlay)));
         HorizonClouds.Install(harmony);
         harmony.Patch(AccessTools.PropertySetter(typeof(ShaderProgramChunkliquid),nameof(ShaderProgramChunkliquid.DropletIntensity)),
             postfix:new HarmonyMethod(typeof(TerraVistaSystem),nameof(RainChanged)));
@@ -63,11 +69,6 @@ public sealed class TerraVistaSystem : ModSystem
                 ? TextCommandResult.Success($"TerraVista culling mode = {args[0]}. Run /terravista to inspect visibility counts.")
                 : TextCommandResult.Error("GPU culling diagnostics are unavailable in tile-draw mode."))
             .EndSubCommand();
-    }
-
-    private static void UpdateDebugOverlay(HudDebugScreen __instance)
-    {
-        diagnosticsDialog?.FollowDebugScreen(__instance);
     }
 
     // The engine mixes sky into leaves at ~0.8 times the vanilla distance

@@ -122,7 +122,7 @@ internal sealed class HorizonClient : IDisposable
         captureAccess=worldGate==null ? null : new(message=>api.Logger.Warning(message),worldGate);
         if(captureAccess==null) api.Logger.Warning("TerraVista client capture paused: the native chunk lookup lock is unavailable.");
         stream = new(path, b.MapSizeX, b.MapSizeZ, api.Logger,models,WorldSurvey.VisibleBlocks(api.World.Blocks));
-        renderer = new(api, stream, config.HorizonDistanceBlocks,models,config.TextureOptimization);
+        renderer = new(api, stream, config.HorizonDistanceBlocks,models,config.TextureOptimization,config.DistantCloudsWeather);
         api.Logger.Notification("TerraVista horizon ready (radius {0} blocks).", config.HorizonDistanceBlocks);
     }
 
@@ -503,8 +503,10 @@ internal sealed class HorizonClient : IDisposable
         if (config == next) return true;
         if (!TerraVistaSettings.TryWrite(api, "terravista.json", next)) return false;
         bool texturesChanged = next.TextureOptimization != config.TextureOptimization;
+        bool cloudsChanged = next.DistantCloudsWeather != config.DistantCloudsWeather;
         config = next;
         if (texturesChanged) renderer?.SetTextureSettings(next.TextureOptimization);
+        if (cloudsChanged) renderer?.SetDistantCloudsWeather(next.DistantCloudsWeather);
         return true;
     }
 

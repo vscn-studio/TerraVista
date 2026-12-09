@@ -1,5 +1,6 @@
 {
   "settings-title": "TerraVista 远景设置",
+  "diagnostics-title": "TerraVista 调试信息",
   "tab-terrain": "地形",
   "tab-textures": "纹理",
   "tab-server": "服务端",
@@ -11,6 +12,8 @@
   "assist-hint": "允许 TerraVista 向支持该模组的服务端读取并请求远景地形。",
   "full-world": "全量加载地图范围内的远景",
   "full-world-hint": "需要服务端地形协作，且服务端请求半径需覆盖地图范围。缺失区块列由服务端设置决定。",
+  "distant-clouds-weather": "将原版云层延伸至远景地形",
+  "distant-clouds-weather-hint": "使用游戏当前天气状态，将原版云层和远景水面雨滴效果延伸至 TerraVista 地形。局部雨雪粒子仍受游戏原版渲染距离限制。",
   "blocks": " 格",
   "apply": "应用",
   "texture-enabled": "启用远景纹理优化",

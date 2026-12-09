@@ -1,5 +1,25 @@
 # TerraVista changes / 更新日志
 
+## 1.0.0-rc.1 · 2026-12-10 · 1.23 UI compatibility, cloud reach and GPU timings
+
+### 中文
+
+- 修复 1.23-pre.3 打开服务端预生成设置时的 `MissingMethodException`。此前构建环境误引用 1.22.7 API，`SetValue(string, bool)` 的返回类型与 1.23 API 不同。项目现在会拒绝错误 API 版本，并以 1.23-pre.3 API 重建。
+- 调试信息改为 `Ctrl+V` 切换，在左下角按视口比例显示。覆盖层不接收键盘或鼠标事件，不再依赖 `Ctrl+F3` 状态反射。
+- V 键地形设置页新增默认开启的原版远景云层/天气效果选项。它将当前天气下的原版云层和远景水面雨滴效果延伸至 TerraVista 地形范围。雨雪粒子仍由游戏按原版距离渲染。
+- Ctrl+V 调试信息新增非阻塞 OpenGL 时间戳查询，分别显示不透明、透明和阴影阶段最近完成的 GPU 耗时；设备不支持时会标明不可用。查询结果只在 GPU 完成后读取。
+
+验证：Vintage Story 1.23.0-pre.3 Release 构建零警告/错误，完整 `GeometryChecks` 与专服 ModSystem 类型发现通过。使用 1.22.7 API 的构建会按版本检查失败。OverviewProbe Release 构建通过，其非增量编译曾报告 3 个既有 `Caller.Caller()` 弃用警告。此次未运行游戏帧率回归，GPU 新计时尚无真实场景数据，不能据此认为 60 FPS 目标已达成。
+
+### English
+
+- Fix the `MissingMethodException` when opening server pregeneration settings on 1.23-pre.3. The build environment had referenced the 1.22.7 API, whose `SetValue(string, bool)` return type differs from 1.23. The project now rejects the wrong API version and builds against 1.23-pre.3.
+- Toggle diagnostics with `Ctrl+V`. The overlay uses proportional lower-left viewport bounds and receives no keyboard or mouse input. It no longer reflects the `Ctrl+F3` state.
+- Add a default-on native distant-cloud/weather option to the V-key terrain settings page. It extends native clouds and rain-on-water effects over TerraVista terrain using current weather state. Rain and snow particles remain at the game's normal rendering distance.
+- Add nonblocking OpenGL timestamp queries to Ctrl+V diagnostics for the latest completed opaque, transparent and shadow GPU timings. Unsupported devices report the feature as unavailable. Results are read only after the GPU completes them.
+
+Validation: the Vintage Story 1.23.0-pre.3 Release build has zero warnings/errors. All `GeometryChecks` and dedicated-server ModSystem discovery pass. A build using the 1.22.7 API is rejected by the version check. OverviewProbe also builds, and its non-incremental compile reported three pre-existing `Caller.Caller()` deprecation warnings. No in-game frame-rate regression was run, so the new GPU timings have no real-scene readings yet and do not establish that the stable 60 FPS target is met.
+
 ## 1.0.0-rc.1 · 2026-12-09 · Native rendering pipeline revision
 
 ### 中文

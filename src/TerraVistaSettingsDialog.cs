@@ -158,7 +158,8 @@ internal sealed class TerraVistaSettingsDialog : GuiDialog
                     v => client.PreloadDistanceBlocks = v);
                 AddSwitch(composer, "assist", 206, client.UseServerAssistance, v => client.UseServerAssistance = v);
                 AddSwitch(composer, "full-world", 243, client.FullWorldLoad, v => client.FullWorldLoad = v);
-                AddNote(composer, T("full-world-hint"), 280);
+                AddSwitch(composer, "distant-clouds-weather", 280, client.DistantCloudsWeather,
+                    v => client.DistantCloudsWeather = v);
                 break;
             case Page.Textures:
                 AddTextures(composer, client.TextureOptimization);

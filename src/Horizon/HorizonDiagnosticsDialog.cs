@@ -1,15 +1,11 @@
-using HarmonyLib;
 using Vintagestory.API.Client;
 using Vintagestory.API.Config;
 using Vintagestory.API.MathTools;
-using Vintagestory.Client.NoObf;
 
 namespace TerraVista;
 
 internal sealed class HorizonDiagnosticsDialog : GuiDialog
 {
-    private static readonly System.Reflection.FieldInfo DebugVisible =
-        AccessTools.Field(typeof(HudDebugScreen), "displayFullDebugInfo")!;
     private readonly ICoreClientAPI api;
     private readonly HorizonClient horizon;
     private GuiComposer? composer;
@@ -27,10 +23,13 @@ internal sealed class HorizonDiagnosticsDialog : GuiDialog
     public override double InputOrder => 9999;
     public override string ToggleKeyCombinationCode => null!;
 
+    public override bool ShouldReceiveKeyboardEvents() => false;
+    public override bool ShouldReceiveMouseEvents() => false;
+
     public override void OnGuiOpened()
     {
         SingleComposer = api.Gui.CreateCompo("terravista-debug-overlay",
-                ElementBounds.Fixed(EnumDialogArea.LeftBottom, 8, 8, 1050, 150)
+                ElementBounds.Percentual(EnumDialogArea.LeftBottom, 0.88, 0.38)
                     .WithFixedAlignmentOffset(8, -8))
             .AddDynamicText("", CairoFont.WhiteSmallishText().WithStroke(ColorUtil.BlackArgbDouble, 1.5),
                 ElementBounds.Fill, "terravista-debug-text")
@@ -47,11 +46,10 @@ internal sealed class HorizonDiagnosticsDialog : GuiDialog
         text?.SetNewText(horizon.DebugStatistics());
     }
 
-    internal void FollowDebugScreen(object screen)
+    internal void ToggleOverlay()
     {
-        bool visible = DebugVisible.GetValue(screen) is true;
-        if (visible && !IsOpened()) TryOpen();
-        else if (!visible && IsOpened()) TryClose();
+        if (IsOpened()) TryClose();
+        else TryOpen();
     }
 
     public override void OnGuiClosed()
