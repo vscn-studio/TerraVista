@@ -30,11 +30,16 @@ public sealed class SettingsProbe : ModSystem
     public override void StartClientSide(ICoreClientAPI client)
     {
         mode = Environment.GetEnvironmentVariable("TERRAVISTA_SETTINGS_TEST") ?? "";
-        if (mode is not ("admin" or "readonly" or "unavailable" or "preload" or "preload-readonly" or "preload-disabled" or "preload-legacy")) return;
+        if (mode is not ("hud" or "palette" or "admin" or "readonly" or "unavailable" or "preload" or "preload-readonly" or "preload-disabled" or "preload-legacy")) return;
         api = client;
         game = (ClientMain)api.World;
         bool testPreload = mode.StartsWith("preload", StringComparison.Ordinal);
-        var steps = (testPreload ? ExercisePreload() : Exercise()).GetEnumerator();
+        var steps = (mode switch {
+            "hud" => ExerciseHud(),
+            "palette" => ExercisePalette(),
+            _ when testPreload => ExercisePreload(),
+            _ => Exercise()
+        }).GetEnumerator();
         var elapsed = Stopwatch.StartNew();
         bool done = false;
         api.Event.RegisterRenderer(new DummyRenderer { RenderOrder = 2.04, RenderRange = 100000, action = _ =>
@@ -61,7 +66,7 @@ public sealed class SettingsProbe : ModSystem
             catch (Exception e) { result = "FAIL " + e; }
             done = true;
             steps.Dispose();
-            string file = testPreload ? "result.txt" : "settings-result.txt";
+            string file = testPreload || mode is "hud" or "palette" ? "result.txt" : "settings-result.txt";
             OverviewProbe.ExitAfterSave(game, () => File.WriteAllText(Path.Combine(GamePaths.DataPath, file), result));
         }, 150);
     }
@@ -90,6 +95,49 @@ public sealed class SettingsProbe : ModSystem
     private void Tab(int index) => Click(index switch { 0 => "tab-terrain-button", 1 => "tab-textures-button", _ => "tab-server-button" });
     private string Message(string key) => Window.GetStaticText(key).GetText();
     private void Log(string value) => File.AppendAllText(Path.Combine(GamePaths.DataPath, "settings-test.txt"), value + Environment.NewLine);
+
+    private IEnumerable<int> ExerciseHud()
+    {
+        void ToggleV(bool control)
+        {
+            if (control) game.OnKeyDown(new KeyEvent { KeyCode = (int)GlKeys.ControlLeft, CtrlPressed = true });
+            game.OnKeyDown(new KeyEvent { KeyCode = (int)GlKeys.V, CtrlPressed = control });
+            game.OnKeyUp(new KeyEvent { KeyCode = (int)GlKeys.V, CtrlPressed = control });
+            if (control) game.OnKeyUp(new KeyEvent { KeyCode = (int)GlKeys.ControlLeft });
+        }
+        GuiDialog? Hud() => api.Gui.OpenedGuis.FirstOrDefault(d => d.GetType().Name == "HorizonDiagnosticsDialog");
+        while (game.DialogsOpened != 0 || !api.Input.MouseGrabbed) yield return 0;
+        ToggleV(true);
+        yield return 0;
+        var hud = Hud();
+        Check(hud?.IsOpened() == true && !SettingsDialog.IsOpened(), "Ctrl+V failed to open only diagnostics");
+        Check(game.DialogsOpened == 0 && api.Input.MouseGrabbed && !hud!.Focusable &&
+            !hud.ShouldReceiveKeyboardEvents() && !hud.ShouldReceiveMouseEvents(), "HUD took input focus or released the mouse");
+        var bounds = hud!.SingleComposer.GetDynamicText("terravista-debug-text").Bounds;
+        Check(bounds.renderX >= 0 && bounds.renderY >= 0 && bounds.renderX + bounds.OuterWidth <= api.Render.FrameWidth + 1 &&
+            bounds.renderY + bounds.OuterHeight <= api.Render.FrameHeight + 1, "HUD extends beyond the viewport");
+        game.OnKeyDown(new KeyEvent { KeyCode = (int)GlKeys.W });
+        yield return 0;
+        bool forward = api.World.Player.Entity.Controls.Forward;
+        game.OnKeyUp(new KeyEvent { KeyCode = (int)GlKeys.W });
+        Check(forward, "Movement was blocked while viewing diagnostics");
+        ToggleV(true);
+        yield return 0;
+        Check(Hud()?.IsOpened() != true && game.DialogsOpened == 0 && api.Input.MouseGrabbed, "Ctrl+V failed to dismiss diagnostics cleanly");
+        ToggleV(false);
+        yield return 0;
+        Check(SettingsDialog.IsOpened(), "Unmodified V failed to open settings");
+        CloseSettings();
+    }
+
+    private IEnumerable<int> ExercisePalette()
+    {
+        var system = api.ModLoader.Systems.Single(s => s.GetType().FullName == "TerraVista.TerraVistaSystem");
+        var client = Field(system, "horizon")!;
+        object? renderer;
+        while ((renderer = Field(client, "renderer")) == null) yield return 0;
+        foreach (int wait in SpritePaletteCheck.Run(api, Field(renderer, "materials")!)) yield return wait;
+    }
 
     private IEnumerable<int> ExercisePreload()
     {

@@ -13,7 +13,7 @@
   "full-world": "全量加载地图范围内的远景",
   "full-world-hint": "需要服务端地形协作，且服务端请求半径需覆盖地图范围。缺失区块列由服务端设置决定。",
   "distant-clouds-weather": "将原版云层延伸至远景地形",
-  "distant-clouds-weather-hint": "使用游戏当前天气状态，将原版云层和远景水面雨滴效果延伸至 TerraVista 地形。局部雨雪粒子仍受游戏原版渲染距离限制。",
+  "distant-clouds-weather-hint": "按远景范围扩大原版云图，扩展半径上限为 1,600 格。缺少区域天气数据时沿用附近天气。远景水面跟随当前降雨，雨雪粒子使用游戏原有范围。",
   "blocks": " 格",
   "apply": "应用",
   "texture-enabled": "启用远景纹理优化",

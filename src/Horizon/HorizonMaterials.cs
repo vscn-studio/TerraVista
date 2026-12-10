@@ -134,7 +134,12 @@ internal sealed class HorizonMaterials : IDisposable
         var combined=left+right;
         int whole=combined.Color(), k=SpriteIndex(sub);
         table[k+4]=whole; table[k+5]=left.Color(whole); table[k+6]=right.Color(whole); table[k+7]=1;
-        table[k+12]=whole; table[k+13]=combined.Opacity(width,height); table[k+15]=1;
+        table[k+12]=whole; table[k+13]=combined.Opacity(width,height);
+        table[k+14]=HorizonSwatches.PackCoverage(quarters,width,height);
+        // Grass side/top overlays share a sprite. Bit zero marks it ready.
+        int leftAlpha=width<2 ? 0 : (int)MathF.Round(255*left.Opacity(width/2,height));
+        int rightAlpha=(int)MathF.Round(255*right.Opacity(width-width/2,height));
+        table[k+15]=1 | leftAlpha<<1 | rightAlpha<<9;
         // A one-pixel-high strip fills every thumbnail row with its own texels.
         static int Bin(int index,int length,int bins)
         {
@@ -215,19 +220,25 @@ internal sealed class HorizonMaterials : IDisposable
             if (i==2) previousClimateSampler=GL.GetInteger(GetPName.SamplerBinding);
         }
     }
-    public void Bind(IShaderProgram shader)
+    internal void UploadChangedRows()
     {
-        if (changed.Count>0)
+        if (changed.Count==0) return;
+        int old=GL.GetInteger(GetPName.TextureBinding2D);
+        GL.BindTexture(TextureTarget.Texture2D,lookup);
+        try
         {
-            int old=GL.GetInteger(GetPName.TextureBinding2D);
-            GL.BindTexture(TextureTarget.Texture2D,lookup);
             foreach (int y in changed)
             {
                 Array.Copy(table,y*Width*4,row,0,row.Length);
                 GL.TexSubImage2D(TextureTarget.Texture2D,0,0,y,Width,1,PixelFormat.Rgba,PixelType.Float,row);
             }
-            GL.BindTexture(TextureTarget.Texture2D,old); changed.Clear();
+            changed.Clear();
         }
+        finally { GL.BindTexture(TextureTarget.Texture2D,old); }
+    }
+    public void Bind(IShaderProgram shader)
+    {
+        UploadChangedRows();
         shader.BindTexture2D("materialTable",lookup,12);
         shader.Uniform("spriteTableRow",spriteTableRow);
         var atlas=api.BlockTextureAtlas.AtlasTextures;

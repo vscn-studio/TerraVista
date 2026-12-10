@@ -83,20 +83,26 @@ void main() {
     ivec2 offset = ivec2(t.x, t.z) - cameraBlock;
     vec3 origin=vec3(offset.x,0,offset.y)-cameraOffset;
     vec3 lo=origin+vec3(t.minX,t.minY,t.minZ),hi=origin+vec3(t.maxX,t.maxY,t.maxZ);
+    if(cullMode==5) {
+        // The orthographic light matrix maps travel away from the sun/moon
+        // to increasing depth. Only closed one-sided rectangle groups have
+        // an axis direction (0..5). Leaves and model casters stay two-sided.
+        vec3 away=vec3(viewProjection[0].z,viewProjection[1].z,viewProjection[2].z);
+        bool facingAway=t.direction==0 && away.y>0.0 || t.direction==5 && away.y<0.0 ||
+            t.direction==1 && away.x<0.0 || t.direction==2 && away.x>0.0 ||
+            t.direction==3 && away.z<0.0 || t.direction==4 && away.z>0.0;
+        bool visible=t.direction<8 && !facingAway && inFrustum(lo,hi);
+        draws[i]=Draw(visible ? uint(t.count) : 0u,1u,0u,0,i);
+        return;
+    }
     // Cull a group only when the eye is behind every one-sided face in it.
     bool back=t.direction==0 && lo.y>eyeOffset.y || t.direction==5 && hi.y<eyeOffset.y ||
         t.direction==1 && hi.x<eyeOffset.x || t.direction==2 && lo.x>eyeOffset.x ||
         t.direction==3 && hi.z<eyeOffset.z || t.direction==4 && lo.z>eyeOffset.z;
     uint reason=0u;
     bool diagnosticForce=cullMode==4;
-    bool shadowCull=cullMode==5;
     bool draw=diagnosticForce;
-    if(shadowCull)
-    {
-        if(!inFrustum(lo,hi)) reason=3u;
-        else draw=true;
-    }
-    else if(!diagnosticForce)
+    if(!diagnosticForce)
     {
         if(back) reason=1u;
         else if(!withinRadius(lo,hi)) reason=2u;
@@ -110,7 +116,7 @@ void main() {
     int firstY=t.nativeY&65535, lastY=t.nativeY>>16;
     bool nativeCandidate=width<=8 && t.nativeY>=0 && (lastY>>5)<extent.y/(2*extent.x) &&
         all(greaterThanEqual(first,ivec2(0))) && all(lessThanEqual(first+width,ivec2(extent.x)));
-    if (draw && !diagnosticForce && !shadowCull && cullMode!=2 && cullMode!=3 && nativeCandidate) {
+    if (draw && !diagnosticForce && cullMode!=2 && cullMode!=3 && nativeCandidate) {
         bool fullyOwned=true;
         for (int section=firstY;section<=lastY && fullyOwned;) {
             int groupEnd=min(lastY,(section&~7)+7);

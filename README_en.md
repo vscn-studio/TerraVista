@@ -16,15 +16,15 @@ Enable **Load distant terrain across the full map** under **V → Terrain** to c
 
 ## V key settings
 
-Press **V** in a world. You can switch tabs while editing. Select **Apply** to save all edits. Selecting **Cancel** or closing the window discards them.
+Press **V** in a world to open settings. **Ctrl+V** toggles performance information in the lower left. You can switch tabs while editing. Select **Apply** to save all edits. Selecting **Cancel** or closing the window discards them.
 
 | Tab | Settings | Takes effect |
 | --- | --- | --- |
-| Terrain | Render radius (256–36,864 blocks), preload distance (0–4,096 blocks), server requests, full-map loading | In the current world |
+| Terrain | Render radius (256–36,864 blocks), preload distance (0–4,096 blocks), server requests, full-map loading, distant clouds and weather | In the current world |
 | Textures | Distant texture optimization, caching, maximum and minimum resolution, screen-space scaling, mipmap filtering | In the current world |
 | Server | Terrain assistance, missing-column generation policy, maximum request distance, concurrent column requests | After restarting the server or reopening a singleplayer world |
 
-Under **V → Textures**, enable distant texture optimization, caching and screen-space scaling. Set the minimum to **1×1**, the maximum to **Native**, then select **Apply**. These are the defaults. Readable faces use native textures and distant surfaces progressively use each material's own color. Foliage, ice and water retain native alpha, with separate colors for grass tops and sides. A fixed **1×1** maximum uses the material palette and skips the detail atlas.
+Under **V → Textures**, enable distant texture optimization, caching and screen-space scaling. Set the minimum to **1×1**, the maximum to **Native**, then select **Apply**. These are the defaults. Readable faces use native textures and distant surfaces progressively use each material's own color. Small gaps in distant foliage use coverage measured from the texture to reduce shimmer during camera movement. Ice and water retain material opacity, and grass tops and sides use separate colors. A fixed **1×1** maximum uses the material palette and skips the detail atlas.
 
 Client settings are saved in `ModConfig/terravista.json`. The Server tab reads `ModConfig/terravista-server.json` from the connected server. Players with the `controlserver` privilege can edit it. Older servers and servers without TerraVista show an availability notice.
 

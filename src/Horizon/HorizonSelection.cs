@@ -68,6 +68,7 @@ internal sealed class HorizonSelection
     // allocation-free struct enumerator instead of boxing through IReadOnlyList.
     public List<DrawRange> Ranges => ranges;
     public int Count { get; private set; }
+    public bool HasOpaqueModels { get; private set; }
 
     // Returns false only when both the page sequence and every tile/slot/cluster
     // array identity are unchanged. Published slots keep their clusters immutable.
@@ -78,6 +79,7 @@ internal sealed class HorizonSelection
         if (passOffsets.Length < pages.Count * 4)
             Array.Resize(ref passOffsets, Math.Max(16, pages.Count * 8));
         ranges.Clear();
+        HasOpaqueModels=false;
 
         int total = 0;
         for (int pageIndex = 0; pageIndex < pages.Count; pageIndex++)
@@ -99,6 +101,7 @@ internal sealed class HorizonSelection
             }
 
             int offset = pageIndex * 4;
+            HasOpaqueModels |= passCounts[1]>0;
             for (int pass = 0; pass < 4; pass++)
             {
                 passOffsets[offset + pass] = cursor;

@@ -10,6 +10,9 @@ in vec3 eyeNormal;
 uniform sampler2D materialTable;
 uniform sampler2D horizonDepth;
 uniform int depthPass;
+#ifndef TV_MODEL
+#define TV_MODEL(test) (test)
+#endif
 uniform int shadowRender;
 uniform sampler2D colorAtlas;
 uniform sampler2D atlas0;
@@ -242,8 +245,24 @@ float nativeTextureWeight(float distance) {
     return 1.0-smoothstep(nativeRadius,nativeRadius+band,distance);
 }
 
-// RGB and coverage are independent. Native alpha still shapes leaves, ice,
-// grass and water, including when their entire colour texture is a single texel.
+// Keep resolved cutout holes, then fade to four measured coverage values
+// and finally one area average as a sprite shrinks below a screen pixel.
+vec4 foliageSwatch(int sub,vec2 local,float footprint,float nativeWeight,out float weight) {
+    weight=0.0;
+    if (textureAverageAllowed==0.0 || sub<=0 || nativeWeight>=1.0 || footprint<=0.125) return vec4(0.0);
+    vec4 swatch=texelFetch(materialTable,spriteAddress(sub)+ivec2(3,0),0);
+    if (swatch.w<0.5) return vec4(0.0);
+    weight=(1.0-nativeWeight)*smoothstep(0.125,0.5,footprint);
+    float alpha=swatch.y;
+    if (footprint<1.0) {
+        vec4 quadrants=vec4((ivec4(int(swatch.z))>>ivec4(0,6,12,18))&63)/63.0;
+        vec2 t=clamp(local*2.0-0.5,0.0,1.0);
+        float localAlpha=mix(mix(quadrants.x,quadrants.y,t.x),mix(quadrants.z,quadrants.w,t.x),t.y);
+        alpha=mix(localAlpha,alpha,smoothstep(0.5,1.0,footprint));
+    }
+    return vec4(unpackColor(swatch.x),alpha);
+}
+
 // part selects the whole sprite (0) or one of the two grass overlays (1,2).
 vec3 regionColor(int sub,int part,int page,vec2 origin,vec2 extent,vec2 local,float footprint,vec3 native) {
     if (textureRange.x<0.0 || sub<=0) return native;
@@ -304,7 +323,7 @@ float faceGradients(vec2 dx,vec2 dy,out vec2 gx,out vec2 gy,out vec2 axis,out fl
         // footprint. A unit vector samples only a fraction of a block at any
         // distance, so distant repeating textures alias into visible noise.
         float angle=0.5*atan(2.0*bb,aa-cc);
-        axis=vec2(cos(angle),sin(angle))*(major*1.3333333);
+        axis=(dx*cos(angle)+dy*sin(angle))*1.3333333;
     }
     return footprint;
 }
@@ -312,12 +331,17 @@ bool cutoutHole(vec2 uv,vec2 dx,vec2 dy) {
     int index=abs(faceMaterial)*16+terrainSide(faceNormal)*2;
     ivec2 at=ivec2(index&255,index>>8);
     if (faceMaterial==0 || at.y>=spriteTableRow) return false;
-    int flags=int(texelFetch(materialTable,at+ivec2(1,0),0).w), page=(flags&15)-1;
+    vec4 info=texelFetch(materialTable,at+ivec2(1,0),0);
+    int flags=int(info.w), page=(flags&15)-1;
     if ((flags&16)==0 || page<0) return false;
     vec4 rect=texelFetch(materialTable,at,0);
     vec2 gx,gy,axis; float minor;
-    faceGradients(dx,dy,gx,gy,axis,minor);
-    return sampleFace(page,rect.xy,rect.zw-rect.xy,uv,gx,gy,axis).a<0.25;
+    float footprint=faceGradients(dx,dy,gx,gy,axis,minor);
+    float weight;
+    vec4 coarse=foliageSwatch(int(info.x)>>8,fract(uv),footprint,nativeTextureWeight(length(relativePos.xz)),weight);
+    float alpha=coarse.a;
+    if (weight<1.0) alpha=mix(sampleFace(page,rect.xy,rect.zw-rect.xy,uv,gx,gy,axis).a,alpha,weight);
+    return alpha<0.25;
 }
 vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shadow,out bool isWater,out float opacity) {
     isWater=false;
@@ -436,6 +460,22 @@ vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shad
     float sourceWidth=max(sourceSize.x,sourceSize.y);
     float wanted=textureRange.x<0.0 ? 1e5 : requestedWidth(footprint,sourceWidth);
     float nativeWeight=nativeTextureWeight(length(relativePos.xz));
+    // A subpixel opaque face only needs its measured colour and normal.
+    // Keep topsoil's independent overlay and foliage coverage on their own paths.
+    if (nativeWeight==0.0 && wanted<=1.0 && sub>0 && (flags&(1024|16384|16))==1024) {
+        vec4 swatch=texelFetch(materialTable,spriteAddress(sub)+ivec2(3,0),0);
+        if (swatch.w>0.5) return getColorMapped(colorAtlas,vec4(unpackColor(swatch.x),1.0)).rgb;
+    }
+    float foliageWeight=0.0;
+    vec4 coarse=vec4(0.0);
+    if ((flags&16)!=0) {
+        coarse=foliageSwatch(sub,fract(worldUV),footprint,nativeWeight,foliageWeight);
+        if (foliageWeight==1.0 && (flags&16384)==0) {
+            opacity=coarse.a;
+            if (opacity<0.25) discard;
+            return getColorMapped(colorAtlas,vec4(coarse.rgb,1.0)).rgb;
+        }
+    }
     if (cached && textureNativeDetail>0.0) {
         float cell=float(textureSize(atlas7,0).x/16);
         nativeWeight=max(nativeWeight,1.0-smoothstep(0.5,1.0,cell*footprint));
@@ -456,7 +496,7 @@ vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shad
         if (nativeWeight>0.0)
             nativeTex=!cached && !paletteOnly ? tex : sampleFace(page,rect.xy,size,worldUV,gx,gy,axis);
     }
-    opacity=mix(tex.a,nativeTex.a,nativeWeight);
+    opacity=mix(mix(tex.a,nativeTex.a,nativeWeight),coarse.a,foliageWeight);
     if ((flags&16)!=0 && opacity<0.25) discard;
     vec3 filtered=tex.rgb;
     if (nativeWeight<1.0) {
@@ -469,6 +509,7 @@ vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shad
         }
         if (nativeWeight>0.0) filtered=mix(filtered,nativeTex.rgb,nativeWeight);
     }
+    filtered=mix(filtered,coarse.rgb,foliageWeight);
     if ((flags & 16384)!=0 && (modelFlags & (1<<19))==0) {
         // Vintage Story stores the grass side and top side by side, over a
         // separate soil texture. The bottom remains the base soil material.
@@ -478,9 +519,27 @@ vec3 surfaceColor(vec3 normal,vec2 worldUV,vec2 dx,vec2 dy,float haze,float shad
         int grassPage=int(overlayInfo.w)-1;
         vec2 extent=(layer.zw-layer.xy)*vec2(0.5,1.0);
         vec2 uv0=layer.xy+vec2(side==0?extent.x:0.0,0.0);
+        int grassSub=int(overlayInfo.x)>>8;
+        float meanWeight=textureAverageAllowed>0.0 && grassSub>0 ?
+            (1.0-nativeWeight)*smoothstep(0.5,1.0,footprint) : 0.0;
+        float meanAlpha=0.0;
+        if (meanWeight>0.0) {
+            ivec2 address=spriteAddress(grassSub);
+            int coverage=int(texelFetch(materialTable,address+ivec2(3,0),0).w);
+            if (coverage==0) meanWeight=0.0;
+            else {
+                meanAlpha=float((coverage>>(side==0 ? 9 : 1))&255)/255.0;
+                if (meanWeight==1.0) {
+                    vec4 means=texelFetch(materialTable,address+ivec2(1,0),0);
+                    vec3 tint=getColorMapped(colorAtlas,vec4(unpackColor(side==0 ? means.z : means.y),1.0)).rgb;
+                    return mix(filtered,tint,meanAlpha);
+                }
+            }
+        }
         vec4 grass=sampleGrass(grassPage,uv0,extent,worldUV,gx,gy,axis);
+        grass.a=mix(grass.a,meanAlpha,meanWeight);
         if (nativeWeight<1.0) {
-            vec3 reduced=regionColor(int(overlayInfo.x)>>8,side==0 ? 2 : 1,grassPage,uv0,extent,fract(worldUV),footprint,grass.rgb);
+            vec3 reduced=regionColor(grassSub,side==0 ? 2 : 1,grassPage,uv0,extent,fract(worldUV),footprint,grass.rgb);
             grass.rgb=mix(reduced,grass.rgb,nativeWeight);
         }
         return mix(filtered,getColorMapped(colorAtlas,grass).rgb,grass.a);
@@ -502,7 +561,7 @@ bool nativeOwns(vec2 owner,float height,bool model) {
 void main() {
     // Derivatives require a complete fragment quad. Defer atlas fetches until
     // ownership and native depth have eliminated the occluded fragments.
-    bool model=(modelFlags & (1<<28))!=0;
+    bool model=TV_MODEL((modelFlags & (1<<28))!=0);
     vec3 worldPos=relativePos+playerpos;
     vec2 uv=model ? modelUv : abs(faceNormal.y)>0.5 ? vec2(-worldPos.x,-faceNormal.y*worldPos.z) :
         (abs(faceNormal.x)>abs(faceNormal.z) ? vec2(-faceNormal.x*worldPos.z,-worldPos.y) : vec2(faceNormal.z*worldPos.x,-worldPos.y));
@@ -524,13 +583,19 @@ void main() {
         eyeDepth>texelFetch(horizonDepth,ivec2(gl_FragCoord.xy),0).r+max(0.001,eyeDepth*0.000001)) discard;
     vec2 owner=model ? modelOwner : relativePos.xz-faceNormal.xz*0.003;
     bool nativeWaterRange=length(relativePos.xz)<2.0*nativeRadius+64.0;
-    if(shadowRender==0)
+    // Each step-1 tile owns a single 32x32 column and is only submitted when
+    // it owns that column. Broader tiles may survive for a few uncovered
+    // columns while finer owners already supply the rest, including shadows.
+    if(shadowRender==0 || lodStep>1)
     {
         if (any(lessThan(owner,worldBounds.xy)) || any(greaterThanEqual(owner,worldBounds.zw))) discard;
         ivec2 cell=ivec2(floor((owner+coverageCamera)/32.0));
         if (any(lessThan(cell,ivec2(0))) || any(greaterThanEqual(cell,textureSize(coverageMap,0)))) discard;
         int ownerStep=int(round(texelFetch(coverageMap,cell,0).r*255.0));
         if (ownerStep!=lodStep) discard;
+    }
+    if(shadowRender==0)
+    {
         bool waterTop=!model && (modelFlags&(1<<17))!=0 && faceNormal.y>0.5 && cameraUnderwater<0.7;
         // Opaque chunk pools may be ready while the water pool is still missing.
         // Only the actual liquid prepass may take ownership of these pixels.
@@ -550,9 +615,6 @@ void main() {
     float d = length(relativePos.xz);
     float edge=overview!=0 ? max(abs(relativePos.x),abs(relativePos.z)) : d;
     if (edge > radius) discard;
-    float coverage = shadowRender!=0 || overview!=0 ? 1.0 : 1.0 - smoothstep(0.97 * radius, radius, d);
-    float noise = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
-    if (shadowRender==0 && coverage < noise) discard;
     vec3 surface;
     bool isWater=false;
     float opacity=1.0;
@@ -561,6 +623,9 @@ void main() {
     vec4 modelTex=vec4(1.0);
     vec4 modelRect=vec4(0.0);
     bool knownSprite=texturedModel && textureRange.x>=0.0 && faceMaterial>0;
+    float foliageWeight=0.0;
+    float modelFootprint=0.0;
+    float modelNativeWeight=nativeTextureWeight(d);
     if (model) {
         int page=(modelFlags>>18)&7;
         if (texturedModel) {
@@ -568,28 +633,38 @@ void main() {
                 modelRect=texelFetch(materialTable,spriteAddress(faceMaterial),0);
                 vec2 extent=modelRect.zw-modelRect.xy;
                 vec2 localDx=dx/extent, localDy=dy/extent;
-                float span=max(length(localDx),length(localDy));
-                vec2 sampleUv=uv;
-                float scale=1.0;
-                if (span>0.25) {
-                    scale=0.25/span;
-                    vec2 inset=min(0.49*extent,(abs(dx)+abs(dy))*scale);
-                    sampleUv=clamp(uv,modelRect.xy+inset,modelRect.zw-inset);
+                vec4 coarse=vec4(0.0);
+                if ((modelFlags&(1<<22))!=0 || depthPass!=1)
+                    modelFootprint=spriteFootprint(localDx,localDy);
+                if ((modelFlags&(1<<22))!=0)
+                    coarse=foliageSwatch(faceMaterial,(uv-modelRect.xy)/extent,modelFootprint,modelNativeWeight,foliageWeight);
+                if (foliageWeight==1.0) modelTex=coarse;
+                else {
+                    float span=max(length(localDx),length(localDy));
+                    vec2 sampleUv=uv;
+                    float scale=1.0;
+                    if (span>0.25) {
+                        scale=0.25/span;
+                        vec2 inset=min(0.49*extent,(abs(dx)+abs(dy))*scale);
+                        sampleUv=clamp(uv,modelRect.xy+inset,modelRect.zw-inset);
+                    }
+                    modelTex=mix(sprite(page,sampleUv,dx*scale,dy*scale),coarse,foliageWeight);
                 }
-                modelTex=sprite(page,sampleUv,dx*scale,dy*scale);
             } else modelTex=sprite(page,uv,dx,dy);
         }
         const float cuts[8]=float[8](0.001,0.25,0.42,0.20,0.0625,0.105,0.05,0.001);
         float fade=(modelFlags&(1<<21))!=0 ? 1.0-smoothstep(1.0,2.0,modelProjectionScale/max(1.0,length(relativePos))) : 0.0;
-        if (modelTex.a-fade<cuts[cut]) discard;
+        float cutoff=mix(cuts[cut],clamp(cuts[cut],0.125,0.25),foliageWeight);
+        if (modelTex.a-fade<cutoff) discard;
     }
     if (depthPass==1) {
         if (!model && (modelFlags&(1<<16))!=0 && cutoutHole(uv,dx,dy)) discard;
-        OITreveal=vec4(eyeDepth);
+        // Native cascade framebuffers store only fixed-function depth. The
+        // separate eye-depth attachment is consumed only by the camera pass.
+        if (shadowRender==0) OITreveal=vec4(eyeDepth);
         return;
     }
-    // Match the exact-depth prepass for cutout foliage.
-    if (depthPass==2 && !model && (modelFlags&(1<<16))!=0 && cutoutHole(uv,dx,dy)) discard;
+    // surfaceColor applies the same rectangle alpha test as the prepass.
     setFaceClimate(model);
     calcShadowMapCoords(mat4(1.0),vec4(shadowWorldPos,1.0));
 #if SHADOWQUALITY > 0
@@ -601,13 +676,12 @@ void main() {
 #endif
     float shadow=length(relativePos.xz)<=nativeRadius ? getBrightnessFromShadowMap() : distantShadowBrightness();
     if (model) {
-        float nativeWeight=nativeTextureWeight(length(relativePos.xz));
-        if (knownSprite && nativeWeight<1.0) {
+        if (knownSprite && modelNativeWeight<1.0 && foliageWeight<1.0) {
             vec2 extent=modelRect.zw-modelRect.xy;
             vec3 nativeTex=modelTex.rgb;
             vec3 reducedTex=regionColor(faceMaterial,0,(modelFlags>>18)&7,modelRect.xy,extent,
-                (uv-modelRect.xy)/extent,spriteFootprint(dx/extent,dy/extent),modelTex.rgb);
-            modelTex.rgb=mix(reducedTex,nativeTex,nativeWeight);
+                (uv-modelRect.xy)/extent,modelFootprint,modelTex.rgb);
+            modelTex.rgb=mix(reducedTex,nativeTex,max(modelNativeWeight,foliageWeight));
         }
         vec4 mapped=getColorMapped(colorAtlas,modelTex);
         surface=texturedModel ? mapped.rgb*albedo : albedo;

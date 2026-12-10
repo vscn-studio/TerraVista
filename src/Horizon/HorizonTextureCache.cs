@@ -73,7 +73,7 @@ internal sealed class HorizonTextureCache : IDisposable
     {
         if (!enabled) return;
         if (api.BlockTextureAtlas.AtlasTextures.Count>=8) { enabled=false; Dispose(); return; }
-        if (pending.Count==0) return;
+        if (active==null && pending.Count==0) return;
         int read=GL.GetInteger(GetPName.ReadFramebufferBinding),draw=GL.GetInteger(GetPName.DrawFramebufferBinding);
         int bound=GL.GetInteger(GetPName.TextureBinding2D);
         bool scissor=GL.IsEnabled(EnableCap.ScissorTest),srgb=GL.IsEnabled(EnableCap.FramebufferSrgb);
@@ -159,8 +159,8 @@ internal sealed class HorizonTextureCache : IDisposable
         int cell=size>>level,dx=slot%Grid*cell,dy=slot/Grid*cell;
         int source=level==sprite.FirstLevel ? sprite.Source : texture;
         int sourceMip=level==sprite.FirstLevel ? sprite.SourceMip : level-1;
-        int x=level==sprite.FirstLevel ? sprite.X : sprite.Slot%Grid*(size>>sourceMip);
-        int y=level==sprite.FirstLevel ? sprite.Y : sprite.Slot/Grid*(size>>sourceMip);
+        int x=level==sprite.FirstLevel ? sprite.X : slot%Grid*(size>>sourceMip);
+        int y=level==sprite.FirstLevel ? sprite.Y : slot/Grid*(size>>sourceMip);
         int width=level==sprite.FirstLevel ? sprite.Width : size>>sourceMip;
         GL.BindTexture(TextureTarget.Texture2D,source);
         GL.FramebufferTexture2D(FramebufferTarget.ReadFramebuffer,FramebufferAttachment.ColorAttachment0,TextureTarget.Texture2D,source,sourceMip);
@@ -168,7 +168,6 @@ internal sealed class HorizonTextureCache : IDisposable
         if (GL.CheckFramebufferStatus(FramebufferTarget.ReadFramebuffer)!=FramebufferErrorCode.FramebufferComplete ||
             GL.CheckFramebufferStatus(FramebufferTarget.DrawFramebuffer)!=FramebufferErrorCode.FramebufferComplete) return false;
         GL.BlitFramebuffer(x,y,x+width,y+width,dx,dy,dx+cell,dy+cell,ClearBufferMask.ColorBufferBit,BlitFramebufferFilter.Linear);
-        sprite.Slot=slot;
         sprite.NextLevel++;
         return true;
     }

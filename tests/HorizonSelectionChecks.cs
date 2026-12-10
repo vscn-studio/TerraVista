@@ -41,6 +41,7 @@ internal static class HorizonSelectionChecks
 
         var selection=new HorizonSelection();
         Check(selection.Rebuild(pages),"first selection was treated as unchanged");
+        Check(selection.HasOpaqueModels,"opaque model pass was skipped in a mixed selection");
         var expected=LegacyOrder(pages);
         Check(selection.Count==expected.Count,"single classification changed selected cluster count");
         for(int i=0;i<expected.Count;i++)
@@ -71,7 +72,10 @@ internal static class HorizonSelectionChecks
         var reorderedPages=(HorizonSelection.PageInput[])pages.Clone();
         reorderedPages[0]=pages[0] with {Entries=reordered};
         Check(selection.Rebuild(reorderedPages),"tile order change failed to invalidate selection");
-        Check(selection.Rebuild(Array.Empty<HorizonSelection.PageInput>()) && selection.Count==0 && selection.Ranges.Count==0,
+        var terrainOnly=materialFixture.Clusters.Where(c=>c.Direction!=7).ToArray();
+        Check(selection.Rebuild([new(new object(),[new(default,new object(),terrainOnly)])]) && !selection.HasOpaqueModels,
+            "terrain and transparent models scheduled an opaque model pass");
+        Check(selection.Rebuild(Array.Empty<HorizonSelection.PageInput>()) && selection.Count==0 && selection.Ranges.Count==0 && !selection.HasOpaqueModels,
             "empty selection retained stale draws");
 
         Measure(pages,selection);

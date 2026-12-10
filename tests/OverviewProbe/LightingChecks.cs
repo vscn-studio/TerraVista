@@ -17,6 +17,9 @@ internal sealed class LightingChecks
     private int stage,frames,originalShadows;
     private bool initialized,restored,hourReady,originalSmooth;
     private byte[]? originalSunlight;
+    private ushort[]? beforeFar,afterFar;
+    private int farWidth, farHeight;
+    private bool sampleNextShadow;
 
     public void Hold(ICoreClientAPI api)
     {
@@ -26,6 +29,26 @@ internal sealed class LightingChecks
         player.Controls.StopAllMovement();
         api.Input.MousePitch=player.Pos.Pitch=pitch;
         api.Input.MouseYaw=player.Pos.Yaw=yaw;
+    }
+
+    internal void CaptureFarShadowMap(ICoreClientAPI api,bool after)
+    {
+        // Read each pair after timing, with a stationary daylight camera. Only
+        // TerraVista's far shadow renderer runs between these two callbacks.
+        if (!sampleNextShadow || afterFar!=null) return;
+        var map=api.Render.FrameBuffers[(int)EnumFrameBuffer.ShadowmapFar];
+        if (map.DepthTextureId<=0 || map.FboId!=GL.GetInteger(GetPName.DrawFramebufferBinding)) return;
+        int previous=GL.GetInteger(GetPName.ReadFramebufferBinding);
+        try
+        {
+            GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer,map.FboId);
+            if (GL.CheckFramebufferStatus(FramebufferTarget.ReadFramebuffer)!=FramebufferErrorCode.FramebufferComplete) return;
+            farWidth=map.Width; farHeight=map.Height;
+            var depths=new ushort[farWidth*farHeight];
+            GL.ReadPixels(0,0,farWidth,farHeight,PixelFormat.DepthComponent,PixelType.UnsignedShort,depths);
+            if (after) afterFar=depths; else beforeFar=depths;
+        }
+        finally { GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer,previous); }
     }
 
     public bool Step(ICoreClientAPI api,string output)
@@ -62,6 +85,18 @@ internal sealed class LightingChecks
         }
         frames++;
         if(wait.Elapsed.TotalSeconds<1.5 || frames<8) return false;
+        if ((stage==0 || stage==4 && originalShadows==1) && !sampleNextShadow)
+        {
+            beforeFar=afterFar=null;
+            sampleNextShadow=true;
+            return false;
+        }
+        if (sampleNextShadow && (beforeFar==null || afterFar==null))
+        {
+            if (wait.Elapsed.TotalSeconds>8)
+                throw new InvalidOperationException("No complete far shadow framebuffer was available for both caster samples.");
+            return false;
+        }
         string name=stage switch { 0=>"day",1=>"night",2=>"day-no-shadows",3=>"day-flat-lighting",_=>"day-restored" };
         Record(api,output,name,wait.Elapsed.TotalSeconds,frames);
         Save(output,$"lighting-{name}.png");
@@ -95,9 +130,27 @@ internal sealed class LightingChecks
     {
         if(api.Settings.Int["shadowMapQuality"]==shadows) return;
         api.Settings.Int["shadowMapQuality"]=shadows;
-        // Native shader shadow defines follow this setting at compile time.
-        // This reload is outside measured gameplay, including its restoration.
+        // Follow the native graphics settings dialog. Quality 2 allocates
+        // a second depth target that does not exist at startup on quality 1.
+        ScreenManager.Platform.RebuildFrameBuffers();
         api.Shader.ReloadShaders();
+        int previous=GL.GetInteger(GetPName.ReadFramebufferBinding);
+        try
+        {
+            if (shadows>=1) Validate(EnumFrameBuffer.ShadowmapFar);
+            if (shadows>=2) Validate(EnumFrameBuffer.ShadowmapNear);
+        }
+        finally { GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer,previous); }
+
+        void Validate(EnumFrameBuffer cascade)
+        {
+            var map=api.Render.FrameBuffers[(int)cascade];
+            if (map.FboId<=0 || map.DepthTextureId<=0)
+                throw new InvalidOperationException($"Missing {cascade} depth target after switching to quality {shadows}.");
+            GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer,map.FboId);
+            if (GL.CheckFramebufferStatus(FramebufferTarget.ReadFramebuffer)!=FramebufferErrorCode.FramebufferComplete)
+                throw new InvalidOperationException($"Incomplete {cascade} framebuffer at quality {shadows}.");
+        }
     }
 
     public void Restore(ICoreClientAPI api)
@@ -126,6 +179,14 @@ internal sealed class LightingChecks
             throw new InvalidOperationException("Fallback models do not use the native world's open-sky level.");
         var shader=Field(renderer,"shader") as IShaderProgram;
         var modelShader=Field(renderer,"modelColorShader") as IShaderProgram;
+        if (sampleNextShadow && beforeFar!=null && afterFar!=null && shader!=null)
+        {
+            var depth=Field(renderer,"depth");
+            int texture=(int)depth!.GetType().GetProperty("Texture")!.GetValue(depth)!;
+            RecordFarReceivers(api,output,texture,shader.ProgramId);
+            beforeFar=afterFar=null;
+        }
+        sampleNextShadow=false;
         float Read(IShaderProgram? program,string uniform)
         {
             if(program==null || program.ProgramId<=0) return float.NaN;
@@ -138,6 +199,50 @@ internal sealed class LightingChecks
             $"model_open_sky_level={openLevel} sampled_skylight_unchanged=true\n"));
         File.AppendAllText(Path.Combine(output,"lighting-audit.txt"),FormattableString.Invariant(
             $"stage={name} settled_seconds={elapsed:F3} settled_frames={frames} hour={api.World.Calendar.HourOfDay:F6} gameSunBrightness={api.World.SunBrightness} daylight={api.World.Calendar.DayLightStrength:F6} shadows={api.Settings.Int["shadowMapQuality"]} smoothShadows={api.Settings.Bool["smoothShadows"]} ssaoQuality={api.Settings.Int["ssaoQuality"]} shader_program={shader?.ProgramId??0} shader_outdoorLight={Read(shader,"outdoorLight"):F6} model_outdoorLight={Read(modelShader,"outdoorLight"):F6} shader_shadowIntensity={Read(shader,"shadowIntensity"):F6} ambient={Vector(api.Ambient.BlendedAmbientColor)} light_vector={Vector(uniforms.LightPosition3D)} sun_vector={Vector(uniforms.SunPosition3D)} sun_normalized={Vector(api.World.Calendar.SunPositionNormalized)} native_shadowIntensity={uniforms.DropShadowIntensity:F6}\n"));
+    }
+
+    private void RecordFarReceivers(ICoreClientAPI api,string output,int texture,int colorProgram)
+    {
+        var fb=api.Render.FrameBuffers[(int)EnumFrameBuffer.Primary];
+        float[] depths=new float[fb.Width*fb.Height], view=new float[16], projection=new float[16];
+        int previous=GL.GetInteger(GetPName.TextureBinding2D);
+        try
+        {
+            GL.BindTexture(TextureTarget.Texture2D,texture);
+            GL.GetTexImage(TextureTarget.Texture2D,0,PixelFormat.Red,PixelType.Float,depths);
+        }
+        finally { GL.BindTexture(TextureTarget.Texture2D,previous); }
+        GL.GetUniform(colorProgram,GL.GetUniformLocation(colorProgram,"view"),view);
+        GL.GetUniform(colorProgram,GL.GetUniformLocation(colorProgram,"projection"),projection);
+        float[] inverse=Mat4f.Invert(new float[16],view);
+        float[] eye=new float[4],world=new float[4],shadow=new float[4];
+        var uniforms=api.Render.ShaderUniforms;
+        int native=api.Settings.Int["viewDistance"], eligible=0,shadowed=0,castByLod=0;
+        float farthest=0;
+        for(int y=4;y<fb.Height;y+=8)
+        for(int x=4;x<fb.Width;x+=8)
+        {
+            float d=depths[y*fb.Width+x];
+            if (!(d>0 && d<uniforms.ShadowRangeFar)) continue;
+            eye[0]=(2f*(x+.5f)/fb.Width-1+projection[8])*d/projection[0];
+            eye[1]=(2f*(y+.5f)/fb.Height-1+projection[9])*d/projection[5];
+            eye[2]=-d; eye[3]=1;
+            Mat4f.MulWithVec4(inverse,eye,world);
+            float radius=MathF.Sqrt(world[0]*world[0]+world[2]*world[2]);
+            if (radius<=native+32 || world[0]*world[0]+world[1]*world[1]+world[2]*world[2]>=.8f*.8f*uniforms.ShadowRangeFar*uniforms.ShadowRangeFar) continue;
+            Mat4f.MulWithVec4(uniforms.ToShadowMapSpaceMatrixFar,world,shadow);
+            if (shadow[0] is <.03f or >.97f || shadow[1] is <.03f or >.97f || shadow[2] is <=0f or >=.98f) continue;
+            eligible++;
+            int texel=(int)(shadow[1]*farHeight)*farWidth+(int)(shadow[0]*farWidth);
+            float reference=(shadow[2]-.0009f)*ushort.MaxValue;
+            if (afterFar![texel]+1>=reference) continue;
+            shadowed++;
+            if (beforeFar![texel]-1<=reference) continue;
+            castByLod++;
+            farthest=Math.Max(farthest,radius);
+        }
+        File.AppendAllText(Path.Combine(output,"lighting-audit.txt"), FormattableString.Invariant(
+            $"far_shadow_probe quality={api.Settings.Int["shadowMapQuality"]} native={native} map={farWidth}x{farHeight} shader_range={uniforms.ShadowRangeFar:F0} covered_lod_receivers={eligible} occluded_center_taps={shadowed} newly_shadowed_by_lod={castByLod} farthest_newly_shadowed_blocks={farthest:F1}\n"));
     }
 
     private static void Save(string output,string name)

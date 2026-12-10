@@ -47,8 +47,9 @@ internal sealed class HorizonBatch : IDisposable
     public long FailedReservations { get; private set; }
     private readonly int pageLimit=GL.GetInteger(GetPName.MaxTextureBufferSize);
     private readonly List<Page> pages = [];
-    public long UsedBytes=>pages.Sum(p=>(long)p.Used*GeometryUnit);
+    public long UsedBytes=>pages.Sum(p=>(long)p.Used*GeometryTexel.Bytes);
     private readonly HorizonSelection selection = new();
+    public bool HasOpaqueModels => selection.HasOpaqueModels;
     private readonly List<HorizonSelection.PageInput> selectionPages = [];
     private readonly List<Item> selectionInput = [];
     private Item[] selectionSnapshot = [];
@@ -118,7 +119,7 @@ internal sealed class HorizonBatch : IDisposable
                 if (span.Count<length) continue;
                 if (span.Count==length) free.RemoveAt(i);
                 else free[i]=(span.Start+length,span.Count-length);
-                Used++;
+                Used+=length;
                 return new(this,span.Start,length);
             }
             return null;
@@ -136,7 +137,7 @@ internal sealed class HorizonBatch : IDisposable
             {
                 length+=free[i].Count; free.RemoveAt(i);
             }
-            free.Insert(i,(start,length)); Used--;
+            free.Insert(i,(start,length)); Used-=slot.Length;
         }
 
         public void Upload(Slot slot,GpuGeometry data,int first,int count)

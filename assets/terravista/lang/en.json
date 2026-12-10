@@ -13,7 +13,7 @@
   "full-world": "Load distant terrain across the full map",
   "full-world-hint": "Requires server terrain assistance and a request radius large enough for the map. Server settings control missing columns.",
   "distant-clouds-weather": "Extend native clouds over distant terrain",
-  "distant-clouds-weather-hint": "Extends native clouds and rain-on-water effects over TerraVista terrain using current weather state. Local rain and snow particles remain within the game's normal rendering range.",
+  "distant-clouds-weather-hint": "Extends the native cloud map up to a radius of 1,600 blocks. Areas without regional weather data use nearby weather. Distant water follows current rainfall. Rain and snow particles use the game's normal range.",
   "blocks": " blocks",
   "apply": "Apply",
   "texture-enabled": "Optimize distant textures",

@@ -59,6 +59,21 @@ internal sealed class HorizonSwatches : IDisposable
         }
     }
 
+    // Four 6-bit quadrant coverages fit exactly in one RGBA32F table channel.
+    // Bin by texel centres, replicating the only row/column of a strip sprite.
+    internal static int PackCoverage(ReadOnlySpan<Mean> quarters,int width,int height)
+    {
+        int packed=0;
+        for (int i=0;i<4;i++)
+        {
+            int x=width==1 ? 1 : i&1, y=height==1 ? 1 : i>>1;
+            int w=x==0 ? width/2 : width-width/2, h=y==0 ? height/2 : height-height/2;
+            int alpha=(int)MathF.Round(63*quarters[y*2+x].Opacity(w,h));
+            packed|=alpha<<(6*i);
+        }
+        return packed;
+    }
+
     private sealed class Job(int sub, int texture, int x, int y, int width, int height)
     {
         public readonly int Sub = sub, Texture = texture, X = x, Y = y, Width = width, Height = height;

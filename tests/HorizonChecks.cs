@@ -2355,6 +2355,19 @@ internal static class HorizonChecks
         Require(east.TilePriority(visibleTile)<east.TilePriority(outsideTile) &&
             west.TilePriority(visibleTile)>west.TilePriority(outsideTile),
             "view-facing tile work did not reprioritize with the screen footprint when turning");
+        // The last cached column to refine on the flight route was (388,418).
+        // Widen the lens at the same position and pitch; the side tile enters
+        // the viewport while this nearer tile behind the camera remains out.
+        HorizonView Flight(int focal) => new(12816,13136,2048,128,0,1,25600,25600,false,
+            pitch:-12*Math.PI/32,heightAboveGround:224,projectionScale:focal,viewportWidth:1920,viewportHeight:1080);
+        var narrowFlight=Flight(2436);
+        var wideFlight=Flight(495);
+        var wing=new HorizonTile(388*32,418*32,64);
+        var behind=new HorizonTile(400*32,400*32,64);
+        Require(!narrowFlight.SamePriorityOrder(wideFlight) &&
+            narrowFlight.TilePriority(wing)>narrowFlight.TilePriority(behind) &&
+            wideFlight.TilePriority(wing)<wideFlight.TilePriority(behind),
+            "widening the flight viewport left newly visible cached terrain behind offscreen jobs");
         Require(downEast.RequestPriority(forward)<downEast.RequestPriority(centerCol) &&
             overhead.RequestPriority(centerCol)<overhead.RequestPriority(forward) &&
             Math.Abs(overhead.RequestPriority(forward)-overhead.RequestPriority(back))<0.001,"high-altitude gaze and nadir");

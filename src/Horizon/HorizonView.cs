@@ -55,6 +55,8 @@ internal sealed class HorizonView
     public int PatchSlots=>SurveyAssistance ? 1 : RequestRadius>=8192 ? 4 : 2;
     private readonly double forwardX, forwardZ;
     private readonly double focusDistance, horizontalWeight;
+    private readonly double pitchCos,pitchSin,halfFovX,halfFovY;
+    private readonly int groundDepth;
     private readonly bool elevated;
 
     // The view center is snapped to a chunk. Keep a margin for the real camera
@@ -82,22 +84,31 @@ internal sealed class HorizonView
     {
         int centerX=tile.X+tile.Size/2,centerZ=tile.Z+tile.Size/2;
         double x=centerX-CenterX,z=centerZ-CenterZ;
-        double distance=Math.Sqrt(x*x+z*z+(double)Altitude*Altitude);
         double forward=x*forwardX+z*forwardZ;
         double lateral=Math.Abs(-x*forwardZ+z*forwardX);
-        double halfTile=tile.Size*0.5;
-        double depth=Math.Max(1,forward);
-        double halfWidth=ProjectionScale>0 ? 1.8 : 1.6;
-        double projectedRadius=halfTile/depth;
-        bool inViewport=forward+halfTile>0 && lateral/depth<=halfWidth+projectedRadius;
-        if (!inViewport || elevated) return Priority(centerX,centerZ);
-        double projectedWidth=ProjectionScale>0 ? ProjectionScale*tile.Size/Math.Max(tile.Size,distance) : tile.Size/Math.Max(1,distance)*128;
+        double priority=Priority(centerX,centerZ);
+        double depth=forward;
+        if (halfFovX>0)
+        {
+            // Project the tile at the observed ground height. Include its diagonal
+            // and the snapped camera/height margins. This orders work only.
+            depth=forward*pitchCos-groundDepth*pitchSin;
+            double vertical=-groundDepth*pitchCos-forward*pitchSin;
+            double extent=0.707107*tile.Size+CameraMargin;
+            double far=depth+extent*pitchCos+32*Math.Abs(pitchSin);
+            if (far<=0 || lateral>far*halfFovX+extent ||
+                Math.Abs(vertical)>far*halfFovY+extent*Math.Abs(pitchSin)+32*pitchCos) return priority;
+        }
+        else if (elevated || forward+tile.Size*0.5<=0 ||
+            lateral>(ProjectionScale>0 ? 1.8 : 1.6)*Math.Max(1,forward)+tile.Size*0.5) return priority;
+        double projectedWidth=(ProjectionScale>0 ? ProjectionScale : 128d)*tile.Size/Math.Max(tile.Size,depth);
         double visibleBonus=96+Math.Min(160,projectedWidth*0.2);
-        return Priority(centerX,centerZ)-visibleBonus;
+        return priority-visibleBonus;
     }
     internal bool SamePriorityOrder(HorizonView other) => CenterX==other.CenterX && CenterZ==other.CenterZ &&
         Heading==other.Heading && Pitch==other.Pitch && horizontalWeight==other.horizontalWeight &&
-        elevated==other.elevated && focusDistance==other.focusDistance;
+        elevated==other.elevated && focusDistance==other.focusDistance && groundDepth==other.groundDepth &&
+        ProjectionScale==other.ProjectionScale && halfFovX==other.halfFovX && halfFovY==other.halfFovY;
     public double RequestPriority(ColumnPos pos)
     {
         int x=pos.X*32+16,z=pos.Z*32+16;
@@ -247,7 +258,7 @@ internal sealed class HorizonView
         int mapX, int mapZ, bool assistance, int serverLimit = 32768, float fineModelDistance = 0, int altitude=0,
         bool overview=false, double pitch=0, int heightAboveGround=0, int preloadBlocks=0,HorizonView? previous=null,
         float farModelDistance=float.PositiveInfinity,int projectionScale=0,bool surveyAssistance=false,int cameraHeight=int.MinValue,
-        bool fullWorldLoad=false)
+        bool fullWorldLoad=false,int viewportWidth=0,int viewportHeight=0)
     {
         CenterX=x; CenterZ=z; Native=native;
         MapX=mapX=mapX/32*32; MapZ=mapZ=mapZ/32*32; Altitude=altitude; Overview=overview; halfWidth=radius;
@@ -266,7 +277,14 @@ internal sealed class HorizonView
         SurveyRendering=!overview || fullWorldLoad;
         this.forwardX=forwardX;
         this.forwardZ=forwardZ;
-        double horizontal=Math.Max(0,Math.Cos(pitch));
+        double horizontal=pitchCos=Math.Max(0,Math.Cos(pitch));
+        pitchSin=Math.Sin(pitch);
+        groundDepth=heightAboveGround;
+        if (projectionScale>0 && viewportWidth>0 && viewportHeight>0)
+        {
+            halfFovX=viewportWidth/(2d*projectionScale);
+            halfFovY=viewportHeight/(2d*projectionScale);
+        }
         horizontalWeight=0.85*horizontal;
         elevated=heightAboveGround>=96 && pitch < -Math.PI/36;
         if (elevated)

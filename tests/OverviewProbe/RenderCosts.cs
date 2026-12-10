@@ -41,6 +41,10 @@ internal sealed class RenderCosts : IDisposable
     {
         this.api=api; this.directory=directory; this.phase=phase; this.elapsed=elapsed;
         Hook(EnumRenderStage.Before,-.2,()=>{ frame++; Poll(); });
+        Hook(EnumRenderStage.ShadowFar,.379,()=>Begin("shadow-far"));
+        Hook(EnumRenderStage.ShadowFar,.381,()=>End("shadow-far"));
+        Hook(EnumRenderStage.ShadowNear,.379,()=>Begin("shadow-near"));
+        Hook(EnumRenderStage.ShadowNear,.381,()=>End("shadow-near"));
         Hook(EnumRenderStage.Opaque,.379,()=>Begin("opaque"));
         Hook(EnumRenderStage.Opaque,.381,()=>End("opaque"));
         Hook(EnumRenderStage.OIT,.379,()=>Begin("transparent"));

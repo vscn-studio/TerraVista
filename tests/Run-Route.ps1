@@ -16,6 +16,7 @@ param(
     [ValidateRange(1,1440)][int]$TimeoutMinutes=15,
     [ValidateSet(16384,32768)][int]$Radius=32768,
     [ValidateRange(1,3)][int]$Shadows=1,
+    [ValidateRange(0,2)][int]$CloudMode=0,
     [ValidateRange(32,1024)][int]$NativeDistance=128,
     [ValidateRange(0,3)][int]$SsaoQuality=0,
     [switch]$RequireStable60,
@@ -30,6 +31,7 @@ if ($RetreatFlight) { $StreamingFlight=$true }
 if ($null -ne $FlightHeading -and $Route -ne 'Flight') { throw '-FlightHeading applies only to Flight.' }
 if ($null -ne $Seed -and $Route -ne 'Walk') { throw '-Seed applies only to a fresh Walk world.' }
 if ($LightingAudit -and $Route -eq 'Overview') { throw '-LightingAudit applies to Flight or Walk.' }
+if ($CloudMode -and $Route -eq 'Overview') { throw '-CloudMode applies to Flight or Walk.' }
 if($StreamingFlight -and ($Route -ne 'Flight' -or !$FlightStart)) { throw 'StreamingFlight requires Flight and an explicit dry FlightStart.' }
 if (($Route -eq 'Walk' -and ($Save -or $CacheRoot)) -or ($Route -ne 'Walk' -and !$Save)) {
     throw 'Walk creates a new survival world. Flight and Overview require -Save.'
@@ -51,7 +53,7 @@ if(!$ModPackage) {
 Copy-Item -LiteralPath $ModPackage -Destination "$directory/Mods/terravista_1.0.0-rc.1.zip"
 $settings=@{
     intSettings=@{viewDistance=$NativeDistance;vsyncMode=0;maxFPS=250;ssaoQuality=$SsaoQuality;shadowMapQuality=$Shadows
-        cloudRenderMode=0;fieldOfView=70;gameWindowMode=0;screenWidth=1920;screenHeight=1080}
+        cloudRenderMode=$CloudMode;fieldOfView=70;gameWindowMode=0;screenWidth=1920;screenHeight=1080}
     boolSettings=@{allowSSBOs=$true;wavyWater=$true;wavingStuff=$true;smoothShadows=$true;skipNvidiaProfileCheck=$true}
     floatSettings=@{ssaa=1.0}
 }

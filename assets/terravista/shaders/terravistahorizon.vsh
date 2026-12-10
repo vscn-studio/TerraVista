@@ -13,6 +13,9 @@ uniform vec2 frameSize;
 uniform vec4 worldBounds;
 uniform int pooled;
 uniform int depthPass;
+#ifndef TV_MODEL
+#define TV_MODEL(test) (test)
+#endif
 uniform int shadowRender;
 uniform ivec2 cameraBlock;
 uniform vec3 cameraOffset;
@@ -59,7 +62,7 @@ void main() {
     vec4 color=vertexColor;
     int flags=vertexFlagsIn;
     if (pooled != 0) {
-        bool nativeModel=firstRecord<0;
+        bool nativeModel=TV_MODEL(firstRecord<0);
         bool sharedModel=nativeModel && ((~firstRecord)&0x40000000)!=0;
         int address=nativeModel ? ((~firstRecord)&0x3fffffff)+(sharedModel ? (gl_VertexID>>2)*2 : gl_VertexID) : firstRecord+(gl_VertexID>>2);
         uvec4 a=texelFetch(geometryPage,address);
@@ -101,7 +104,7 @@ void main() {
     lodStep = pooled!=0 ? tileInfo.z/32 : tileStep;
     modelFlags = flags;
     modelUv = material;
-    bool model=(flags&(1<<28))!=0;
+    bool model=TV_MODEL((flags&(1<<28))!=0);
     if (model) {
         faceMaterial=0;
         if ((flags&(1<<24))!=0) {
@@ -117,7 +120,7 @@ void main() {
     if (!model) faceMaterial=int(material.x);
     const vec3 normals[6] = vec3[6](vec3(0,1,0), vec3(-1,0,0), vec3(1,0,0),
         vec3(0,0,-1), vec3(0,0,1), vec3(0,-1,0));
-    if ((flags & (1<<28)) != 0) {
+    if (model) {
         ivec3 components=ivec3(flags,flags>>4,flags>>8);
         faceNormal=normalize(vec3(((components>>1)&7)*(1-2*(components&1))));
         vec2 center=vec2((flags>>26)&3,(flags>>29)&3)*32.0+16.0;
@@ -175,7 +178,7 @@ void main() {
         float zNdc=(f+n)/(f-n)-2.0*f*n/((f-n)*min(z,join));
         if (z>join) zNdc=1.0-(1.0-zNdc)*join/z;
         gl_Position.z=min(zNdc,0.99999976)*gl_Position.w;
-        if ((flags & (1<<28))!=0 && gl_Position.z>-1.0)
+        if (model && gl_Position.z>-1.0)
             gl_Position.w+=float((flags>>15)&7)*0.00025/((gl_Position.z+3.0)*0.05);
     }
     if (depthPass==1) {

@@ -105,8 +105,13 @@ public sealed class MotionProbe : ModSystem
         Register(EnumRenderStage.Before,-0.1,"movement",Update);
         Register(EnumRenderStage.Opaque,0.39,"terrain",Observe);
         if(Environment.GetEnvironmentVariable("TERRAVISTA_LIGHTING_AUDIT")=="1")
+        {
             api.Event.RegisterRenderer(new DummyRenderer { RenderOrder=-.11,RenderRange=100000,
                 action=_=>lightingChecks?.Hold(api) },EnumRenderStage.Before,"terravista-lighting-camera");
+            foreach (bool after in new[]{false,true})
+                api.Event.RegisterRenderer(new DummyRenderer { RenderOrder=after ? .381 : .379, RenderRange=100000,
+                    action=_=>lightingChecks?.CaptureFarShadowMap(api,after) },EnumRenderStage.ShadowFar,"terravista-lighting-casters-"+after);
+        }
         api.Event.RegisterRenderer(new DummyRenderer { RenderOrder=2.02,RenderRange=100000,action=_=>
         {
             bool captureTransitions=Environment.GetEnvironmentVariable("TERRAVISTA_CAPTURE_TRANSITIONS")=="1";
@@ -205,10 +210,9 @@ public sealed class MotionProbe : ModSystem
                 .CreateDelegate<System.Func<int,int,(int,int)>>(renderer);
             game.ShouldRender2DOverlays=false;
             api.Settings.Int["fieldOfView"]=70;
-            api.Settings.Int["cloudRenderMode"]=0;
             api.SendChatMessage("/time set 12");
             api.SendChatMessage("/time speed 0");
-            api.SendChatMessage("/weather set clearsky");
+            api.SendChatMessage(oldCloudRenderMode==0 ? "/weather set clearsky" : "/weather set overcast");
             api.SendChatMessage("/weather setprecip -1");
             ready=true; readyAt=now;
             path=new(api.World.BlockAccessor);

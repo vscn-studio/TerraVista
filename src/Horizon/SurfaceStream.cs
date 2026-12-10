@@ -6,7 +6,8 @@ using Vintagestory.API.Common;
 namespace TerraVista;
 
 internal readonly record struct ViewRequest(int X, int Z, int Radius, int Native, int Heading, bool Assist, int ServerLimit,
-    float FineModelDistance,int Altitude,bool Overview,int Pitch,int HeightAboveGround,int Preload,float FarModelDistance,int ProjectionScale,bool SurveyAssistance,int CameraHeight,bool FullWorldLoad);
+    float FineModelDistance,int Altitude,bool Overview,int Pitch,int HeightAboveGround,int Preload,float FarModelDistance,int ProjectionScale,bool SurveyAssistance,int CameraHeight,bool FullWorldLoad,
+    int ViewportWidth=0,int ViewportHeight=0);
 
 internal readonly record struct SurveyMeshQuality(double Scale,int MinY,int MaxY,bool Exact,bool ModelDetail,bool MixedModelDetail=false);
 
@@ -328,11 +329,10 @@ internal sealed class SurfaceStream : IDisposable
                 double angle = v.Heading * Math.PI / 16;
                 var plan = new HorizonView(v.X, v.Z, v.Radius, v.Native, Math.Sin(angle), Math.Cos(angle),
                     mapX, mapZ, v.Assist, v.ServerLimit,v.FineModelDistance,v.Altitude,v.Overview,
-                    v.Pitch*Math.PI/32,v.HeightAboveGround,v.Preload,view,v.FarModelDistance,v.ProjectionScale,v.SurveyAssistance,v.CameraHeight,v.FullWorldLoad);
+                    v.Pitch*Math.PI/32,v.HeightAboveGround,v.Preload,view,v.FarModelDistance,v.ProjectionScale,v.SurveyAssistance,v.CameraHeight,v.FullWorldLoad,
+                    v.ViewportWidth,v.ViewportHeight);
                 var previous=view;
                 bool sameLayout=previous?.Selected==plan.Selected;
-                bool directionChanged=previous!=null && (previous.Heading!=plan.Heading || previous.Pitch!=plan.Pitch ||
-                    previous.CenterX!=plan.CenterX || previous.CenterZ!=plan.CenterZ);
                 bool priorityChanged=previous!=null && !previous.SamePriorityOrder(plan);
                 built.RemoveWhere(t=>!plan.Selected.Contains(t) || !plan.Refines(t));
                 dirty.RemoveWhere(t=>!plan.Selected.Contains(t) || !plan.Refines(t));
@@ -354,7 +354,7 @@ internal sealed class SurfaceStream : IDisposable
                 foreach (var queue in new[]{requests,groundRequests,gapRequests,aheadRequests})
                     while (queue.TryDequeue(out var obsolete)) { scheduled.Remove(obsolete.Pos); gaps.Retry(obsolete.Pos); }
                 Volatile.Write(ref view, plan);
-                if (directionChanged)
+                if (priorityChanged)
                 {
                     surveyQueue.Clear();
                     surveyUpdates.Clear();

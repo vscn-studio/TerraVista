@@ -11,7 +11,7 @@ public sealed class TerraVistaSystem : ModSystem
 {
     private HorizonClient? horizon;
     private TerraVistaSettingsDialog? settingsDialog;
-    private static HorizonDiagnosticsDialog? diagnosticsDialog;
+    private HorizonDiagnosticsDialog? diagnosticsDialog;
     private Harmony? harmony;
     internal static float RainIntensity { get; private set; }
     private static void RainChanged(float value)=>RainIntensity=value;
@@ -32,8 +32,11 @@ public sealed class TerraVistaSystem : ModSystem
         api.Input.RegisterHotKey(TerraVistaSettingsDialog.Hotkey,Lang.Get("terravista:settings-title"),
             GlKeys.V,HotkeyType.GUIOrOtherControls);
         const string diagnosticsHotkey = "terravista-diagnostics";
-        api.Input.RegisterHotKey(diagnosticsHotkey, Lang.Get("terravista:diagnostics-title"),
-            GlKeys.V, HotkeyType.HelpAndOverlays, ctrlPressed: true);
+        // The native coordinates HUD has the same default chord. Let the game
+        // route it to diagnostics in gameplay; focused text inputs handle paste first.
+        if (api.Input.GetHotKeyByCode(diagnosticsHotkey) == null)
+            api.Input.RegisterHotKeyFirst(diagnosticsHotkey, Lang.Get("terravista:diagnostics-title"),
+                GlKeys.V, HotkeyType.CharacterControls, ctrlPressed: true);
         settingsDialog=new(api,horizon);
         api.Gui.RegisterDialog(settingsDialog);
         diagnosticsDialog=new(api,horizon);
@@ -45,6 +48,7 @@ public sealed class TerraVistaSystem : ModSystem
         });
         harmony = new Harmony("terravista.native-fade");
         HorizonClouds.Install(harmony);
+        HorizonShadows.Install(harmony);
         harmony.Patch(AccessTools.PropertySetter(typeof(ShaderProgramChunkliquid),nameof(ShaderProgramChunkliquid.DropletIntensity)),
             postfix:new HarmonyMethod(typeof(TerraVistaSystem),nameof(RainChanged)));
         harmony.Patch(AccessTools.Method(typeof(ChunkRenderer),nameof(ChunkRenderer.AddTesselatedChunk)),
@@ -96,6 +100,7 @@ public sealed class TerraVistaSystem : ModSystem
         settingsDialog?.TryClose();
         settingsDialog?.Dispose();
         diagnosticsDialog?.TryClose();
+        diagnosticsDialog?.Dispose();
         diagnosticsDialog=null;
         horizon?.Dispose();
         RainIntensity=0;

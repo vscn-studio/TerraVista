@@ -45,6 +45,7 @@ internal sealed class HorizonClient : IDisposable
     private VoxelModels? models;
     internal SurfaceStream? Stream => stream;
     private HorizonRenderer? renderer;
+    private bool diagnosticsVisible;
     private readonly CaptureRequests captures = new();
     private readonly Dictionary<ColumnPos, long> awaiting = [];
     private readonly Dictionary<ColumnPos,(long Sent,long Ticket)> awaitingPatches=[];
@@ -123,6 +124,7 @@ internal sealed class HorizonClient : IDisposable
         if(captureAccess==null) api.Logger.Warning("TerraVista client capture paused: the native chunk lookup lock is unavailable.");
         stream = new(path, b.MapSizeX, b.MapSizeZ, api.Logger,models,WorldSurvey.VisibleBlocks(api.World.Blocks));
         renderer = new(api, stream, config.HorizonDistanceBlocks,models,config.TextureOptimization,config.DistantCloudsWeather);
+        renderer.MeasureGpu = diagnosticsVisible;
         api.Logger.Notification("TerraVista horizon ready (radius {0} blocks).", config.HorizonDistanceBlocks);
     }
 
@@ -370,7 +372,7 @@ internal sealed class HorizonClient : IDisposable
             renderRadius, native, heading, assist, serverLimit,MathF.Sqrt(game.frustumCuller.lod0BiasSq),
             Math.Max(0,((int)cam.Y-b.MapSizeY)&-128),overview,pitch,Math.Max(0,((int)cam.Y-ground)&-32),
             config.PreloadDistanceBlocks,(float)Math.Sqrt(game.frustumCuller.lod2BiasSq),renderer.ProjectionScale,
-            surveyAssist,((int)cam.Y & -32)+16,config.FullWorldLoad);
+            surveyAssist,((int)cam.Y & -32)+16,config.FullWorldLoad,api.Render.FrameWidth,api.Render.FrameHeight);
         if (view != previous)
         {
             if (surveyAssist && (previous is not {} oldView || Math.Abs((long)oldView.X-cx)>native+128 ||
@@ -538,6 +540,13 @@ internal sealed class HorizonClient : IDisposable
         $"captured={observed}, server columns={saved}, cache reads={stream?.Restored ?? 0}, " +
         $"writes={stream?.Writes ?? 0}, assistance={(config.UseServerAssistance && channel?.Connected == true ? "on" : "off")}, preload={config.PreloadDistanceBlocks} blocks"+
         (stream?.View is {SurveyAssistance:true} ? $", saved-world survey={surveyed.Count+surveyPartial.Count} pages visited, background columns={extended}" : "");
+
+    internal void SetDiagnosticsVisible(bool visible)
+    {
+        diagnosticsVisible = visible;
+        debugSampleTime = 0;
+        if (renderer != null) renderer.MeasureGpu = visible;
+    }
 
     internal string DebugStatistics()
     {

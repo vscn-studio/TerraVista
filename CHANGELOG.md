@@ -1,5 +1,31 @@
 # TerraVista changes / 更新日志
 
+## 1.0.0-rc.1 · 2026-12-10 · 远景轮廓与原版天气 / Horizon silhouettes and native weather
+
+### 中文
+
+- 树叶和植物按屏幕占用从原始透明纹理过渡到分区覆盖率，再降到每种材质的平均颜色和覆盖率。草皮顶面与侧面各自保留颜色及覆盖率。模型沿用采集到的几何轮廓。移除远景半径最外圈的随机像素剔除，纹理缓存等整组 mip 可用后再发布。
+- 修复远景投影重复应用光源视图矩阵。原版远级联现在按阴影质量、贴图分辨率和地形范围扩展。细地形就绪后，重叠的粗地形让出投影。原版视距 128 格的固定机位中，低档和高档分别在 327 和 613 格处测到远景投影；实际可见距离随场景变化。
+- **V → 地形** 的云层/天气选项默认开启。简单云和体积云现在扩展原版天气网格，新增范围沿坐标轴最多延伸至半径 1,600 格。缺少区域天气数据时沿用附近已知天气，雨雪粒子使用原版局部范围。
+- **Ctrl+V** 优先打开左下角性能 HUD。打开时保持鼠标锁定和移动控制，单按 **V** 仍打开设置。GPU 计时仅在 HUD 打开时每八帧采样；显存统计按实际几何记录字节数计算。
+- 按模型、地形矩形和阴影投射分别编译绘制阶段。视口或 FOV 改变时，后台按新视角重排缓存细化任务，保留首轮地形覆盖和每帧上传预算。
+
+**验证。** 使用 Vintage Story 1.23.0-pre.3 隔离客户端。43 张原版树叶贴图每张测试 4,096 个位置，每像素覆盖整张贴图时，透明判定的相邻翻转由 1,184 次降至 0 次。原版视距 32 的俯视测试中，扩展开关按关、开、关切换，原云图边界外的扫描线像素在简单云模式为 0、167、0，在体积云模式为 0、103、0。Ctrl+V 的鼠标锁定、W 移动和 HUD 视口边界验证通过。
+
+**性能。** RTX 4070 Laptop、1080p、原版视距 128、远景半径 16,384 格，同一缓存存档的两次最终晴空飞行中，普通飞行平均 157.7 和 219.5 FPS，宽 FOV 平均 70.1 和 101.7 FPS。修改前同路线分别为 226.1 和 64.4 FPS。最终包三次飞行的新增缓存目标全部就绪，最长分别为 1.30 和 3.54 秒（晴空）以及 2.72 秒（体积云）。后两次超过 2 秒目标。一次缩放飞行出现与 .NET 全代压缩回收同时发生的 1,541 ms 长帧。45 秒新世界步行平均 215.8 FPS，P99 为 8.27 ms，最慢 61.21 ms；12 次自动跳跃，全程未落水，140 个合格近处表面均有深度。逐帧稳定 60 FPS 仍未达成。
+
+### English
+
+- Foliage transitions from authored cutouts to regional coverage and then to each material’s mean color and coverage as it shrinks on screen. Grass tops and sides retain separate colors and coverage. Captured model outlines stay intact. Removed the stippled outer radius and fixed publication of partially built texture mip chains.
+- Fixed a duplicated light-view transform. The native far shadow cascade now scales with shadow quality, map resolution and terrain reach. Coarse tiles yield to the finer surface when casting shadows. With native distance 128, the fixed-camera test detected LOD shadows at 327 blocks on low quality and 613 on high. Reach depends on the scene.
+- The default-on **V → Terrain** cloud/weather option now extends the native weather grid for simple and volumetric clouds, up to a 1,600-block radius along each axis. Missing weather regions use a nearby known weather pattern. Rain and snow particles keep their native local range.
+- **Ctrl+V** opens a lower-left performance HUD while mouse look and movement remain active. **V** opens settings. GPU timings are sampled every eighth frame while the HUD is visible. Geometry memory figures count allocated geometry records in bytes.
+- Specialized the model, terrain and shadow drawing paths. Changes in FOV or viewport reorder queued refinement work while preserving initial coverage priority and the frame upload budget.
+
+**Validation.** Tested in an isolated Vintage Story 1.23.0-pre.3 client. Across 43 native leaf textures with 4,096 positions each, neighbouring opacity decisions changed 1,184 times before filtering and zero times when one screen pixel covered a whole texture after filtering. At native distance 32, cycling the cloud extension off, on and off produced 0, 167 and 0 scanline pixels beyond the original grid for simple clouds, and 0, 103 and 0 for volumetric clouds. HUD bounds, mouse capture and forward movement passed in-game checks.
+
+**Performance.** On an RTX 4070 Laptop at 1080p, native distance 128 and LOD radius 16,384, two clear-sky flights with the final build averaged 157.7 and 219.5 FPS in normal flight, and 70.1 and 101.7 FPS at wide FOV. The baseline on the same cached save averaged 226.1 and 64.4 FPS respectively. All newly visible cache targets became ready within 1.30 and 3.54 seconds in clear skies and 2.72 seconds with volumetric clouds. Two runs exceeded the 2-second target. A 1,541 ms zoomed-flight frame coincided with a blocking compacting generation-2 GC. A 45-second fresh-world walk averaged 215.8 FPS with an 8.27 ms P99 and a 61.21 ms worst frame. All 12 automatic jumps took off, the player stayed dry and all 140 eligible nearby surface samples had depth. Sustained 60 FPS on every frame remains an open target.
+
 ## 1.0.0-rc.1 · 2026-12-10 · 1.23 UI compatibility, cloud reach and GPU timings
 
 ### 中文
