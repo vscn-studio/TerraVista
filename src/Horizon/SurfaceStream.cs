@@ -58,7 +58,7 @@ internal sealed class SurfaceStream : IDisposable
     public void Reduce(HorizonTile tile) { reduce.Enqueue(tile); wake.Set(); }
     public void Retry(HorizonTile tile) { retry.Enqueue(tile); wake.Set(); }
     public void Evicted(HorizonTile tile) { evicted.Enqueue(tile); wake.Set(); }
-    private readonly record struct ColumnRequest(ColumnPos Pos,double Priority);
+    internal readonly record struct ColumnRequest(ColumnPos Pos,double Priority,bool Detailed=false,bool Gap=false);
     private readonly ConcurrentQueue<ColumnRequest> requests = new();
     private readonly ConcurrentQueue<ColumnPos> patchRequests=new();
     private readonly ConcurrentQueue<SurfacePatchReply> archives=new();
@@ -107,22 +107,57 @@ internal sealed class SurfaceStream : IDisposable
     private readonly ConcurrentQueue<ColumnRequest> gapRequests=new();
     private readonly ConcurrentQueue<ColumnRequest> aheadRequests=new();
     private int foregroundRequests;
+    private readonly object requestGate=new();
+    internal readonly record struct RequestQueuePlan(ColumnRequest[] Detailed,ColumnRequest[] Ground,
+        ColumnRequest[] Gaps,ColumnRequest[] Ahead,ColumnPos[] Discarded);
+    internal static ColumnRequest? ReprioritizeRequest(HorizonView plan,ColumnRequest request,bool gap)
+    {
+        if (!plan.CanRequest(request.Pos) || plan.Requests.Length==0 && plan.Patches.Length==0) return null;
+        bool detailed=!gap && plan.NeedsVolume(request.Pos);
+        double priority=detailed ? plan.TilePriority(new(request.Pos.X*32,request.Pos.Z*32,32)) : plan.RequestPriority(request.Pos);
+        return new(request.Pos,priority,detailed,gap);
+    }
+    internal static RequestQueuePlan PlanRequestsForView(HorizonView plan,IEnumerable<ColumnRequest> queued,
+        System.Func<ColumnPos,bool> isGap,System.Func<ColumnPos,bool> isScheduled)
+    {
+        var detailed=new List<ColumnRequest>();
+        var ground=new List<ColumnRequest>();
+        var gaps=new List<ColumnRequest>();
+        var ahead=new List<ColumnRequest>();
+        var discarded=new List<ColumnPos>();
+        foreach(var request in queued)
+        {
+            if(!isScheduled(request.Pos)) continue;
+            var updated=ReprioritizeRequest(plan,request,isGap(request.Pos));
+            if(updated is not {} retained) { discarded.Add(request.Pos); continue; }
+            if(plan.IsAhead(retained.Pos)) ahead.Add(retained);
+            else if(retained.Gap) gaps.Add(retained);
+            else if(retained.Detailed) detailed.Add(retained);
+            else ground.Add(retained);
+        }
+        static ColumnRequest[] Order(List<ColumnRequest> requests)=>requests
+            .OrderBy(item=>item.Priority).ThenBy(item=>item.Pos.Z).ThenBy(item=>item.Pos.X).ToArray();
+        return new(Order(detailed),Order(ground),Order(gaps),Order(ahead),discarded.ToArray());
+    }
     public bool TryRequest(out ColumnPos pos)
     {
-        if (foregroundRequests>=7 && aheadRequests.TryDequeue(out var ahead))
+        lock(requestGate)
         {
-            foregroundRequests=0; pos=ahead.Pos; return true;
+            if (foregroundRequests>=7 && aheadRequests.TryDequeue(out var ahead))
+            {
+                foregroundRequests=0; pos=ahead.Pos; return true;
+            }
+            ConcurrentQueue<ColumnRequest>? next=null;
+            double best=double.PositiveInfinity;
+            void Consider(ConcurrentQueue<ColumnRequest> queue)
+            {
+                if (queue.TryPeek(out var head) && head.Priority<best) { best=head.Priority; next=queue; }
+            }
+            Consider(gapRequests); Consider(groundRequests); Consider(requests);
+            if (next!=null && next.TryDequeue(out var chosen)) { foregroundRequests=Math.Min(7,foregroundRequests+1); pos=chosen.Pos; return true; }
+            if (aheadRequests.TryDequeue(out ahead)) { foregroundRequests=0; pos=ahead.Pos; return true; }
+            pos=default; return false;
         }
-        ConcurrentQueue<ColumnRequest>? next=null;
-        double best=double.PositiveInfinity;
-        void Consider(ConcurrentQueue<ColumnRequest> queue)
-        {
-            if (queue.TryPeek(out var head) && head.Priority<best) { best=head.Priority; next=queue; }
-        }
-        Consider(gapRequests); Consider(groundRequests); Consider(requests);
-        if (next!=null && next.TryDequeue(out var chosen)) { foregroundRequests=Math.Min(7,foregroundRequests+1); pos=chosen.Pos; return true; }
-        if (aheadRequests.TryDequeue(out ahead)) { foregroundRequests=0; pos=ahead.Pos; return true; }
-        pos=default; return false;
     }
 
     public SurfaceStream(string path, int mapX, int mapZ, ILogger log, VoxelModels models,bool[] surveyMaterials)
@@ -215,13 +250,36 @@ internal sealed class SurfaceStream : IDisposable
         var queued = new HashSet<HorizonTile>();
         bool updateTurn = true;
         var scheduled = new Dictionary<ColumnPos, long>();
+        var gaps = new IncompleteColumns();
+        void ReprioritizeRequests(HorizonView next)
+        {
+            lock(requestGate)
+            {
+                var queuedColumns=new List<ColumnRequest>(requests.Count+groundRequests.Count+gapRequests.Count+aheadRequests.Count);
+                void Drain(ConcurrentQueue<ColumnRequest> queue)
+                {
+                    while(queue.TryDequeue(out var request)) queuedColumns.Add(request);
+                }
+                Drain(requests); Drain(groundRequests); Drain(gapRequests); Drain(aheadRequests);
+
+                var plan=PlanRequestsForView(next,queuedColumns,gaps.Contains,scheduled.ContainsKey);
+                foreach(var discarded in plan.Discarded)
+                {
+                    scheduled.Remove(discarded);
+                    gaps.Retry(discarded);
+                }
+                foreach(var request in plan.Detailed) requests.Enqueue(request);
+                foreach(var request in plan.Ground) groundRequests.Enqueue(request);
+                foreach(var request in plan.Gaps) gapRequests.Enqueue(request);
+                foreach(var request in plan.Ahead) aheadRequests.Enqueue(request);
+            }
+        }
         var patchSent=new Dictionary<ColumnPos,long>();
         var patchRead=new HashSet<ColumnPos>();
         var refresh=new Queue<ColumnPos>();
         var refreshKeys=new HashSet<ColumnPos>();
         bool refreshTurn=false;
         var unavailable=new Dictionary<ColumnPos,ulong>();
-        var gaps = new IncompleteColumns();
         void QueueUpdate(HorizonTile tile)
         {
             if (view!=null && queued.Add(tile))
@@ -307,7 +365,7 @@ internal sealed class SurfaceStream : IDisposable
             // column in the same part of the view.
             double priority=detailed ? view.TilePriority(new(p.X*32,p.Z*32,32)) : view.RequestPriority(p);
             scheduled[p]=now;
-            (view.IsAhead(p)?aheadRequests:gap?gapRequests:detailed?requests:groundRequests).Enqueue(new(p,priority));
+            (view.IsAhead(p)?aheadRequests:gap?gapRequests:detailed?requests:groundRequests).Enqueue(new(p,priority,detailed,gap));
             return true;
         }
         long nextPass=0,lastExpiry=0,nextRefinement=0;
@@ -351,8 +409,7 @@ internal sealed class SurfaceStream : IDisposable
                             view.BorderDetail(tile,side,tile.Size/2)!=plan.BorderDetail(tile,side,tile.Size/2))
                         { dirty.Add(tile); break; }
                 }
-                foreach (var queue in new[]{requests,groundRequests,gapRequests,aheadRequests})
-                    while (queue.TryDequeue(out var obsolete)) { scheduled.Remove(obsolete.Pos); gaps.Retry(obsolete.Pos); }
+                ReprioritizeRequests(plan);
                 Volatile.Write(ref view, plan);
                 if (priorityChanged)
                 {

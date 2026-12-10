@@ -422,7 +422,8 @@ internal sealed class HorizonRenderer : IRenderer
                         g=g with { Packed=packed,SourceMesh=null };
                     }
                     int bytes=packed!=null ? packed.Records*GeometryTexel.Bytes : g.Mesh.VerticesCount*40;
-                    if (transfer==null && !g.Lightweight && bytes>32768 && ReservedBytes>geometryBudget-(80L<<20) && bytes>(old?.Bytes??0))
+                    if (transfer==null && HorizonGeometryBudget.ShouldDeferGrowingMesh(
+                        geometryBudget,ReservedBytes,bytes,old?.Bytes??0,g.Lightweight))
                     {
                         stream.Reduce(t);
                         continue;

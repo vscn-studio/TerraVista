@@ -272,6 +272,14 @@ internal static class HorizonChecks
             HorizonGeometryBudget.ForAvailableVideoMemory(8L<<30)==512L<<20 &&
             HorizonGeometryBudget.ForAvailableVideoMemory(2L<<20)==1L<<20,
             "GPU geometry budget must scale with free VRAM and remain capped");
+        Require(HorizonGeometryBudget.TransitionHeadroom(1L<<20)==128L<<10 &&
+            HorizonGeometryBudget.TransitionHeadroom(64L<<20)==8L<<20 &&
+            HorizonGeometryBudget.TransitionHeadroom(512L<<20)==64L<<20 &&
+            !HorizonGeometryBudget.ShouldDeferGrowingMesh(1L<<20,128L<<10,64L<<10,0,false) &&
+            !HorizonGeometryBudget.ShouldDeferGrowingMesh(64L<<20,2L<<20,128L<<10,0,false) &&
+            HorizonGeometryBudget.ShouldDeferGrowingMesh(64L<<20,60L<<20,128L<<10,0,false) &&
+            !HorizonGeometryBudget.ShouldDeferGrowingMesh(64L<<20,60L<<20,128L<<10,0,true),
+            "low-memory GPUs must retain transition headroom without blocking new terrain while space remains");
     }
 
     private static void CheckRetreatMeshRetention()

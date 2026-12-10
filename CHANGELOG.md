@@ -1,5 +1,21 @@
 # TerraVista changes / 更新日志
 
+## 1.0.0-rc.1 · 2026-12-10 · 远景流送与低显存预算 / Horizon streaming and low-memory budgets
+
+### 中文
+
+- 修复低显存预算下细化网格被持续降级的问题。网格替换预留空间改为 GPU 几何预算的八分之一，最高 80 MiB，避免 64 MiB 回退预算仍试图保留 80 MiB 而拒绝所有增长中的非轻量网格。
+- 视角改变时保留仍在当前请求范围内的待发地形列，按新视角重新排序，并更新详细、缺口、普通和前方队列。越出请求范围的列才会撤销并等待后续重试，已发出的请求继续完成。
+- **验证。** Vintage Story 1.23.0-pre.3 完整几何回归和专用服务器 ModSystem 发现检查通过。隔离客户端沿缓存边缘向东飞行 120 秒，124 个新采集地形列进入流送，6,275 个深度样本没有缺失候选或重复缺失，加载停顿累计 0.05 秒。GPU 几何预留峰值为 434/512 MiB，预留失败为 0。
+- **性能。** 该飞行的普通前进平均 91.5 FPS，后退 53.7 FPS、P99 71.65 ms，缩放后退 61.0 FPS，广角后退 74.6 FPS，返回平均 83.8 FPS。后退跑图阶段没有稳定达到 60 FPS，尚无同路线修改前后对比，因此不宣称帧率提升。
+
+### English
+
+- Fixed detail meshes being repeatedly reduced under low geometry budgets. Replacement headroom now scales to one eighth of the GPU geometry budget, capped at 80 MiB. This prevents the 64 MiB fallback budget from reserving 80 MiB and rejecting every growing non-lightweight mesh.
+- View changes retain queued terrain columns that remain in request range, reprioritize them for the new view, and reclassify detail, gap, ground and ahead work. Only out-of-range queued work is canceled for retry. Requests already sent remain in flight.
+- **Validation.** The full geometry regression suite and dedicated-server ModSystem discovery pass against Vintage Story 1.23.0-pre.3. A 120-second isolated flight east from the cache edge admitted 124 newly captured terrain columns. Across 6,275 depth samples there were no missing or repeated-missing candidates, and cumulative loading stalls were 0.05 seconds. Peak reserved GPU geometry was 434/512 MiB with zero reservation failures.
+- **Performance.** The flight averaged 91.5 FPS outbound, 53.7 FPS while retreating (71.65 ms P99), 61.0 FPS during zoomed retreat, 74.6 FPS at wide FOV, and 83.8 FPS on return. Retreating did not sustain 60 FPS. No same-route before/after comparison is available, so this does not establish an FPS gain.
+
 ## 1.0.0-rc.1 · 2026-12-10 · 远景轮廓与原版天气 / Horizon silhouettes and native weather
 
 ### 中文

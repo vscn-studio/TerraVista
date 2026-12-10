@@ -71,6 +71,7 @@ internal static class ObservedRetreatChecks
     private static void Check(bool value,string message) { if(!value) throw new Exception(message); }
     public static void Run()
     {
+        CheckRequestQueueReprioritization();
         CheckFidelityHandoff();
         CheckPressureReclamation();
         MeshRetryChecks.Run();
@@ -79,6 +80,50 @@ internal static class ObservedRetreatChecks
         CheckFirstCoverageUnderPressure();
         foreach(bool assistance in new[]{false,true}) CheckObservedRetreat(assistance);
         Console.WriteLine("Live Observed -> worker cache -> distant mesh -> renderer retirement passed with server survey on/off.");
+    }
+
+    private static void CheckRequestQueueReprioritization()
+    {
+        HorizonView View(double forwardX,double forwardZ,int radius=1536)=>new(4096,4096,radius,64,forwardX,forwardZ,
+            8192,8192,true,serverLimit:4096,preloadBlocks:512);
+        var north=View(0,1);
+        var east=View(1,0);
+        var wide=View(0,1,2048);
+        var northColumn=new ColumnPos(128,164);
+        var eastColumn=new ColumnPos(164,128);
+        var gapColumn=new ColumnPos(128,140);
+        var detailedColumn=new ColumnPos(140,128);
+        var aheadColumn=new ColumnPos(128,185);
+        var outside=new ColumnPos(128,220);
+        var completedColumn=new ColumnPos(127,164);
+        var pending=new[]
+        {
+            new SurfaceStream.ColumnRequest(northColumn,0),
+            new SurfaceStream.ColumnRequest(eastColumn,0),
+            new SurfaceStream.ColumnRequest(gapColumn,0),
+            new SurfaceStream.ColumnRequest(detailedColumn,0),
+            new SurfaceStream.ColumnRequest(aheadColumn,0),
+            new SurfaceStream.ColumnRequest(outside,0),
+            new SurfaceStream.ColumnRequest(completedColumn,0)
+        };
+        var first=SurfaceStream.PlanRequestsForView(north,pending,p=>p==gapColumn,p=>p!=completedColumn);
+        Check(first.Ground.Select(item=>item.Pos).SequenceEqual([northColumn,eastColumn]) &&
+            first.Gaps is [{Pos:var gapPos}] && gapPos==gapColumn &&
+            first.Detailed is [{Pos:var detailedPos}] && detailedPos==detailedColumn &&
+            first.Ahead is [{Pos:var aheadPos}] && aheadPos==aheadColumn &&
+            first.Discarded is [var dropped] && dropped==outside,
+            "view update canceled valid work, failed to classify queued work, or retained out-of-scope work");
+        var turned=SurfaceStream.PlanRequestsForView(east,first.Ground.Concat(first.Detailed).Concat(first.Gaps).Concat(first.Ahead),
+            p=>p==gapColumn,_=>true);
+        Check(turned.Ground.Select(item=>item.Pos).SequenceEqual([eastColumn,northColumn]) &&
+            turned.Gaps is [{Pos:var retainedGap}] && retainedGap==gapColumn &&
+            turned.Detailed is [{Pos:var retainedDetail}] && retainedDetail==detailedColumn &&
+            turned.Ahead.Length==0 && turned.Discarded is [var noLongerAhead] && noLongerAhead==aheadColumn,
+            "camera rotation failed to preserve and reprioritize queued work for the new view");
+        var returned=SurfaceStream.PlanRequestsForView(wide,first.Ahead,p=>false,_=>true);
+        Check(returned.Ground is [{Pos:var returnedColumn}] && returnedColumn==aheadColumn && returned.Discarded.Length==0,
+            "an ahead request did not return to the foreground queue after entering view range");
+        Console.WriteLine("Queued terrain requests survive camera rotation, reclassify gaps and follow current view priority.");
     }
 
     private static VoxelModels Models()=>new([new(true,false,false,false,false,0),
