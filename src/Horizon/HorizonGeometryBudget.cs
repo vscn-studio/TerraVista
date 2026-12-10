@@ -11,7 +11,10 @@ internal static class HorizonGeometryBudget
     internal static long TransitionHeadroom(long budget) =>
         Math.Min(MaximumTransitionHeadroom,budget/8);
 
-    internal static bool ShouldDeferGrowingMesh(long budget,long reservedBytes,long meshBytes,long previousBytes,bool lightweight) =>
+    // Pages retain reusable holes and the fenced slot of a previous upload.
+    // Only the final resident mesh footprint determines the soft limit. The
+    // allocator independently enforces the hard limit, including in-flight slots.
+    internal static bool UsesTransitionSpace(long budget,long residentBytes,long meshBytes,long previousBytes,bool lightweight) =>
         !lightweight && meshBytes>32768 && meshBytes>previousBytes &&
-        reservedBytes>budget-TransitionHeadroom(budget);
+        residentBytes-previousBytes+meshBytes>budget-TransitionHeadroom(budget);
 }

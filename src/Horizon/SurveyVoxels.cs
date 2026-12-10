@@ -19,6 +19,10 @@ internal sealed class SurveyVoxels
     private readonly record struct RayRange(int First, int Count);
     private readonly RayRange[] rays;
     private readonly Run[] intervals;
+    // A value is set only on a locally reduced mesh source after comparing it
+    // to all of the measured unit profiles. Network and disk inputs start at 0.
+    internal byte VerifiedReductionWidth { get; private set; }
+    private bool reductionChecked;
     private byte[]? footprints;
     [ThreadStatic] private static ArrayBufferWriter<Run>? work;
     public int RayCount => rays.Length;
@@ -406,6 +410,31 @@ internal sealed class SurveyVoxels
             ranges[(z/factor)*(32/target)+x/factor]=previous=Commit(buffer,ray.Length,previous);
         }
         return new(target,Floor,ranges,buffer,MeasuredHeights);
+    }
+
+    // Each original block line must still have every material interval and
+    // intervening opening, in the same order. Bound vertical displacement as
+    // well as cell width. Authored models have per-instance geometry/UVs
+    // which a block profile alone cannot certify.
+    internal void VerifyReduction(SurveyVoxels original,VoxelModels models)
+    {
+        if (reductionChecked || !original.ExactShape || Step<=1) return;
+        reductionChecked=true;
+        for (int z=0;z<32;z++)
+        for (int x=0;x<32;x++)
+        {
+            var before=original.Ray(z*32+x);
+            var after=Ray((z/Step)*(32/Step)+x/Step);
+            if (before.Length!=after.Length) return;
+            for (int i=0;i<before.Length;i++)
+            {
+                var a=before[i]; var b=after[i];
+                if (a.Material!=b.Material || models.Info(a.Material).Model ||
+                    Math.Abs(a.Bottom-b.Bottom)>Step || Math.Abs(a.Top-b.Top)>Step ||
+                    i>0 && (before[i-1].Top<a.Bottom)!=(after[i-1].Top<b.Bottom)) return;
+            }
+        }
+        VerifiedReductionWidth=(byte)Step;
     }
 
     internal static SurveyVoxels FromMeasured(FarSurface surface, ReadOnlySpan<byte> priority)

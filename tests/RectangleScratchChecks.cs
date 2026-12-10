@@ -46,8 +46,8 @@ internal static class RectangleScratchChecks
             {
                 int at=cluster.FirstRecord+q;
                 var face=data.Geometry[at];
-                int attribute=at+face.D-data.Geometry.Length;
-                Check((uint)attribute<data.Attributes.Length,"rectangle attribute address escaped its published table");
+                int attribute=at+face.D-data.GeometryCount;
+                Check((uint)attribute<data.AttributeCount,"rectangle attribute address escaped its published table");
                 var value=data.Attributes[attribute];
                 int source=unchecked(value.C-color);
                 Check(source>=0 && source<count && value==new GeometryTexel(BitConverter.SingleToInt32Bits(material),0,

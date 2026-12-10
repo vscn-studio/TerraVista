@@ -71,9 +71,8 @@ internal sealed record TileDrawData(int OpaqueIndices,int TransparentIndices,boo
 
 internal sealed class GpuGeometry : IDisposable
 {
-    // Relative addresses account for pooled padding. Bound retained
-    // arrays across producer/render threads rather than allocating LOH buffers
-    // for every replacement mesh. Published GPU data no longer needs these.
+    // Reuse staging arrays across producer/render threads. GPU addresses and
+    // sliced uploads use only the initialized prefixes of those arrays.
     private static readonly object bufferLock=new();
     private sealed class BufferGroup
     {
@@ -89,8 +88,7 @@ internal sealed class GpuGeometry : IDisposable
         if(bucket && count>0)
         {
             // Meshes of almost identical length should reuse the same staging
-            // allocation. Bound slack to about 12.5%; shader offsets use the
-            // actual array length, so padding never becomes a rendered face.
+            // allocation. Bound slack to about 12.5% for large CPU buffers.
             int quantum=count<1024 ? 64 : 1<<Math.Max(6,System.Numerics.BitOperations.Log2((uint)count)-3);
             count=(count+quantum-1)&-quantum;
         }
@@ -98,8 +96,6 @@ internal sealed class GpuGeometry : IDisposable
         {
             int length=count;
             // Closely sized geometry and attribute tables share staging capacity.
-            // Relative addresses use the rented capacity; rectangle attributes
-            // occupy the table's tail, after any unused model-attribute padding.
             if(bucket && !buffers.ContainsKey(length))
                 foreach(int available in buffers.Keys)
                     if(available>=count && available<=count+count/8 && (length==count || available<length)) length=available;
@@ -155,10 +151,11 @@ internal sealed class GpuGeometry : IDisposable
     [ThreadStatic] private static List<GpuCluster>? modelClusters;
     [ThreadStatic] private static HashSet<int>? modelMaterials;
     public required GeometryTexel[] Geometry, Attributes;
+    public required int GeometryCount, AttributeCount;
     public required GpuCluster[] Clusters;
     public required int[] Materials;
     public bool Water;
-    public int Records=>Geometry.Length+Attributes.Length;
+    public int Records=>GeometryCount+AttributeCount;
 
     // Far terrain supplies exact rectangle corners directly. Only native model
     // faces need a four-vertex MeshData on the worker's indirect-draw path.
@@ -235,7 +232,7 @@ internal sealed class GpuGeometry : IDisposable
             var geometry=result.Geometry;
             var attributes=result.Attributes;
             var clusters=result.Clusters;
-            int modelAttributes=attributes.Length-palette.Count;
+            int modelAttributes=result.AttributeCount-palette.Count;
             foreach (var entry in palette) attributes[modelAttributes+entry.Value]=entry.Key;
             int at=0,i=0;
             bool water=false;
@@ -248,7 +245,7 @@ internal sealed class GpuGeometry : IDisposable
                 water|=c.Water;
                 foreach (var face in c.Faces.AsSpan(0,c.Count))
                 {
-                    geometry[at]=face with { D=geometry.Length+modelAttributes+face.D-at };
+                    geometry[at]=face with { D=result.GeometryCount+modelAttributes+face.D-at };
                     at++;
                 }
             }
@@ -374,7 +371,8 @@ internal sealed class GpuGeometry : IDisposable
             }
             shared=!overflow && modelQuads*2+templates.Count*4<=modelQuads*3; // Save at least 25% of model records.
         }
-        var geometry=Rent(shared ? templateStart+templates.Count*4 : rectangleRecords+groups.Length+modelQuads*3,true);
+        int geometryCount=shared ? templateStart+templates.Count*4 : rectangleRecords+groups.Length+modelQuads*3;
+        var geometry=Rent(geometryCount,true);
         Interlocked.Add(ref packedModelQuads,modelQuads);
         if(shared)
         {
@@ -455,11 +453,13 @@ internal sealed class GpuGeometry : IDisposable
                 first=at; quads=0; water=false; lo=new(float.MaxValue); hi=new(float.MinValue);
             }
         }
-        var attributes=Rent(palette.Count+rectangleAttributes,true);
+        int attributeCount=palette.Count+rectangleAttributes;
+        var attributes=Rent(attributeCount,true);
         foreach (var entry in palette) attributes[entry.Value]=entry.Key;
         var finalClusters=new GpuCluster[rectangleClusters+clusters.Count];
         clusters.CopyTo(finalClusters,rectangleClusters);
-        var result=new GpuGeometry(){Geometry=geometry,Attributes=attributes,Clusters=finalClusters,Materials=materials.ToArray(),Water=hasWater};
+        var result=new GpuGeometry(){Geometry=geometry,GeometryCount=geometryCount,Attributes=attributes,AttributeCount=attributeCount,
+            Clusters=finalClusters,Materials=materials.ToArray(),Water=hasWater};
         // Keep worker scratch bounded after unusually complex authored models.
         if (palette.Count>262144) modelPalette=null;
         palette.Clear(); materials.Clear(); clusters.Clear();
@@ -467,7 +467,7 @@ internal sealed class GpuGeometry : IDisposable
         return result;
 
         Vector3 Anchor(int v)=>new(MathF.Floor(mesh.xyz[v*3]),MathF.Floor(mesh.xyz[v*3+1]),MathF.Floor(mesh.xyz[v*3+2]));
-        int Attribute(int v,int flags)=>geometry.Length+AttributeIndex(v,flags);
+        int Attribute(int v,int flags)=>geometryCount+AttributeIndex(v,flags);
         int AttributeIndex(int v,int flags)
         {
             var key=new GeometryTexel(BitConverter.SingleToInt32Bits(mesh.Uv[v*2]),BitConverter.SingleToInt32Bits(mesh.Uv[v*2+1]),

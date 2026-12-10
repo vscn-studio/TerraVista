@@ -23,6 +23,7 @@
     <Compile Include="../src/Horizon/NativeGenerationPressure.cs" />
     <Compile Include="../src/Horizon/CaptureRequests.cs" />
     <Compile Include="../src/Horizon/NativeCaptureAccess.cs" />
+    <Compile Include="../src/Horizon/NativeSections.cs" />
     <Compile Include="../src/Horizon/SurfaceStream.cs;../src/Horizon/SurfaceMessages.cs" />
     <Compile Include="../src/Horizon/ModelSpriteIndex.cs" />
     <Compile Include="../src/Horizon/HorizonSwatches.cs" />

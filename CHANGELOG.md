@@ -1,19 +1,41 @@
 # TerraVista changes / 更新日志
 
+## 1.0.0-rc.1 · 2026-12-10 · 几何与近景交接优化 / Geometry and native handoff
+
+### 中文
+
+- 几何暂存数组只统计并上传本次实际生成的记录，复用缓冲区的未初始化尾部不再占用 GPU 预算。重复模型几何回归通过，原始顶点、UV、光照和归属数据保持一致。
+- 远景遮挡深度归约将 8 层降为 3 次 GPU 调度。RTX 4070 Laptop、1080p 的阶段计时中位数从 35.2 微秒降至 21.3 微秒。9 种画面尺寸的每一级深度结果均与 CPU 参考一致。
+- 已采集的完整地形剖面只有在材质、空隙和上下轮廓通过逐列验证，且投影误差不超过 1 像素时才允许降采样。动态模型和近原版视距地形保留细节，接近或放大视角时重新细化。
+- 原版区块只有在当前 LOD 下所有启用的可见材质通道均已绘制后才接管对应远景列。关闭的 Meta 通道不再阻挡接管。低显存压力扫描中，推近候选从 1,724/29,529 降至 4/28,493。扫描只覆盖三条横线，不代表全屏重叠错误率。
+- **验证。** Vintage Story 1.23.0-pre.3 完整几何回归和专用服务器 ModSystem 发现检查通过。常规 512 MiB 隔离飞行加载 117 个新列，6,390 个深度样本没有缺失。GPU 几何预留峰值达到 512 MiB，6,204 次预留中有 112 次未即时取得空间，但该路线没有出现深度缺口。
+- **性能。** 同一路线先后单次运行中，前进、普通后退、缩放后退、广角后退和返回阶段分别为 91.5/53.7/61.0/74.6/83.8 FPS 与 88.7/54.9/59.6/73.7/81.0 FPS。两次样本不足以证明帧率变化。后退和缩放阶段未稳定达到 60 FPS。
+- **压力边界。** 测试专用的 64 MiB 上限路线仍未通过。6,600 个样本中有 1,289 个缺失，GPU 几何预留失败 10,430 次。低预算饱和下的完整覆盖仍需处理。
+
+### English
+
+- GPU geometry staging now counts and uploads only records written by the current mesh. Unused tails in pooled buffers no longer consume GPU budget. Repeated-model regression preserves all source positions, UVs, lighting and ownership data.
+- Horizon occlusion depth reduction now uses 3 GPU dispatches instead of 8 for an 8-level pyramid. On an RTX 4070 Laptop at 1080p, median stage time fell from 35.2 to 21.3 microseconds. Every level matched the CPU reference across 9 viewport sizes.
+- Complete captured terrain profiles can downsample only after per-column checks preserve material intervals, openings and silhouette within a one-pixel projection error. Dynamic models and terrain near native range retain detail. Approaching or zooming in requests finer geometry again.
+- Native chunks take over a distant column only after every enabled, visible material pass for the active LOD has drawn. Disabled Meta pools no longer block handoff. In the low-memory scan, candidate depth overwrites fell from 1,724/29,529 to 4/28,493. The scan samples three horizontal lines and does not estimate full-screen overlap errors.
+- **Validation.** Full geometry regression and dedicated-server ModSystem discovery pass against Vintage Story 1.23.0-pre.3. A normal 512 MiB isolated flight streamed 117 new columns with no missing depths across 6,390 samples. GPU geometry reservation peaked at 512 MiB. 112 of 6,204 requests could not reserve space immediately, while the route retained complete sampled coverage.
+- **Performance.** Single runs on the same route measured 91.5/53.7/61.0/74.6/83.8 FPS before and 88.7/54.9/59.6/73.7/81.0 FPS after, for outbound, normal retreat, zoomed retreat, wide-FOV retreat and return. One run each is insufficient to establish an FPS change. Retreat and zoomed retreat did not sustain 60 FPS.
+- **Pressure limit.** The test-only 64 MiB geometry-budget route still fails. It had 1,289 missing samples out of 6,600 and 10,430 GPU reservation failures. Complete coverage under this constrained budget remains unresolved.
+
 ## 1.0.0-rc.1 · 2026-12-10 · 远景流送与低显存预算 / Horizon streaming and low-memory budgets
 
 ### 中文
 
 - 修复低显存预算下细化网格被持续降级的问题。网格替换预留空间改为 GPU 几何预算的八分之一，最高 80 MiB，避免 64 MiB 回退预算仍试图保留 80 MiB 而拒绝所有增长中的非轻量网格。
 - 视角改变时保留仍在当前请求范围内的待发地形列，按新视角重新排序，并更新详细、缺口、普通和前方队列。越出请求范围的列才会撤销并等待后续重试，已发出的请求继续完成。
-- **验证。** Vintage Story 1.23.0-pre.3 完整几何回归和专用服务器 ModSystem 发现检查通过。隔离客户端沿缓存边缘向东飞行 120 秒，124 个新采集地形列进入流送，6,275 个深度样本没有缺失候选或重复缺失，加载停顿累计 0.05 秒。GPU 几何预留峰值为 434/512 MiB，预留失败为 0。
+- **验证。** Vintage Story 1.23.0-pre.3 完整几何回归和专用服务器 ModSystem 发现检查通过。隔离客户端沿缓存边缘向东飞行 120 秒，124 个新采集地形列进入流送，6,275 个深度样本没有缺失候选或重复缺失，最长无移动区间为 0.05 秒。GPU 几何预留峰值为 414.1/512 MiB，预留失败为 0。
 - **性能。** 该飞行的普通前进平均 91.5 FPS，后退 53.7 FPS、P99 71.65 ms，缩放后退 61.0 FPS，广角后退 74.6 FPS，返回平均 83.8 FPS。后退跑图阶段没有稳定达到 60 FPS，尚无同路线修改前后对比，因此不宣称帧率提升。
 
 ### English
 
 - Fixed detail meshes being repeatedly reduced under low geometry budgets. Replacement headroom now scales to one eighth of the GPU geometry budget, capped at 80 MiB. This prevents the 64 MiB fallback budget from reserving 80 MiB and rejecting every growing non-lightweight mesh.
 - View changes retain queued terrain columns that remain in request range, reprioritize them for the new view, and reclassify detail, gap, ground and ahead work. Only out-of-range queued work is canceled for retry. Requests already sent remain in flight.
-- **Validation.** The full geometry regression suite and dedicated-server ModSystem discovery pass against Vintage Story 1.23.0-pre.3. A 120-second isolated flight east from the cache edge admitted 124 newly captured terrain columns. Across 6,275 depth samples there were no missing or repeated-missing candidates, and cumulative loading stalls were 0.05 seconds. Peak reserved GPU geometry was 434/512 MiB with zero reservation failures.
+- **Validation.** The full geometry regression suite and dedicated-server ModSystem discovery pass against Vintage Story 1.23.0-pre.3. A 120-second isolated flight east from the cache edge admitted 124 newly captured terrain columns. Across 6,275 depth samples there were no missing or repeated-missing candidates. The longest interval without movement was 0.05 seconds. Peak reserved GPU geometry was 414.1/512 MiB with zero reservation failures.
 - **Performance.** The flight averaged 91.5 FPS outbound, 53.7 FPS while retreating (71.65 ms P99), 61.0 FPS during zoomed retreat, 74.6 FPS at wide FOV, and 83.8 FPS on return. Retreating did not sustain 60 FPS. No same-route before/after comparison is available, so this does not establish an FPS gain.
 
 ## 1.0.0-rc.1 · 2026-12-10 · 远景轮廓与原版天气 / Horizon silhouettes and native weather

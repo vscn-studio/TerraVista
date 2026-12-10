@@ -51,13 +51,17 @@ internal sealed class MeshRetry : IDisposable
 internal sealed class SpaceRetryQueue
 {
     private readonly Queue<HorizonTile> queued=[];
-    public void Reclaimed(HorizonView view,IEnumerable<HorizonTile> waiting)
-    {
-        queued.Clear();
-        foreach(var tile in waiting.OrderBy(view.TilePriority)) queued.Enqueue(tile);
-    }
+    private bool spaceReleased;
+    public void Reclaimed() => spaceReleased=true;
     public bool TryTake(HorizonView view,HashSet<HorizonTile> waiting,HorizonTile? deferred,HorizonTile? active,out HorizonTile tile)
     {
+        // Several uploads can free slots while a previous sweep is in progress.
+        // Finish those candidates first, then use the latest waiting set/view.
+        if (queued.Count==0 && spaceReleased)
+        {
+            spaceReleased=false;
+            foreach(var candidate in waiting.OrderBy(view.TilePriority)) queued.Enqueue(candidate);
+        }
         while(queued.TryDequeue(out tile))
         {
             if(tile==deferred || tile==active) continue;

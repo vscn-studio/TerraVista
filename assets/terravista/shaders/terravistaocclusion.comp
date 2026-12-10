@@ -4,15 +4,14 @@ layout(binding=14) uniform sampler2D horizonDepth;
 layout(std430,binding=5) buffer DepthTiles { float farthest[]; };
 uniform ivec2 sourceSize;
 uniform int sourceOffset;
-uniform int targetOffset;
 shared float samples[64];
 void main() {
     if(sourceOffset<0) {
         ivec2 size=textureSize(horizonDepth,0),p=ivec2(gl_GlobalInvocationID.xy)*2;
         float d=3.402823466e38;
         if(all(lessThan(p+1,size))) {
-            d=max(max(texelFetch(horizonDepth,p,0).r,texelFetch(horizonDepth,p+ivec2(1,0),0).r),
-                  max(texelFetch(horizonDepth,p+ivec2(0,1),0).r,texelFetch(horizonDepth,p+1,0).r));
+            vec4 quad=textureGather(horizonDepth,vec2(p+1)/vec2(size),0);
+            d=max(max(quad.x,quad.y),max(quad.z,quad.w));
         }
         uint i=gl_LocalInvocationIndex;
         samples[i]=d;
@@ -23,12 +22,30 @@ void main() {
         if(i==0u) farthest[gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x]=samples[0];
     } else {
         ivec2 size=(sourceSize+1)/2,p=ivec2(gl_GlobalInvocationID.xy);
-        if(any(greaterThanEqual(p,size))) return;
         float d=0.0;
         for(int y=0;y<2;y++) for(int x=0;x<2;x++) {
             ivec2 q=p*2+ivec2(x,y);
             if(all(lessThan(q,sourceSize))) d=max(d,farthest[sourceOffset+q.y*sourceSize.x+q.x]);
         }
-        farthest[targetOffset+p.y*size.x+p.x]=d;
+        int offset=sourceOffset+sourceSize.x*sourceSize.y;
+        if(all(lessThan(p,size))) farthest[offset+p.y*size.x+p.x]=d;
+
+        // An 8x8 group owns an aligned patch of this level. Build the next
+        // three levels locally before another dispatch crosses group edges.
+        // Out-of-bounds lanes contribute zero and participate in every barrier.
+        uint i=gl_LocalInvocationIndex;
+        samples[i]=d;
+        for(int stride=2;stride<=8 && any(greaterThan(size,ivec2(1)));stride*=2) {
+            barrier();
+            offset+=size.x*size.y;
+            size=(size+1)/2;
+            if(all(equal(ivec2(gl_LocalInvocationID.xy)&(stride-1),ivec2(0)))) {
+                int halfStride=stride/2, at=int(i);
+                d=max(max(d,samples[at+halfStride]),max(samples[at+8*halfStride],samples[at+9*halfStride]));
+                samples[i]=d;
+                ivec2 cell=p/stride;
+                if(all(lessThan(cell,size))) farthest[offset+cell.y*size.x+cell.x]=d;
+            }
+        }
     }
 }

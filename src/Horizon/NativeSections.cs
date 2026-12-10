@@ -1,4 +1,3 @@
-using System.Linq.Expressions;
 using System.Reflection;
 using OpenTK.Graphics.OpenGL;
 using Vintagestory.API.Client;
@@ -15,14 +14,16 @@ internal sealed class NativeSections : IDisposable
     private static readonly FieldInfo? EdgeField=typeof(ClientChunk).GetField("edgeModelPoolLocations",InstanceMembers);
     private static readonly FieldInfo? ChunksField=typeof(ClientWorldMap).GetField("chunks",InstanceMembers);
     private static readonly FieldInfo? ChunksLockField=typeof(ClientWorldMap).GetField("chunksLock",InstanceMembers);
-    private static readonly Func<ModelDataPoolLocation,bool>? ReadHidden = CreateMemberReader<bool>("Hide");
-    private static readonly Func<ModelDataPoolLocation,bool>? ReadFrustumVisible = CreateMemberReader<bool>("FrustumVisible");
-    private static readonly Func<ModelDataPoolLocation,bool>? ReadCullVisible = CreateCullVisibilityReader();
-    private static readonly Func<ModelDataPoolLocation,int>? ReadLodLevel = CreateMemberReader<int>("LodLevel");
+    private static readonly FieldInfo? RendererField=typeof(ClientMain).GetField("chunkRenderer",InstanceMembers);
+    private static readonly FieldInfo? PoolsField=typeof(MeshDataPoolManager).GetField("pools",InstanceMembers);
+    private static readonly FieldInfo? PoolIdField=typeof(MeshDataPool).GetField("poolId",InstanceMembers);
     private readonly Dictionary<(int X,int Y,int Z),ClientChunk> uploaded=[];
     private readonly ClientMain game;
     private readonly Action<ColumnPos>? uploadedColumn;
     private readonly int bands;
+    private ChunkRenderer? chunkRenderer;
+    private readonly HashSet<int> metaPools=[];
+    private bool metaPoolsChanged=true;
     private static NativeSections? active;
     private int span;
     private byte[] pixels=[], previous=[];
@@ -50,6 +51,7 @@ internal sealed class NativeSections : IDisposable
     {
         this.game=game;
         this.uploadedColumn=uploadedColumn;
+        chunkRenderer=ReadField<ChunkRenderer>(game,RendererField);
         bands=Math.Max(1,(game.BlockAccessor.MapSizeY+1023)/1024);
         active=this;
         // After an atlas reload some native pools already exist.
@@ -73,9 +75,11 @@ internal sealed class NativeSections : IDisposable
             }
     }
 
-    public static void Uploaded(TesselatedChunk tesschunk,ClientChunk hostChunk)
+    public static void Uploaded(ChunkRenderer __instance,TesselatedChunk tesschunk,ClientChunk hostChunk)
     {
         if (active is not {} map) return;
+        map.chunkRenderer=__instance;
+        map.metaPoolsChanged=true;
         if(!TryReadInt(tesschunk,TessYField,out int y) ||
             !TryReadInt(tesschunk,TessXField,out int x) || !TryReadInt(tesschunk,TessZField,out int z)) return;
         if ((uint)y<map.game.BlockAccessor.MapSizeY)
@@ -88,20 +92,45 @@ internal sealed class NativeSections : IDisposable
     private static readonly FieldInfo? TessYField=typeof(TesselatedChunk).GetField("positionYAndDimension",InstanceMembers);
     private static readonly FieldInfo? TessZField=typeof(TesselatedChunk).GetField("positionZ",InstanceMembers);
 
-    private bool OwnsPart(ModelDataPoolLocation[]? parts)
+    internal static bool OwnsPart(ModelDataPoolLocation[]? parts,FrustumCulling culler,HashSet<int>? skippedPools=null)
     {
-        if (parts is not {Length:>0}) return false;
+        if (parts==null) return false;
+        int index=ModelDataPoolLocation.VisibleBufIndex;
+        int checkedLevels=0,activeLevels=0;
         bool visible=false;
+        // All passes in a partition share the native culling sphere. Check its
+        // current range once per LOD, then require each participating material
+        // pool to have drawn. OIT pools can first supply that evidence next frame.
         foreach (var p in parts)
         {
-            // The engine exposes pool metadata as fields in older versions and
-            // properties in 1.23, so read the LOD level through the adapter.
-            if (ReadLodLevel?.Invoke(p)==3) continue;
-            if (ReadHidden?.Invoke(p)!=false || ReadFrustumVisible?.Invoke(p)!=true ||
-                ReadCullVisible?.Invoke(p)!=true) return false;
+            if (p.IndicesEnd<=p.IndicesStart || skippedPools?.Contains(p.PoolId)==true) continue;
+            int lod=p.LodLevel;
+            if ((uint)lod>3) return false;
+            int bit=1<<lod;
+            if ((checkedLevels&bit)==0)
+            {
+                checkedLevels|=bit;
+                if (culler.InFrustumAndRange(p.FrustumCullSphere,lod)) activeLevels|=bit;
+            }
+            if ((activeLevels&bit)==0) continue;
+            if (p.Hide || !p.FrustumVisible || !p.CullVisible[index]) return false;
             visible=true;
         }
         return visible;
+    }
+
+    // Disabled meta blocks never receive a CullNormal pass. Identify their
+    // pools once after native uploads so they cannot veto a real terrain pass.
+    private void RefreshMetaPools()
+    {
+        if (!metaPoolsChanged) return;
+        metaPoolsChanged=false;
+        metaPools.Clear();
+        if (chunkRenderer?.poolsByRenderPass[(int)EnumChunkRenderPass.Meta] is not {} managers) return;
+        foreach (var manager in managers)
+            if (manager!=null && ReadField<List<MeshDataPool>>(manager,PoolsField) is {} pools)
+                foreach (var pool in pools)
+                    if (TryReadInt(pool,PoolIdField,out int id)) metaPools.Add(id);
     }
 
     private static T? ReadField<T>(object owner,FieldInfo? field) where T:class
@@ -121,44 +150,6 @@ internal sealed class NativeSections : IDisposable
         return false;
     }
 
-    private static Func<ModelDataPoolLocation,T>? CreateMemberReader<T>(string name)
-    {
-        try
-        {
-            var parameter=Expression.Parameter(typeof(ModelDataPoolLocation),"location");
-            Expression? value=ReadMember(parameter,name,InstanceMembers);
-            return value==null ? null : Expression.Lambda<Func<ModelDataPoolLocation,T>>(
-                Expression.Convert(value,typeof(T)),parameter).Compile();
-        }
-        catch { return null; }
-    }
-
-    private static Func<ModelDataPoolLocation,bool>? CreateCullVisibilityReader()
-    {
-        try
-        {
-            var parameter=Expression.Parameter(typeof(ModelDataPoolLocation),"location");
-            var cull=ReadMember(parameter,"CullVisible",InstanceMembers);
-            var indexField=typeof(ModelDataPoolLocation).GetField("VisibleBufIndex",BindingFlags.Static|BindingFlags.Public|BindingFlags.NonPublic);
-            Expression? index=indexField?.FieldType==typeof(int) ? Expression.Field(null,indexField) : null;
-            if (cull==null || index==null) return null;
-            var item=cull.Type.GetProperty("Item",InstanceMembers);
-            if (item==null || item.PropertyType!=typeof(bool) || item.GetIndexParameters().Length!=1) return null;
-            // The engine rotates this buffer. Capturing its initial value hides
-            // currently visible sections using a stale occlusion result.
-            var value=Expression.Property(cull,item,index);
-            return Expression.Lambda<Func<ModelDataPoolLocation,bool>>(value,parameter).Compile();
-        }
-        catch { return null; }
-    }
-
-    private static Expression? ReadMember(Expression instance,string name,BindingFlags flags)
-    {
-        var type=instance.Type;
-        if (type.GetField(name,flags) is {} field) return Expression.Field(instance,field);
-        return type.GetProperty(name,flags) is {} property ? Expression.Property(instance,property) : null;
-    }
-
     public void Update(double x,double y,double z,int native,float farPlane)
     {
         int half=(native+31)/32+2, size=half*2+1;
@@ -174,17 +165,19 @@ internal sealed class NativeSections : IDisposable
         if (nextX!=X || nextZ!=Z) Revision++;
         X=nextX; Z=nextZ;
         Count=0;
+        RefreshMetaPools();
+        var skippedPools=ClientSettings.RenderMetaBlocks || metaPools.Count==0 ? null : metaPools;
         foreach (var (key,chunk) in uploaded)
         {
-            var center=ReadField<ModelDataPoolLocation[]>(chunk,CenterField);
-            var edge=ReadField<ModelDataPoolLocation[]>(chunk,EdgeField);
-            if (chunk.Disposed || center==null && edge==null) { uploaded.Remove(key); continue; }
+            if (chunk.Disposed) { uploaded.Remove(key); continue; }
             int cx=key.X-X,cz=key.Z-Z,cy=key.Y;
             if ((uint)cx>=span || (uint)cz>=span || (uint)cy>=32*bands || !chunk.LoadedFromServer) continue;
             double dx=Math.Abs(key.X*32+16-x)+16,dz=Math.Abs(key.Z*32+16-z)+16;
-            if (dx*dx+dz*dz>game.frustumCuller.lod2BiasSq ||
-                !HorizonOwnership.InsideNativeRange(dx,Math.Abs(cy*32+16-y)+16,dz,native,farPlane)) continue;
-            bool interior=OwnsPart(center), shell=OwnsPart(edge);
+            if (!HorizonOwnership.InsideNativeFarPlane(dx,Math.Abs(cy*32+16-y)+16,dz,farPlane)) continue;
+            var center=ReadField<ModelDataPoolLocation[]>(chunk,CenterField);
+            var edge=ReadField<ModelDataPoolLocation[]>(chunk,EdgeField);
+            if (center==null && edge==null) { uploaded.Remove(key); continue; }
+            bool interior=OwnsPart(center,game.frustumCuller,skippedPools), shell=OwnsPart(edge,game.frustumCuller,skippedPools);
             if (!interior && !shell) continue;
             int i=(((cy>>5)*2*span+cz)*span+cx)*4+((cy>>3)&3);
             byte bit=(byte)(1<<(cy&7));

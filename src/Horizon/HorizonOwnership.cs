@@ -25,6 +25,19 @@ internal sealed class HorizonOwnership
         return (uint)x<Width && (uint)z<Height && Steps[z*Width+x]!=0;
     }
 
+    internal bool FillsGap(TileGeometry mesh)
+    {
+        int span=mesh.Tile.Step;
+        for (int z=0;z<span;z++)
+        for (int x=0;x<span;x++)
+        {
+            int i=z*span+x;
+            if (mesh.ColumnCoverage?[i]==0 || mesh.Revisions?[i]<0) continue;
+            if (!Covers(new((mesh.Tile.X>>5)+x,(mesh.Tile.Z>>5)+z))) return true;
+        }
+        return false;
+    }
+
     internal static ColumnPos Region(HorizonTile t)=>new(t.X/HorizonTile.MaxSize,t.Z/HorizonTile.MaxSize);
     internal static bool TryCoverageBufferLength(int width,int height,out int bytes)
     {
@@ -38,16 +51,15 @@ internal sealed class HorizonOwnership
 
     // Native range culling uses horizontal distance. A section below a flying
     // camera can pass that test even when the native projection clips it.
-    internal static bool InsideNativeRange(double dx,double dy,double dz,int native,float farPlane)
+    internal static bool InsideNativeFarPlane(double dx,double dy,double dz,float farPlane)
     {
-        double limit=Math.Min(native,farPlane)*0.9;
-        return dx*dx+dy*dy+dz*dz<limit*limit;
+        return dx*dx+dy*dy+dz*dz<(double)farPlane*farPlane;
     }
 
     // Upload replaces one entire GPU tile, even when only a single column
     // changed. Preserve its usable cells until the replacements are ready.
     internal static bool CanReplace(byte[]? oldMask,int[]? oldVersions,byte[]? nextMask,int[]? nextVersions,bool hasFaces,bool allowCoarser=false,
-        byte[]? oldSamples=null,byte[]? nextSamples=null)
+        byte[]? oldSamples=null,byte[]? nextSamples=null,int fittingSurveyStep=0)
     {
         int count=nextMask?.Length??nextVersions?.Length??oldMask?.Length??oldVersions?.Length??nextSamples?.Length??oldSamples?.Length??0;
         for (int i=0;i<count;i++)
@@ -69,8 +81,12 @@ internal sealed class HorizonOwnership
             // Only an explicit withdrawal is allowed to erase old geometry.
             if (nextQuality==0) { if (oldQuality>0 || oldVersion<0) return false; continue; }
             if (nextVersion<Math.Abs(oldVersion) || oldVersion<0 && nextVersion==Math.Abs(oldVersion)) return false;
+            byte nextStep=nextSamples?[i]??0;
+            // Survey mesh quality 2 at a sampled step requires a local
+            // comparison with exact terrain, including model/interval tests.
+            bool verified=nextQuality==2 && nextStep>1 && nextStep<=fittingSurveyStep;
             if(oldQuality>0 && nextVersion==oldVersion &&
-                (nextQuality<oldQuality || LosesFidelity(oldSamples?[i]??0,nextSamples?[i]??0))) return false;
+                (nextQuality<oldQuality || !verified && LosesFidelity(oldSamples?[i]??0,nextStep))) return false;
             if (oldQuality==0 || nextQuality==2) continue;
             if (!hasFaces || oldQuality==2 && !allowCoarser) return false;
         }
@@ -101,7 +117,16 @@ internal sealed class HorizonOwnership
 
     internal static bool CanPublish(HorizonView view,TileGeometry next,byte[]? previousMask,int[]? previousVersions,byte[]? previousSamples)=>
         CanReplace(previousMask,previousVersions,next.ColumnCoverage,next.Revisions,next.SurfaceTriangles>0,
-            allowCoarser:!view.Refines(next.Tile),oldSamples:previousSamples,nextSamples:next.SampleSteps);
+            allowCoarser:!view.Refines(next.Tile),oldSamples:previousSamples,nextSamples:next.SampleSteps,
+            fittingSurveyStep:FittingSurveyStep(view,next));
+
+    internal static int FittingSurveyStep(HorizonView view,TileGeometry mesh)
+    {
+        if(!mesh.Survey || view.ProjectionScale<=0 || view.AtNativeHandoff(mesh.Tile)) return 0;
+        int step=view.SurveyResolution(mesh.Tile);
+        double distance=view.SurfaceDistance(mesh.Tile.X,mesh.Tile.Z,mesh.Tile.Size,mesh.MinY,mesh.MaxY);
+        return view.ProjectedPixels(step,distance)<=WorldSurvey.VoxelPixels ? step : 0;
+    }
 
     // Shared by the renderer and the streaming regression harness. GPU-backed
     // parents must be published before any child is retired; ownership is then

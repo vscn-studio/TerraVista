@@ -155,6 +155,14 @@ internal sealed class HorizonView
         return Math.Max(1,Math.Sqrt(new HorizonTile(x,z,size).DistanceSquared(CenterX,CenterZ,CameraMargin)+dy*dy));
     }
 
+    // Include one column beyond the native range so the approaching player
+    // already has the full-detail replacement when the native edge reaches it.
+    internal bool AtNativeHandoff(HorizonTile tile)
+    {
+        double reach=Native+32;
+        return tile.DistanceSquared(CenterX,CenterZ,CameraMargin)+(double)Altitude*Altitude<=reach*reach;
+    }
+
     public int SurveyStride(HorizonTile tile)
     {
         double d=tile.DistanceSquared(CenterX,CenterZ)+(double)Altitude*Altitude;
@@ -331,8 +339,9 @@ internal sealed class HorizonView
                     .OrderBy(TilePriority).ToArray();
             SurveyPages=previous.SamePriorityOrder(this) ? previous.SurveyPages :
                 previous.SurveyPages.OrderBy(TilePriority).ToArray();
-            SurveyTiles=previous.SamePriorityOrder(this) ? previous.SurveyTiles :
-                previous.SurveyTiles.OrderBy(TilePriority).ToArray();
+            // Survey mesh jobs already carry their view-dependent priority in
+            // SurfaceStream. A turn only changes the order of pending work.
+            SurveyTiles=previous.SurveyTiles;
         }
         else
         {
@@ -360,7 +369,6 @@ internal sealed class HorizonView
                 while (p.Size<HorizonTile.MaxSize) { p=p.Parent; Resident.Add(p); }
             }
             SurveyPages=overview && !fullWorldLoad ? [] : Resident.Where(t=>t.Size==WorldSurvey.Size).ToArray();
-            Array.Sort(SurveyPages,(a,b)=>TilePriority(a).CompareTo(TilePriority(b)));
             var surveyTiles=new List<HorizonTile>();
             if (SurveyRendering)
                 foreach (var page in SurveyPages)
@@ -381,7 +389,8 @@ internal sealed class HorizonView
                         }
                     }
                 }
-            SurveyTiles=SurveyRendering ? surveyTiles.OrderBy(TilePriority).ToArray() : SurveyPages;
+            SurveyTiles=SurveyRendering ? surveyTiles.ToArray() : SurveyPages;
+            SurveyPages=SurveyPages.OrderBy(TilePriority).ToArray();
             BuildOrder=Tiles.Where(t=>(overview || t.Size!=WorldSurvey.Size) && Refines(t))
                 .OrderBy(TilePriority).ToArray();
         }

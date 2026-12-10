@@ -275,11 +275,14 @@ internal static class HorizonChecks
         Require(HorizonGeometryBudget.TransitionHeadroom(1L<<20)==128L<<10 &&
             HorizonGeometryBudget.TransitionHeadroom(64L<<20)==8L<<20 &&
             HorizonGeometryBudget.TransitionHeadroom(512L<<20)==64L<<20 &&
-            !HorizonGeometryBudget.ShouldDeferGrowingMesh(1L<<20,128L<<10,64L<<10,0,false) &&
-            !HorizonGeometryBudget.ShouldDeferGrowingMesh(64L<<20,2L<<20,128L<<10,0,false) &&
-            HorizonGeometryBudget.ShouldDeferGrowingMesh(64L<<20,60L<<20,128L<<10,0,false) &&
-            !HorizonGeometryBudget.ShouldDeferGrowingMesh(64L<<20,60L<<20,128L<<10,0,true),
+            !HorizonGeometryBudget.UsesTransitionSpace(1L<<20,128L<<10,64L<<10,0,false) &&
+            !HorizonGeometryBudget.UsesTransitionSpace(64L<<20,2L<<20,128L<<10,0,false) &&
+            HorizonGeometryBudget.UsesTransitionSpace(64L<<20,60L<<20,128L<<10,0,false) &&
+            !HorizonGeometryBudget.UsesTransitionSpace(64L<<20,60L<<20,128L<<10,0,true),
             "low-memory GPUs must retain transition headroom without blocking new terrain while space remains");
+        Require(HorizonGeometryBudget.UsesTransitionSpace(64L<<20,54L<<20,4L<<20,0,false) &&
+            !HorizonGeometryBudget.UsesTransitionSpace(64L<<20,54L<<20,4L<<20,3L<<20,false),
+            "the soft limit must account for the incoming allocation and credit the old published mesh");
     }
 
     private static void CheckRetreatMeshRetention()
@@ -666,7 +669,8 @@ internal static class HorizonChecks
             projected.FarSampleStep(new(45056,45056,2048))==32,
             "far terrain sampling did not reduce according to projected pixel footprint");
         Require(view.SurveyPages!=turn.SurveyPages && view.SurveyPages.ToHashSet().SetEquals(turn.SurveyPages) &&
-            !view.SurveyPages.SequenceEqual(turn.SurveyPages) && view.SurveyTiles!=turn.SurveyTiles &&
+            !view.SurveyPages.SequenceEqual(turn.SurveyPages) && view.SurveyTiles==turn.SurveyTiles &&
+            view.SurveySelected==turn.SurveySelected &&
             view.Selected==turn.Selected && view.BuildOrder!=turn.BuildOrder &&
             view.SurveyPages.Length==625 && view.SurveyPages.Contains(WorldSurvey.Tile(new(780,780))) &&
             view.BuildOrder.All(view.Refines) && turn.BuildOrder.All(turn.Refines),
@@ -693,12 +697,15 @@ internal static class HorizonChecks
             new(false,false,false,false,false,0x416e88,LiquidInset:0.125f,Water:true)],[]);
         using var store=new SurfaceStore(null);
         var t=new HorizonTile(0,0,WorldSurvey.Size);
+        Require(!store.Survey.KnownEmpty(t) && !store.Survey.HasPage(t) && store.Survey.KnownEmpty(t),
+            "untested survey pages must be eligible, previously probed empty pages must skip redundant mesh work");
         var bytes=new byte[WorldSurvey.Bytes]; var mask=new byte[WorldSurvey.Count/8];
         for (int i=0;i<4;i++) WorldSurvey.Write(bytes,i,80,2);
         for (int i=4;i<8;i++) WorldSurvey.Write(bytes,i,95,1);
         WorldSurvey.Mark(mask,0); WorldSurvey.Mark(mask,1);
         var reply=new SurveyReply{Samples=bytes,Checked=mask};
         Require(store.Survey.Merge(reply) && !store.Survey.Merge(reply),"unchanged survey rebuilt a page");
+        Require(!store.Survey.KnownEmpty(t),"a server reply to an empty page did not make it eligible for meshing");
         var g=SurveyMesher.Build(store.Survey,t,64,32,models,false);
         Require(g.Survey && g.ColumnCoverage!.Count(v=>v==1)==2 && g.SurfaceTriangles>=4 &&
             Enumerable.Range(0,g.Mesh.VerticesCount).Any(i=>g.Mesh.Uv[i*2]==2 && g.Mesh.xyz[i*3+1]==79.875f),
@@ -1275,7 +1282,7 @@ internal static class HorizonChecks
             foreach (var cluster in packed.Clusters)
             for (int at=cluster.FirstRecord;at<cluster.FirstRecord+cluster.Count/6;at++)
             {
-                var a=packed.Geometry[at];var b=packed.Attributes[at+a.D-packed.Geometry.Length];
+                var a=packed.Geometry[at];var b=packed.Attributes[at+a.D-packed.GeometryCount];
                 int axis=(int)BitConverter.Int32BitsToSingle(b.B),side=axis%6;
                 int x0=a.A&4095,z0=(a.A>>12)&4095,x1=a.B&4095,z1=(a.B>>12)&4095;
                 float y0=((a.C&65535)|((a.A>>24)<<16))/8f,y1=((int)((uint)a.C>>16)|((a.B>>24)<<16))/8f;
@@ -1571,7 +1578,7 @@ internal static class HorizonChecks
                             var vertex=data.Geometry[at+instance.D+corner];
                             int Add(int a,int b)=>BitConverter.SingleToInt32Bits(BitConverter.Int32BitsToSingle(a)+BitConverter.Int32BitsToSingle(b));
                             var face=new GeometryTexel(Add(vertex.A,instance.A),Add(vertex.B,instance.B),Add(vertex.C,instance.C),encoded&31);
-                            var attribute=data.Attributes[at+1+(encoded>>5)-data.Geometry.Length];
+                            var attribute=data.Attributes[at+1+(encoded>>5)-data.GeometryCount];
                             var key=(c.Direction,face,attribute);
                             records[key]=records.GetValueOrDefault(key)+1;
                         }
@@ -1582,7 +1589,7 @@ internal static class HorizonChecks
                 for (int i=start;i<start+count;i++)
                 {
                     var face=data.Geometry[i];
-                    var attribute=data.Attributes[i+(model?face.D>>5:face.D)-data.Geometry.Length];
+                    var attribute=data.Attributes[i+(model?face.D>>5:face.D)-data.GeometryCount];
                     var key=(c.Direction,face with { D=model?face.D&31:0 },attribute);
                     records[key]=records.GetValueOrDefault(key)+1;
                 }
@@ -1846,7 +1853,7 @@ internal static class HorizonChecks
                     int v=first+corner;
                     bool model=cluster.FirstRecord<0;
                     var record=packed.Geometry[at];
-                    var attrs=packed.Attributes[at+(model?record.D>>5:record.D)-packed.Geometry.Length];
+                    var attrs=packed.Attributes[at+(model?record.D>>5:record.D)-packed.GeometryCount];
                     float x,y,z;
                     int flags=attrs.D;
                     if (model)
@@ -1967,7 +1974,7 @@ internal static class HorizonChecks
             if(c==3) mesh.AddQuadIndices(q*4);
         }
         using var packed=GpuGeometry.Pack(new(new(0,0,64),mesh,70,104,2048,new(0,0),70),new VoxelModels([],[]));
-        Require(packed.Geometry.Length<mesh.VerticesCount*0.8,"repeated models were not shared");
+        Require(packed.GeometryCount<mesh.VerticesCount*0.8,"repeated models were not shared");
         var source=new Dictionary<(GeometryTexel,GeometryTexel),int>();
         for(int v=0;v<mesh.VerticesCount;v++)
         {
@@ -1993,7 +2000,7 @@ internal static class HorizonChecks
                 {
                     int vertex=address+instance.D+c;
                     int attributes=c switch {0=>cornerAttributes.A,1=>cornerAttributes.B,2=>cornerAttributes.C,_=>cornerAttributes.D};
-                    var v=packed.Geometry[vertex];var a=packed.Attributes[address+1+(attributes>>5)-packed.Geometry.Length];
+                    var v=packed.Geometry[vertex];var a=packed.Attributes[address+1+(attributes>>5)-packed.GeometryCount];
                     int Add(int x,int y)=>BitConverter.SingleToInt32Bits(BitConverter.Int32BitsToSingle(x)+BitConverter.Int32BitsToSingle(y));
                     var key=(new GeometryTexel(Add(v.A,instance.A),Add(v.B,instance.B),Add(v.C,instance.C),attributes&31),a);
                     Require(source.TryGetValue(key,out int count) && count>0,"shared model changed geometry, UV, light, wind or ownership");
@@ -2002,7 +2009,7 @@ internal static class HorizonChecks
             }
         }
         Require(source.Values.All(n=>n==0),"shared model lost vertices");
-        Console.WriteLine($"Shared model fixture: {mesh.VerticesCount*16} -> {packed.Geometry.Length*16} geometry bytes; all vertices exact.");
+        Console.WriteLine($"Shared model fixture: {mesh.VerticesCount*16} -> {packed.GeometryCount*16} geometry bytes; all vertices exact.");
         // High-entropy shapes must abort sharing and remain renderable.
         // Decode by unique UV, independently of the cluster's spatial ordering.
         for(int v=0;v<mesh.VerticesCount;v++)
@@ -2019,7 +2026,7 @@ internal static class HorizonChecks
             for(int at=start;at<start+cluster.Count/6*4;at++)
             {
                 var vertex=fallback.Geometry[at];
-                var attribute=fallback.Attributes[at+(vertex.D>>5)-fallback.Geometry.Length];
+                var attribute=fallback.Attributes[at+(vertex.D>>5)-fallback.GeometryCount];
                 int v=(int)(BitConverter.Int32BitsToSingle(attribute.A)*4096);
                 Require(seen.Add(v) && vertex.A==BitConverter.SingleToInt32Bits(mesh.xyz[v*3]) &&
                     vertex.B==BitConverter.SingleToInt32Bits(mesh.xyz[v*3+1]) && vertex.C==BitConverter.SingleToInt32Bits(mesh.xyz[v*3+2]) &&
@@ -2394,8 +2401,8 @@ internal static class HorizonChecks
             gaps.Complete(p);
         }
         Require(seen.Contains(ahead) && seen.Count>32,"a fully absent patch never reached the generation queue");
-        Require(HorizonOwnership.InsideNativeRange(32,32,32,128,512) &&
-            !HorizonOwnership.InsideNativeRange(32,1024,32,128,512),"native sections below the far plane blanked the horizon");
+        Require(HorizonOwnership.InsideNativeFarPlane(32,32,32,512) &&
+            !HorizonOwnership.InsideNativeFarPlane(32,1024,32,512),"native sections below the far plane blanked the horizon");
         Require(!HorizonOwnership.CanReplace(null,null,[1],null,false) &&
             !HorizonOwnership.CanReplace(null,[5],[0],[5],false) &&
             HorizonOwnership.CanReplace(null,[5],[0],[-6],false) &&

@@ -29,6 +29,8 @@ internal sealed class RenderCosts : IDisposable
     private readonly List<(string Phase,int Frame,int Records,long Reserved,long Budget)> reserveFailures=[];
     private long reserveCalls,reserveFailed,reservedPeak,budgetSeen;
     private int largestReservation;
+    private readonly long requestedBudget;
+    private readonly NativeHandoffSamples? handoff;
     private sealed record DrawSample(int A,int B,long Start,string Phase,string Pass,int Frame);
     private readonly record struct WorkStart(long Timestamp,long AllocatedBytes);
     private sealed class WorkStats(string method)
@@ -53,6 +55,14 @@ internal sealed class RenderCosts : IDisposable
         if(batch!=null)
         {
             current=this;
+            if(int.TryParse(Environment.GetEnvironmentVariable("TERRAVISTA_TEST_GEOMETRY_MIB"),out int mib) && mib is >=1 and <=512)
+            {
+                requestedBudget=(long)mib<<20;
+                profiler.Patch(AccessTools.Method(batch,"GeometryBudget"),postfix:new HarmonyMethod(typeof(RenderCosts),nameof(CapGeometryBudget)));
+                handoff=new NativeHandoffSamples(api,directory);
+                Hook(EnumRenderStage.Opaque,.375,()=>{ if(phase()!="joining") handoff.Before(elapsed(),phase()); });
+                Hook(EnumRenderStage.Opaque,.385,handoff.After);
+            }
             batchBudget=AccessTools.Field(batch,"budget"); batchReserved=AccessTools.Property(batch,"ReservedBytes");
             profiler.Patch(AccessTools.Method(batch,"Reserve"),postfix:new HarmonyMethod(typeof(RenderCosts),nameof(ReserveFinished)));
             var draw=AccessTools.Method(batch,"Draw");
@@ -92,6 +102,7 @@ internal sealed class RenderCosts : IDisposable
             }
         }
     }
+    private static void CapGeometryBudget(ref long __result)=>__result=Math.Min(__result,current!.requestedBudget);
     private static void BeginWork(out WorkStart __state)=>__state=new(Stopwatch.GetTimestamp(),GC.GetAllocatedBytesForCurrentThread());
     private static void EndWork(object __instance,WorkStart __state,System.Reflection.MethodBase __originalMethod)
     {
@@ -177,6 +188,7 @@ internal sealed class RenderCosts : IDisposable
     {
         profiler.UnpatchAll(profiler.Id); current=null;
         foreach(var hook in hooks) api.Event.UnregisterRenderer(hook.Renderer,hook.Stage);
+        handoff?.Dispose();
         Poll();
         using var csv=File.CreateText(Path.Combine(directory,"render-costs.csv"));
         csv.WriteLine("phase,pass,cpu_submit_ms,gpu_interval_ms,frame");

@@ -18,6 +18,7 @@ param(
     [ValidateRange(1,3)][int]$Shadows=1,
     [ValidateRange(0,2)][int]$CloudMode=0,
     [ValidateRange(32,1024)][int]$NativeDistance=128,
+    [ValidateRange(1,512)][int]$GeometryBudgetMiB,
     [ValidateRange(0,3)][int]$SsaoQuality=0,
     [switch]$RequireStable60,
     [switch]$MaterialAudit,
@@ -28,6 +29,7 @@ param(
 )
 $ErrorActionPreference='Stop'
 if ($RetreatFlight) { $StreamingFlight=$true }
+if ($GeometryBudgetMiB -and $Route -eq 'Overview') { throw '-GeometryBudgetMiB applies to the motion probe.' }
 if ($null -ne $FlightHeading -and $Route -ne 'Flight') { throw '-FlightHeading applies only to Flight.' }
 if ($null -ne $Seed -and $Route -ne 'Walk') { throw '-Seed applies only to a fresh Walk world.' }
 if ($LightingAudit -and $Route -eq 'Overview') { throw '-LightingAudit applies to Flight or Walk.' }
@@ -87,6 +89,7 @@ if ($Route -eq 'Overview') {
     if($CaptureTransitions) { $variables.TERRAVISTA_CAPTURE_TRANSITIONS='1' }
     if($StreamingFlight) { $variables.TERRAVISTA_STREAMING_FLIGHT='1' }
     if($RetreatFlight) { $variables.TERRAVISTA_RETREAT_FLIGHT='1' }
+    if($GeometryBudgetMiB) { $variables.TERRAVISTA_TEST_GEOMETRY_MIB=[string]$GeometryBudgetMiB }
     if($null -ne $FlightHeading) { $variables.TERRAVISTA_FLIGHT_HEADING=$FlightHeading.ToString([Globalization.CultureInfo]::InvariantCulture) }
     if($TemporalAudit) { $variables.TERRAVISTA_TEMPORAL_AUDIT='1' }
     if($LightingAudit) { $variables.TERRAVISTA_LIGHTING_AUDIT='1' }

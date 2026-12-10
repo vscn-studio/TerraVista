@@ -9,7 +9,8 @@ internal readonly record struct ViewRequest(int X, int Z, int Radius, int Native
     float FineModelDistance,int Altitude,bool Overview,int Pitch,int HeightAboveGround,int Preload,float FarModelDistance,int ProjectionScale,bool SurveyAssistance,int CameraHeight,bool FullWorldLoad,
     int ViewportWidth=0,int ViewportHeight=0);
 
-internal readonly record struct SurveyMeshQuality(double Scale,int MinY,int MaxY,bool Exact,bool ModelDetail,bool MixedModelDetail=false);
+internal readonly record struct SurveyMeshQuality(double Scale,int MinY,int MaxY,bool Exact,bool ModelDetail,bool MixedModelDetail=false,
+    bool HadExactColumns=false);
 
 internal static class HorizonUploadBudget
 {
@@ -398,6 +399,11 @@ internal sealed class SurfaceStream : IDisposable
                 if (!sameLayout || priorityChanged) { updates.Clear(); queued.Clear(); }
                 foreach (var tile in plan.BuildOrder)
                 {
+                    if (reduced.Count!=0 && plan.AtNativeHandoff(tile) && reduced.Remove(tile))
+                    {
+                        dirty.Add(tile);
+                        continue;
+                    }
                     if (!built.Contains(tile)) { dirty.Add(tile); continue; }
                     if (view==null || view.Selected==plan.Selected && view.ProjectionScale==plan.ProjectionScale && view.FineModelDistance==plan.FineModelDistance &&
                         view.FarModelDistance==plan.FarModelDistance) continue;
@@ -429,6 +435,8 @@ internal sealed class SurfaceStream : IDisposable
                         if (!plan.Resident.Contains(page)) surveyQuality.Remove(page);
                     foreach (var page in plan.SurveyTiles)
                     {
+                        if (!surveyDrawn.Contains(page) && store.Survey.KnownEmpty(WorldSurvey.Tile(ColumnPos.At(page.X,page.Z))))
+                            continue;
                         bool qualityChanged=false;
                         if (surveyQuality.TryGetValue(page,out var quality))
                         {
@@ -439,8 +447,8 @@ internal sealed class SurfaceStream : IDisposable
                         // retreating, just as a newly selected child does on approach.
                         if (previous==null || previous.Overview || !previous.SurveySelected.Contains(page) ||
                             !surveyDrawn.Contains(page) && !plan.Refines(page) || qualityChanged ||
-                            !quality.Exact && surveyDrawn.Contains(page) && (previous.SurveyStride(page)!=plan.SurveyStride(page) ||
-                                previous.SurveyResolution(page)!=plan.SurveyResolution(page))) QueueSurvey(page);
+                            surveyDrawn.Contains(page) && (previous.SurveyResolution(page)!=plan.SurveyResolution(page) ||
+                                !quality.Exact && previous.SurveyStride(page)!=plan.SurveyStride(page))) QueueSurvey(page);
                     }
                 }
                 gaps.SetView(plan);
@@ -539,7 +547,8 @@ internal sealed class SurfaceStream : IDisposable
                 if (view is {SurveyRendering:true} && again==view.SurveyTile(ColumnPos.At(again.X,again.Z))) QueueSurvey(again);
                 else if (view?.Selected.Contains(again)==true && view.Refines(again)) dirty.Add(again);
             while (reduce.TryDequeue(out var smaller))
-                if (view?.Selected.Contains(smaller)==true && smaller!=view.SurveyTile(ColumnPos.At(smaller.X,smaller.Z)) && view.Refines(smaller) && reduced.Add(smaller))
+                if (view?.Selected.Contains(smaller)==true && !view.AtNativeHandoff(smaller) &&
+                    smaller!=view.SurveyTile(ColumnPos.At(smaller.X,smaller.Z)) && view.Refines(smaller) && reduced.Add(smaller))
                 {
                     dirty.Add(smaller); QueueUpdate(smaller);
                 }
@@ -647,7 +656,9 @@ internal sealed class SurfaceStream : IDisposable
                 bool pack=PackGpuMeshes;
                 var buffer=pack ? buildBuffer??=new MeshData(128,192,withUv:true,withRgba:true,withFlags:true) : null;
                 long meshStart=Stopwatch.GetTimestamp();
-                var mesh=SurveyMesher.Build(store.Survey,pageTile,mapX,mapZ,models,pack,view.SurveyStride(pageTile),view.SurveyResolution(pageTile),view,buffer);
+                bool replacingExact=surveyQuality.TryGetValue(pageTile,out var previousQuality) && previousQuality.HadExactColumns;
+                var mesh=SurveyMesher.Build(store.Survey,pageTile,mapX,mapZ,models,pack,view.SurveyStride(pageTile),view.SurveyResolution(pageTile),view,buffer,
+                    replacingExact:replacingExact);
                 RecordMeshBuild(meshStart);
                 if (buffer?.SizeInBytes()>(64<<20)) buildBuffer=null;
                 if (mesh.SurfaceTriangles>0)
@@ -655,7 +666,8 @@ internal sealed class SurfaceStream : IDisposable
                     surveyDrawn.Add(pageTile);
                     surveyCoverage[pageTile]=mesh.ColumnCoverage;
                     bool exact=mesh.SampleSteps!=null && mesh.SampleSteps.All(s=>s is 0 or 1);
-                    surveyQuality[pageTile]=SurveyQuality(view,pageTile,mesh.MinY,mesh.MaxY,exact);
+                    surveyQuality[pageTile]=SurveyQuality(view,pageTile,mesh.MinY,mesh.MaxY,exact) with
+                        {HadExactColumns=replacingExact || mesh.SampleSteps.AsSpan().Contains((byte)1)};
                     if (!pack) mesh=mesh with {DrawData=TileDrawData.Prepare(mesh.Mesh,models)};
                 }
                 else

@@ -57,7 +57,7 @@ internal sealed class HorizonBatch : IDisposable
     private bool selectionGpuDirty;
     private readonly int program, metadata, commands, cullReasons, quadIndices;
     private readonly int depthProgram,occlusionProgram,depthTiles,viewport,nativeProjection,horizonOcclusion;
-    private readonly int sourceSize,sourceOffset,targetOffset;
+    private readonly int sourceSize,sourceOffset;
     private int depthCells;
     private readonly int tileCount, viewProjection, cameraBlock, cameraOffset, eyeOffset, radius, nativeOrigin, cullModeUniform, recordReasonsUniform;
     private GpuCluster[] bounds = [];
@@ -146,9 +146,9 @@ internal sealed class HorizonBatch : IDisposable
             GL.BindBuffer(BufferTarget.ArrayBuffer,vbo);
             try
             {
-                int geometryCount=Math.Clamp(data.Geometry.Length-first,0,count);
+                int geometryCount=Math.Clamp(data.GeometryCount-first,0,count);
                 Write(data.Geometry,first,first,geometryCount);
-                Write(data.Attributes,Math.Max(0,first-data.Geometry.Length),first+geometryCount,count-geometryCount);
+                Write(data.Attributes,Math.Max(0,first-data.GeometryCount),first+geometryCount,count-geometryCount);
             }
             finally { GL.BindBuffer(BufferTarget.ArrayBuffer,old); }
 
@@ -221,7 +221,6 @@ internal sealed class HorizonBatch : IDisposable
         this.occlusionProgram=occlusionProgram;
         sourceSize=GL.GetUniformLocation(occlusionProgram,"sourceSize");
         sourceOffset=GL.GetUniformLocation(occlusionProgram,"sourceOffset");
-        targetOffset=GL.GetUniformLocation(occlusionProgram,"targetOffset");
         depthTiles=GL.GenBuffer();
         viewport=GL.GetUniformLocation(program,"viewport");
         nativeProjection=GL.GetUniformLocation(program,"nativeProjection");
@@ -454,11 +453,15 @@ internal sealed class HorizonBatch : IDisposable
                         int offset=0;
                         while(w>1 || h>1)
                         {
-                            int next=offset+w*h,nw=(w+1)/2,nh=(h+1)/2;
-                            GL.Uniform2(sourceSize,w,h); GL.Uniform1(sourceOffset,offset); GL.Uniform1(targetOffset,next);
-                            GL.DispatchCompute((nw+7)/8,(nh+7)/8,1);
+                            GL.Uniform2(sourceSize,w,h); GL.Uniform1(sourceOffset,offset);
+                            GL.DispatchCompute((w+15)/16,(h+15)/16,1);
                             GL.MemoryBarrier(MemoryBarrierFlags.ShaderStorageBarrierBit);
-                            offset=next; w=nw; h=nh;
+                            // One workgroup reduces 16x16 source cells to a
+                            // single cell, writing each intermediate level.
+                            for(int level=0;level<4 && (w>1 || h>1);level++)
+                            {
+                                offset+=w*h; w=(w+1)/2; h=(h+1)/2;
+                            }
                         }
                     }
                     GL.BindTexture(TextureTarget.Texture2D,oldDepth);

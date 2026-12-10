@@ -54,9 +54,13 @@ internal static class AttributePoolChecks
             "a one-record attribute-count change discarded reusable capacity");
         Check(next.Attributes.Length>=1211 && next.Attributes.Length<=1211+1211/8,
             "attribute capacity padding exceeded its bounded slack");
-        int tail=next.Attributes.Length-11;
-        Check(tail>1200 && next.Attributes.AsSpan(1200,tail-1200).IndexOfAnyExcept(poison)<0,
-            "padding was overwritten or the fixture did not exercise an unused attribute gap");
+        int tail=next.AttributeCount-11;
+        Check(tail==1200 && next.Attributes.Length>next.AttributeCount &&
+            next.Attributes.AsSpan(next.AttributeCount).IndexOfAnyExcept(poison)<0,
+            "mixed attribute table did not end before the poisoned staging tail");
+        Check(next.GeometryCount==11+(shared ? 604 : 1200) && next.Records==next.GeometryCount+1211 &&
+            next.Geometry.Length+next.Attributes.Length>next.Records,
+            "unused staging records would be uploaded or were included in GPU admission");
         var seenModels=new HashSet<int>();
         var seenRectangles=new HashSet<int>();
         foreach(var cluster in next.Clusters)
@@ -70,8 +74,8 @@ internal static class AttributePoolChecks
                 {
                     int at=start+q;
                     var face=next.Geometry[at];
-                    int index=at+face.D-next.Geometry.Length;
-                    Check(index>=tail && index<next.Attributes.Length,"rectangle addressed model attributes or poisoned padding");
+                    int index=at+face.D-next.GeometryCount;
+                    Check(index>=tail && index<next.AttributeCount,"rectangle addressed model attributes or poisoned padding");
                     var attribute=next.Attributes[index];
                     int rectangle=attribute.C-0xabc000;
                     Check(rectangle is >=0 and <11 && seenRectangles.Add(rectangle) &&
@@ -95,7 +99,7 @@ internal static class AttributePoolChecks
                 {
                     var corners=next.Geometry[at+1];
                     encoded=c switch {0=>corners.A,1=>corners.B,2=>corners.C,_=>corners.D};
-                    attributeIndex=at+1+(encoded>>5)-next.Geometry.Length;
+                    attributeIndex=at+1+(encoded>>5)-next.GeometryCount;
                     vertex=next.Geometry[at+instance.D+c];
                     int Add(int a,int b)=>BitConverter.SingleToInt32Bits(BitConverter.Int32BitsToSingle(a)+BitConverter.Int32BitsToSingle(b));
                     vertex=vertex with {A=Add(vertex.A,instance.A),B=Add(vertex.B,instance.B),C=Add(vertex.C,instance.C)};
@@ -103,7 +107,7 @@ internal static class AttributePoolChecks
                 else
                 {
                     at+=c; vertex=next.Geometry[at]; encoded=vertex.D;
-                    attributeIndex=at+(encoded>>5)-next.Geometry.Length;
+                    attributeIndex=at+(encoded>>5)-next.GeometryCount;
                 }
                 Check(attributeIndex is >=0 and <1200,"model addressed rectangle attributes or poisoned padding");
                 var attribute=next.Attributes[attributeIndex];

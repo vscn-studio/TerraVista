@@ -73,6 +73,8 @@ internal static class ObservedRetreatChecks
     {
         CheckRequestQueueReprioritization();
         CheckFidelityHandoff();
+        CheckProjectedSurveyReplacement();
+        CheckReducedApproach();
         CheckPressureReclamation();
         MeshRetryChecks.Run();
         CheckCompleteSurveyPublication();
@@ -249,6 +251,11 @@ internal static class ObservedRetreatChecks
         foreach(var p in positions)
             display.Publish(view,new(new(p.X*32,p.Z*32,32),null,64,80,2,p,80,ColumnCoverage:[2],Revisions:[7],SampleSteps:[1]));
         display.Publish(view,new(parent,null,64,80,8,positions[0],80,ColumnCoverage:[2,2,2,2],Revisions:[7,7,7,7],SampleSteps:[1,1,1,1]));
+        var partial=new TileGeometry(parent,null,64,80,8,positions[0],80,ColumnCoverage:[2,0,0,0]);
+        Check(!display.Ownership.FillsGap(partial) &&
+            !display.Ownership.FillsGap(partial with {Tile=parent with {X=0},Revisions=[-1,0,0,0]}) &&
+            display.Ownership.FillsGap(partial with {Tile=parent with {X=0}}),
+            "allocation headroom must go to drawable uncovered columns, including partial tiles");
         Check(view.SurveyTile(positions[0])==parent && display.Uploaded.ContainsKey(parent) && !display.Ownership.Owners.Contains(parent),
             "GPU pressure fixture did not retain a redundant current survey tile");
         display.Select(view,true);
@@ -264,6 +271,83 @@ internal static class ObservedRetreatChecks
         display.Select(view,true);
         Check(!display.Uploaded.ContainsKey(child) && positions.All(display.Draws) && display.Uploaded.ContainsKey(parent),
             "memory pressure retained an unused selected copy or released its complete owner");
+    }
+
+    private static void CheckProjectedSurveyReplacement()
+    {
+        var models=Models();
+        var p=new ColumnPos(32,32);
+        var tile=new HorizonTile(1024,1024,64);
+        var near=new HorizonView(1104,1040,4096,128,0,1,4096,4096,false,projectionScale:256,cameraHeight:80);
+        var far=new HorizonView(1712,1040,4096,128,0,1,4096,4096,false,projectionScale:256,cameraHeight:80);
+        var zoom=new HorizonView(1712,1040,4096,128,0,1,4096,4096,false,projectionScale:1024,cameraHeight:80);
+        using var store=new SurfaceStore(null,voxelPriorities:models.VoxelPriorities);
+        var profiles=Enumerable.Range(0,1024).Select(i=>new[]{new FarSurface.Run(64,72+(i&1),1)}).ToArray();
+        var columns=new SurveyVoxels?[WorldSurvey.Count]; var mask=new byte[WorldSurvey.Count/8];
+        var page=WorldSurvey.Tile(p); int index=WorldSurvey.Index(p);
+        WorldSurvey.Mark(mask,index);
+        void Save()
+        {
+            columns[index]=SurveyVoxels.FromProfiles(1,64,profiles);
+            store.Survey.Merge(new SurveyReply {X=page.X,Z=page.Z,Step=1,Checked=mask,Voxels=SurveyVoxels.Encode(columns,1)});
+        }
+        TileGeometry Build(HorizonView view)=>SurveyMesher.Build(store.Survey,tile,4096,4096,models,false,
+            sampleStep:view.SurveyResolution(tile),view:view,replacingExact:true);
+        Save();
+        var exact=Build(near); var smaller=Build(far); var closer=Build(zoom);
+        Check(exact.SampleSteps![0]==1 && smaller.SampleSteps![0]==2 && smaller.ColumnCoverage![0]==2 &&
+            smaller.SurfaceTriangles<exact.SurfaceTriangles && closer.SampleSteps![0]==1,
+            "projected survey did not replace subpixel relief with a smaller certified mesh and restore it on zoom");
+        Check(HorizonOwnership.CanPublish(far,smaller,exact.ColumnCoverage,[0,0,0,0],exact.SampleSteps) &&
+            !HorizonOwnership.CanPublish(near,smaller,exact.ColumnCoverage,null,exact.SampleSteps) &&
+            !HorizonOwnership.CanPublish(zoom,smaller,exact.ColumnCoverage,null,exact.SampleSteps) &&
+            !HorizonOwnership.CanPublish(far,smaller,exact.ColumnCoverage,[1,0,0,0],exact.SampleSteps),
+            "certified replacement dropped revision protection or used an obsolete screen-space threshold");
+        var overlyCoarse=smaller with {SampleSteps=[16,0,0,0]};
+        Check(!HorizonOwnership.CanPublish(far,overlyCoarse,exact.ColumnCoverage,[0,0,0,0],exact.SampleSteps),
+            "a mesh coarser than the current one-pixel sampling threshold was accepted");
+        profiles[0]=[new(64,72,1),new(80,85,1)];
+        Save();
+        var opening=Build(far);
+        Check(opening.SampleSteps![0]==1 && opening.MaxY==85,"projected survey erased a separated interval");
+    }
+
+    private static void CheckReducedApproach()
+    {
+        var dir=Directory.CreateTempSubdirectory("terravista-reduced-approach-");
+        var log=new Log();
+        try
+        {
+            using var stream=new SurfaceStream(Path.Combine(dir.FullName,"surface.sqlite"),4096,4096,log,Models(),[false,true]);
+            var tile=new HorizonTile(1024,1024,32);
+            var far=Request(1264,1040,false);
+            var near=Request(1168,1040,false);
+            stream.SetView(far);
+            Wait(()=>stream.View?.CenterX==far.X,"far pressure view was not planned");
+            Check(stream.View!.Selected.Contains(tile) && stream.View.Refines(tile) && !stream.View.AtNativeHandoff(tile),
+                "expected an eligible detail tile outside the native handoff");
+            Check(stream.Offer(new(32,32),Observed()),"failed to offer terrain before pressure");
+            AwaitDetailed(false);
+            stream.Reduce(tile);
+            AwaitDetailed(true);
+            stream.SetView(near);
+            Wait(()=>stream.View?.CenterX==near.X,"near pressure view was not planned");
+            Check(stream.View!.Selected.Contains(tile) && stream.View.AtNativeHandoff(tile),
+                "approach changed the selected tile or missed the native handoff");
+            AwaitDetailed(false);
+            Check(log.Errors.IsEmpty,string.Join("; ",log.Errors));
+
+            void AwaitDetailed(bool lightweight)
+            {
+                Wait(()=>
+                {
+                    while(stream.TryGetMesh(out var mesh))
+                        if(mesh.Tile==tile && !mesh.Survey && mesh.SurfaceTriangles>0 && mesh.Lightweight==lightweight) return true;
+                    return false;
+                },"missing worker mesh after pressure/approach, lightweight="+lightweight);
+            }
+        }
+        finally { dir.Delete(true); }
     }
 
     private static void CheckCompleteSurveyPublication()

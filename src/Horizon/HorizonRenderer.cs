@@ -422,23 +422,17 @@ internal sealed class HorizonRenderer : IRenderer
                         g=g with { Packed=packed,SourceMesh=null };
                     }
                     int bytes=packed!=null ? packed.Records*GeometryTexel.Bytes : g.Mesh.VerticesCount*40;
-                    if (transfer==null && HorizonGeometryBudget.ShouldDeferGrowingMesh(
-                        geometryBudget,ReservedBytes,bytes,old?.Bytes??0,g.Lightweight))
-                    {
-                        stream.Reduce(t);
-                        continue;
-                    }
+                    bool defer=transfer==null && HorizonGeometryBudget.UsesTransitionSpace(
+                        geometryBudget,tileBytes,bytes,old?.Bytes??0,g.Lightweight) &&
+                        !view.AtNativeHandoff(t) && !ownership.FillsGap(g);
                     // Keep the visible mesh intact until its replacement is
                     // uploaded. Released GPU slots retire behind a fence.
-                    var slot=transfer?.Slot??batch?.Reserve(packed!.Records);
-                    if (batch!=null ? slot==null : tileBytes-(old?.Bytes??0)+bytes>geometryBudget)
+                    var slot=defer ? null : transfer?.Slot??batch?.Reserve(packed!.Records);
+                    if (defer || (batch!=null ? slot==null : tileBytes-(old?.Bytes??0)+bytes>geometryBudget))
                     {
-                        stream.Reduce(t);
                         if(waitingForSpace.Add(t)) coverageChanged=true;
-                        bool fillsGap=old==null;
-                        if(!fillsGap && ready[t] is {} oldMask && g.ColumnCoverage is {} nextMask)
-                            for(int i=0;i<oldMask.Length;i++) fillsGap|=oldMask[i]==0 && nextMask[i]>0;
-                        uploadRetry.Keep(g,view,fillsGap,Environment.TickCount64);
+                        if (!retried && !g.Lightweight && !view.AtNativeHandoff(t)) stream.Reduce(t);
+                        uploadRetry.Keep(g,view,!defer && ownership.FillsGap(g),Environment.TickCount64);
                         continue;
                     }
                     if (packed!=null)
@@ -511,7 +505,7 @@ internal sealed class HorizonRenderer : IRenderer
         if ((spaceFreed || retryProgress) && waitingForSpace.Count>0)
         {
             uploadRetry.Nudge();
-            spaceRetries.Reclaimed(view,waitingForSpace);
+            spaceRetries.Reclaimed();
         }
         for(int retries=0;retries<4 && spaceRetries.TryTake(view,waitingForSpace,uploadRetry.Mesh?.Tile,pendingUpload?.Mesh.Tile,out var tile);retries++)
             stream.Retry(tile);

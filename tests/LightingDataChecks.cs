@@ -215,7 +215,7 @@ internal static class LightingDataChecks
                     int at=start+q*(shared?2:4)+(shared?1:corner);
                     var record=packed.Geometry[at];
                     int encoded=shared ? corner switch {0=>record.A,1=>record.B,2=>record.C,_=>record.D} : record.D;
-                    var attribute=packed.Attributes[at+(encoded>>5)-packed.Geometry.Length];
+                    var attribute=packed.Attributes[at+(encoded>>5)-packed.GeometryCount];
                     Check(BitConverter.Int32BitsToSingle(attribute.A),attribute.D,attribute.C);
                     count++;
                 }

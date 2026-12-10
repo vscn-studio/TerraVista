@@ -14,7 +14,8 @@ internal static class SurveyMesher
     [ThreadStatic] private static List<Face>? work;
 
     public static TileGeometry Build(SurveyCache survey, HorizonTile tile, int mapX, int mapZ,
-        VoxelModels models, bool pack, int stride = 16, int sampleStep = 16, HorizonView? view = null, MeshData? buffer = null)
+        VoxelModels models, bool pack, int stride = 16, int sampleStep = 16, HorizonView? view = null, MeshData? buffer = null,
+        bool replacingExact=false)
     {
         var faces = work ??= new List<Face>();
         var flatWater=new List<Face>();
@@ -38,6 +39,8 @@ internal static class SurveyMesher
             // Use the finest profile that can still affect a screen pixel.
             // The exact cached column remains intact for close-range refinement.
             SurveyVoxels? source=survey.ReadVoxel(p,sampleStep) ?? survey.ReadFinest(p);
+            if (replacingExact && sampleStep>1 && source is not {ExactShape:true} &&
+                survey.ReadVoxel(p,1) is {ExactShape:true} exact) source=exact;
             if (source is {Step:>1} && view is {ProjectionScale:>0})
             {
                 double distance=view.SurfaceDistance(p.X*32,p.Z*32,32,source.MinY,source.MaxY);
@@ -51,7 +54,14 @@ internal static class SurveyMesher
                 }
             }
             if (view is {ProjectionScale:>0} && source is {} finest && finest.Step<sampleStep)
+            {
                 source=survey.Coarsen(finest,sampleStep);
+                if (replacingExact && finest.ExactShape)
+                {
+                    source.VerifyReduction(finest,models);
+                    if (source.VerifiedReductionWidth==0) source=finest;
+                }
+            }
             // Older servers and caches supply measured flat caps until a
             // voxel page arrives. Their unknown interiors remain air.
             if (source == null)
@@ -240,7 +250,7 @@ internal static class SurveyMesher
                 int index=(cz/32)*span+cx/32;
                 // An exact cached column is a complete replacement only when
                 // every visible authored model has also finished baking.
-                mask[index]=column.ExactShape && !unresolvedModels ? (byte)2 : (byte)1;
+                mask[index]=(column.ExactShape || column.VerifiedReductionWidth>0) && !unresolvedModels ? (byte)2 : (byte)1;
                 sampleSteps[index]=column.ExactShape ? (byte)1 : column.Step==1 ? byte.MaxValue : (byte)column.Step;
             }
         }

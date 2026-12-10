@@ -713,8 +713,9 @@ public sealed class MotionProbe : ModSystem
                 $"stalled_scans={pressure.GetProperty("Passes",BindingFlags.NonPublic|BindingFlags.Static)!.GetValue(null)} yields={pressure.GetProperty("Yields",BindingFlags.NonPublic|BindingFlags.Static)!.GetValue(null)}");
         var packing=AppDomain.CurrentDomain.GetAssemblies().Select(a=>a.GetType("TerraVista.GpuGeometry")).FirstOrDefault(t=>t!=null);
         if(packing?.GetProperty("PackedModelQuads",BindingFlags.NonPublic|BindingFlags.Static)!=null)
-            File.WriteAllLines(Path.Combine(output,"model-packing.txt"),new[]{"PackedModelQuads","SharedModelQuads","ModelRecordsSaved"}
-                .Select(name=>$"{name}={packing.GetProperty(name,BindingFlags.NonPublic|BindingFlags.Static)!.GetValue(null)}"));
+            File.WriteAllLines(Path.Combine(output,"model-packing.txt"),new[]{"PackedModelQuads","SharedModelQuads","CompactModelQuads","CompactRecordsSaved","ModelRecordsSaved"}
+                .Select(name=>packing.GetProperty(name,BindingFlags.NonPublic|BindingFlags.Static)).OfType<PropertyInfo>()
+                .Select(property=>$"{property.Name}={property.GetValue(null)}"));
         renderCosts?.Dispose(); renderCosts=null;
         temporalFrames?.Dispose(); temporalFrames=null;
         timings.Write(output);

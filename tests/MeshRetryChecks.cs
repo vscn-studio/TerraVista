@@ -38,7 +38,7 @@ internal static class MeshRetryChecks
         var requests=new HashSet<HorizonTile>(Enumerable.Range(0,8).Select(i=>new HorizonTile(1024+i*32,1024,32))
             .Where(view.Resident.Contains));
         Check(requests.Count>4,"allocation sweep fixture did not exceed one frame's retry limit");
-        var sweep=new SpaceRetryQueue(); sweep.Reclaimed(view,requests);
+        var sweep=new SpaceRetryQueue(); sweep.Reclaimed();
         var retried=new HashSet<HorizonTile>();
         for(int i=0;i<4;i++)
         {
@@ -52,6 +52,17 @@ internal static class MeshRetryChecks
         while(sweep.TryTake(view,requests,null,null,out var next))
         { Check(!retried.Contains(next),"allocation failure restarted the same retry sweep indefinitely"); remaining++; }
         Check(remaining>0 && requests.SetEquals(retried),"later retry batches starved after a single reclamation event");
+        sweep.Reclaimed();
+        Check(sweep.TryTake(view,requests,null,null,out var first),"could not start a new sweep after reclamation");
+        requests.Add(first);
+        for(int i=1;i<retried.Count;i++)
+        {
+            sweep.Reclaimed();
+            Check(sweep.TryTake(view,requests,null,null,out var next) && next!=first,
+                "repeated releases restarted sorting and starved the tail of an existing sweep");
+        }
+        Check(sweep.TryTake(view,requests,null,null,out var again) && again==first &&
+            !sweep.TryTake(view,requests,null,null,out _),"overlapping releases were lost or produced duplicate retries");
         Console.WriteLine("Completed mesh retry backoff, unrelated publication, newer revisions and cancellation passed.");
     }
 }

@@ -399,6 +399,10 @@ internal sealed class SurveyCache(SqliteConnection db,SurfaceStore store,bool[]?
         if(bytes<=(8L<<20)) { exterior.Add(source,found); exteriorOrder.Enqueue(source); exteriorBytes+=bytes; }
         return found;
     }
+    // A cache miss is remembered until Mark publishes data for this page.
+    // A page we have not looked up yet is still eligible for a first mesh.
+    public bool KnownEmpty(HorizonTile t)=>knownPages.TryGetValue(t,out bool present) && !present;
+
     public bool HasPage(HorizonTile t)
     {
         if (knownPages.TryGetValue(t,out bool present)) return present;
